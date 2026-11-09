@@ -76,6 +76,9 @@ jobs:
       - name: "Test Mapbox bitmap descriptor style sync"
         if: matrix.target == 'Debug'
         run: "./gradlew :play-services-maps-core-mapbox:testDebugUnitTest"
+      - name: "Test reCAPTCHA Base service wire contract and lifecycle"
+        if: matrix.target == 'Debug'
+        run: "./gradlew :play-services-recaptcha-core:testDebugUnitTest"
       - name: "Test Cyclon health and license text pagination"
         run: "./gradlew :play-services-core:testMapboxDefaultDebugUnitTest"
       - name: "Test calendar sync and geofence transitions"
