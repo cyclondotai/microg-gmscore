@@ -20,6 +20,7 @@ import android.accounts.Account;
 import android.accounts.AccountManager;
 import android.content.ContentResolver;
 import android.content.Context;
+import android.util.Log;
 
 import org.microg.gms.auth.AuthConstants;
 import org.microg.gms.auth.AuthRequest;
@@ -27,6 +28,7 @@ import org.microg.gms.common.Constants;
 import org.microg.gms.common.DeviceConfiguration;
 import org.microg.gms.common.Utils;
 import org.microg.gms.cyclon.FactoryBaseline;
+import org.microg.gms.gservices.DatabaseHelper;
 import org.microg.gms.gservices.GServices;
 import org.microg.gms.settings.SettingsContract;
 
@@ -35,6 +37,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 public class CheckinManager {
+    private static final String TAG = "GmsCheckinManager";
+    private static final String ANDROID_ID = "android_id";
     private static final long MIN_CHECKIN_INTERVAL = 3 * 60 * 60 * 1000; // 3 hours
 
     @SuppressWarnings("MissingPermission")
@@ -60,7 +64,7 @@ public class CheckinManager {
         }
         CheckinRequest request = CheckinClient.makeRequest(context,
                 new DeviceConfiguration(context), Utils.getDeviceIdentifier(context),
-                Utils.getPhoneInfo(context), info, Utils.getLocale(context), accounts);
+                Utils.getPhoneInfo(context), forRequest(context, info), Utils.getLocale(context), accounts);
         return handleResponse(context, CheckinClient.request(request), info.getAndroidId());
     }
 
@@ -75,6 +79,34 @@ public class CheckinManager {
         );
     }
 
+    /**
+     * Cyclon (CYC-3890): the identity to check in with, asking for every GServices setting again while gservices.db
+     * holds no android_id for it. The digest tells Google which settings the phone already has, so a digest kept
+     * without them (a factory-baseline restore, or a check-in that stopped while saving its settings) would otherwise
+     * leave gservices.db empty for good. Only the request changes: the response saves the digest it answers.
+     */
+    static LastCheckinInfo forRequest(Context context, LastCheckinInfo info) {
+        String digest = SettingsContract.CheckIn.INITIAL_DIGEST;
+        if (info.getAndroidId() <= 0 || digest.equals(info.getDigest())) return info;
+        if (Long.toString(info.getAndroidId()).equals(storedAndroidId(context))) return info;
+        return new LastCheckinInfo(info.getLastCheckin(), info.getAndroidId(), info.getSecurityToken(), digest,
+                info.getVersionInfo(), info.getDeviceDataVersionInfo());
+    }
+
+    /** The android_id row of gservices.db itself, without the provider's fallback to the check-in identity. */
+    private static String storedAndroidId(Context context) {
+        DatabaseHelper database = new DatabaseHelper(context);
+        try {
+            return database.get(ANDROID_ID);
+        } catch (RuntimeException e) {
+            // Unreadable reads as missing: a full GServices sync is what a new phone gets anyway.
+            Log.w(TAG, "GServices not readable: " + e.getClass().getSimpleName());
+            return null;
+        } finally {
+            database.close();
+        }
+    }
+
     /** Null when a factory-baseline restore replaced the identity this check-in was requested for (CYC-2935). */
     static LastCheckinInfo handleResponse(Context context, CheckinResponse response, long requestedFor) throws IOException {
         LastCheckinInfo info = createLastCheckinInfo(response);
@@ -83,6 +115,10 @@ public class CheckinManager {
         ContentResolver resolver = context.getContentResolver();
         for (CheckinResponse.GservicesSetting setting : response.setting) {
             GServices.setString(resolver, setting.name.utf8(), setting.value_.utf8());
+        }
+        // Cyclon (CYC-3890): last, so it marks this identity's settings as saved; forRequest resyncs until it is there.
+        if (info.getAndroidId() > 0) {
+            GServices.setString(resolver, ANDROID_ID, Long.toString(info.getAndroidId()));
         }
 
         return info;

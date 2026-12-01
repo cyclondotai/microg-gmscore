@@ -82,7 +82,8 @@ class CheckinResponseStoreTest {
         val info = CheckinManager.handleResponse(context, response(), 0L)
         assertNotNull(info)
         assertEquals(NEW_ID, LastCheckinInfo.read(context).androidId)
-        assertEquals(listOf("key"), gservices.updates)
+        // android_id comes last and marks this identity's settings as saved (CYC-3890).
+        assertEquals(listOf("key", "android_id"), gservices.updates)
     }
 
     @Test fun aStaleResponseIsDroppedWithItsSettings() {

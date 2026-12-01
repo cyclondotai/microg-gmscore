@@ -38,6 +38,7 @@ import java.util.Iterator;
 import java.util.Map;
 import java.util.Set;
 
+import org.microg.gms.checkin.LastCheckinInfo;
 import org.microg.gms.utils.ExtendedPackageInfo;
 
 /**
@@ -54,6 +55,7 @@ public class GServicesProvider extends ContentProvider {
     public static final Uri PREFIX_URI = Uri.withAppendedPath(CONTENT_URI, "prefix");
 
     private static final String TAG = "GmsServicesProvider";
+    private static final String ANDROID_ID = "android_id";
 
     private DatabaseHelper databaseHelper;
     private Map<String, String> cache = new HashMap<String, String>();
@@ -140,20 +142,19 @@ public class GServicesProvider extends ContentProvider {
         } else {
             for (String name : selectionArgs) {
                 String value;
-                if (cache.containsKey(name)) {
+                if (ANDROID_ID.equals(name)) {
+                    // Only Google and device/profile owner can access android_id
+                    if (Binder.getCallingUid() != Process.myUid() && !callerIsGoogle() && !callerIsOwner()) {
+                        Log.w(TAG, "Rejected access to android_id for package " + getCallingPackage());
+                        continue;
+                    }
+                    Log.d(TAG, "Granted access to android_id for package " + getCallingPackage());
+                    value = androidId();
+                } else if (cache.containsKey(name)) {
                     value = cache.get(name);
                 } else {
                     value = databaseHelper.get(name);
                     cache.put(name, value);
-                }
-                if ("android_id".equals(name)) {
-                    // Only Google and device/profile owner can access android_id
-                    if (Binder.getCallingUid() != Process.myUid() && !callerIsGoogle() && !callerIsOwner()) {
-                        Log.w(TAG, "Rejected access to android_id for package " + getCallingPackage());
-                        value = null;
-                    } else {
-                        Log.d(TAG, "Granted access to android_id for package " + getCallingPackage());
-                    }
                 }
                 if (value != null) {
                     cursor.addRow(new String[]{name, value});
@@ -162,6 +163,32 @@ public class GServicesProvider extends ContentProvider {
         }
         if (cursor.getCount() == 0) return null;
         return cursor;
+    }
+
+    /**
+     * Cyclon (CYC-3890): the stored android_id, else the check-in identity. A factory-baseline restore or an unfinished
+     * check-in leaves gservices.db without it, and Play then sends device ID 1 and is refused. Only a stored value is
+     * cached, so the identity shows as soon as a check-in saves it.
+     */
+    private String androidId() {
+        String value = cache.get(ANDROID_ID);
+        if (value == null || value.isEmpty()) value = databaseHelper.get(ANDROID_ID);
+        if (value == null || value.isEmpty()) {
+            cache.remove(ANDROID_ID);
+            return checkinAndroidId();
+        }
+        cache.put(ANDROID_ID, value);
+        return value;
+    }
+
+    private String checkinAndroidId() {
+        try {
+            long androidId = LastCheckinInfo.read(getContext()).getAndroidId();
+            return androidId > 0 ? Long.toString(androidId) : null;
+        } catch (RuntimeException e) {
+            Log.w(TAG, "No check-in identity for android_id: " + e.getClass().getSimpleName());
+            return null;
+        }
     }
 
     @Override
