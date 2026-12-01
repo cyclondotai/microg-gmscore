@@ -863,7 +863,10 @@ internal class MigrationInstallQueue(private val context: Context,
         synchronized(LOCK) {
             val before = row(id, name)
             val edit = prefs.edit()
-            for (key in listOf("status", "error")) edit.putString("$id:$name:$key", result.getString(key) ?: if (key == "error") result.getString("errorCode") else "unknown")
+            val nowInstalled = result.getBoolean("installed") && result.getLong("installed_version_code") >= expectedVersion(id, name)
+            val statusToSave = if (nowInstalled && result.getString("status") != "removed") "installed" else result.getString("status") ?: "unknown"
+            edit.putString("$id:$name:status", statusToSave)
+            edit.putString("$id:$name:error", result.getString("error") ?: result.getString("errorCode"))
             // Backfill a real display title learned later from Aurora when catalog metadata only has the package name.
             val existingTitle = prefs.getString("$id:$name:title", null)?.trim()
             if (existingTitle.isNullOrEmpty() || existingTitle == name) {
@@ -876,7 +879,6 @@ internal class MigrationInstallQueue(private val context: Context,
             edit.putBoolean("$id:$name:installed", result.getBoolean("installed"))
             edit.putBoolean("$id:$name:terminal", result.getBoolean("terminal"))
             edit.putLong("$id:$name:installedVersion", result.getLong("installed_version_code"))
-            val nowInstalled = result.getBoolean("installed") && result.getLong("installed_version_code") >= expectedVersion(id, name)
             if (!nowInstalled) {
                 val transientReadFailure = result.getString("error") == "store_unavailable" ||
                     result.getString("status").isNullOrEmpty() || result.getString("status") == "unknown"
@@ -1054,8 +1056,11 @@ internal class MigrationInstallQueue(private val context: Context,
         for (key in listOf("title", "icon_url", "developer_name", "error", "status")) putString(key, prefs.getString("$id:$name:$key", null))
         putLong("version_code", prefs.getLong("$id:$name:expectedVersion", 0))
         putLong("installed_version_code", prefs.getLong("$id:$name:installedVersion", 0))
-        putBoolean("installed", prefs.getBoolean("$id:$name:installed", false))
-        putBoolean("terminal", prefs.getBoolean("$id:$name:terminal", false))
+        val installed = prefs.getBoolean("$id:$name:installed", false)
+        val terminal = prefs.getBoolean("$id:$name:terminal", false)
+        putBoolean("installed", installed)
+        putBoolean("terminal", terminal)
+        if (installed && terminal && getString("status") != "removed") putString("status", "installed")
     }
     /**
      * The lowest version that counts as installed: the one Switch listed, or, once the app fell back to the phone's
@@ -1295,6 +1300,7 @@ internal class MigrationInstallQueue(private val context: Context,
                 result = ownerReview(result, "installation_verification_required")
             }
             if (!satisfies(name, result, id)) result.putBoolean("installed", false)
+            else if (result.getString("status") != "removed") result.putString("status", "installed")
             val terminal = result.getBoolean("installed") || (!isPending(id, name) &&
                 result.getString("status") in TERMINAL && result.getString("error") != "store_unavailable")
             result.putBoolean("terminal", terminal)

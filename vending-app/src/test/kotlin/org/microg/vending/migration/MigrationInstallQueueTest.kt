@@ -503,4 +503,28 @@ class MigrationInstallQueueTest {
         assertEquals(1, installs)
     }
 
+    @Test fun installedSatisfyingTargetNormalizesStaleInstallingStatusAndHealsSavedRow() {
+        val queue = MigrationInstallQueue(context) { operation, _ ->
+            if (operation == 2) state("installing", false, 0)
+            else state("installing", true, 12).apply { putBoolean("package_present", true) }
+        }
+        val id = queue.beginTransfer()
+        queue.select(selected())
+        queue.finishSelection(id)
+        queue.dispatch("org.example.app", id)
+        val summary = queue.summary(id)
+        assertTrue(summary.getBoolean("all_installed"))
+        assertTrue(summary.getBoolean("complete"))
+        val receipt = summary.getParcelableArray("cyclon_app_results")!!.single() as Bundle
+        assertEquals("installed", receipt.getString("status"))
+        assertTrue(receipt.getBoolean("installed"))
+        assertTrue(receipt.getBoolean("terminal"))
+
+        // Also self-heals a previously persisted terminal row frozen with status="installing".
+        val prefs = context.getSharedPreferences("migration-installs", Context.MODE_PRIVATE)
+        prefs.edit().putString("$id:org.example.app:status", "installing").commit()
+        val healed = queue.summary(id).getParcelableArray("cyclon_app_results")!!.single() as Bundle
+        assertEquals("installed", healed.getString("status"))
+    }
+
 }
