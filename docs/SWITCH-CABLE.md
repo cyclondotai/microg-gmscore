@@ -30,7 +30,9 @@ The cable path uses:
 - tx9: final-hold ResultReceiver. Result1 releases setup to Aurora's background
   work, with `cyclon_app_results`, `all_installed` and explicit
   `cyclon_hold_state=released_to_aurora`. It does not assert all apps installed.
-- tx22 shares availability lookup, tx3 reports no early update. Optional Google
+- tx22 shares availability lookup, tx3 reports no early update. tx6 (an Android
+  phone's Play backup for one of the phone's Google accounts) is read through
+  Aurora (CYC-3889, `vending-app/MIGRATION.md`). Optional Google
   cloud/source-device/preinstall collections are empty. P2P transfer-order tx20
   and Google restore/install machinery are not implemented. This is not a Play
   Store emulator or a replacement for all20 setup operations.

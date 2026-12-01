@@ -66,6 +66,8 @@ internal class AuroraMigrationWire(private val binder: IBinder) {
             4, 5 -> "automatic_update_hold"
             6 -> "anonymous_prepare"
             8 -> "prioritize_downloads"
+            // Play's backup of the other phone in an Android-to-Android copy, for one Google account (CYC-3889).
+            9 -> "backup_documents"
             else -> error("Unknown Aurora migration control")
         }
         if (!capabilities.getBoolean(feature)) return Bundle().apply {

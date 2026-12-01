@@ -1,8 +1,10 @@
 # Android Switch app restoration (CYC-700)
 
 FakeStore implements `com.android.vending.setup.IPlaySetupServiceV2.BIND` and
-hands app acquisition to the image's Aurora bridge. Migration stays anonymous:
-the account name in Switch requests never goes to Aurora.
+hands app acquisition to the image's Aurora bridge. iPhone catalog matching stays
+anonymous: the account name in Switch's tx7/tx22 requests never goes to Aurora.
+An Android-to-Android copy's Play backup (tx6, below) is kept per Google account,
+so that request names the account Switch asks for.
 
 ## Contract evidence
 
@@ -30,11 +32,55 @@ Evidence is Android Switch 1140078, `src/sources/defpackage/` in the retained
   session receipt. Recoverable catalog failure also returns an operation-level
   `error` Bundle (`reason`, `exception_type`; `lqm.java:20-24`, `lqj.java:62-64`).
 - Setup options (12) are from `ejj.java:101-168`. Matched apps have document type3
-  (`hmg.java:550,588-590`); absent/type0 supports legacy clients. Other document
-  types return an explicit error. Restore source is provenance, not an account.
+  (`hmg.java:550,588-590`); Play backup documents have type2 (Switch 1167148
+  `eko.c`: `documents_type` is the first document's `AppDetails.y`, which
+  `eqc.o(bundle, account, 2)` sets for tx6); absent/type0 supports legacy
+  clients. Other document types return an explicit error. Restore source is provenance, not an account.
   Aurora always installs full APKs, so pre-archiving is never performed. These
   three options are persisted and forwarded; Google cloud/data restoration,
   priority, network policy and pre-setup install ordering are not implemented.
+
+## Android-to-Android: Play backup (tx6, CYC-3889)
+
+Evidence: Switch 1167148 and the Play Store 50.7.37 (`Phonesky.apk`, versionCode
+85073730) from a Pixel factory image; no Google code is copied.
+
+- Switch's `MigrationManager.fetchAppData` runs after the other phone's summary
+  (protocol states `AWAITING_ADD_ACCOUNT` → `INDEXING` → `SUMMARY_RECEIVED`). It
+  reads the phone's `com.google` accounts; with none it logs "Zero accounts on the
+  device, not fetching apps" and shows no Apps row. Otherwise it calls tx6
+  `getBackupDocuments(account, sourceAndroidId)` once per account (`eok.f`,
+  coroutine client `lxp`) and unions the answers, the first account winning a
+  package. It never calls tx7/tx22 for an Android phone.
+- Retry: `lxt.k` throws on an `error` Bundle (`reason`, `exception_type`) and a
+  missing `document_groups` fails validation (`cfp` case 8, legacy `eqc.m`); both
+  retry, `backup_max_get_packages_for_device_retry_calls` = 2 (three tries) with
+  `backup_sleep_between_play_retries_ms` = 4000 between them.
+- Play answers tx6 with `GET https://android.clients.google.com/fdfe/getBackupDocumentChoices?raid=<source Android ID, Long.toString>`
+  with the account's DFE session (`apov` → `uxv.S` → `nwn.bk`), after uploading
+  the device configuration (its failure is ignored). The answer is
+  `ResponseWrapper.payload` field 45: field 1 restorable and field 3 unrestorable
+  `BackupDocumentInfo`s (1 docid, 2 title, 3 version code, 4 thumbnail, 5 restore
+  priority, 8 install details, 9 the DocV2 document, 10 install before setup
+  completes, 11 unrestorable reason, 12 pre-archival ranking, 13 no
+  pre-archiving, 14 optimized for the device). Aurora reads it (op 9).
+- Play's Bundle (`atbp.B` over `aqzq.s`, `aprk.a`): each document has the catalog
+  keys above (`version_code` is an Int there; Switch never reads it, so FakeStore
+  keeps its Long) plus `doc_type=2`, `authAccount`, `is_required`, `is_default`,
+  `install_before_setup_complete`, `priority` (1 before setup or rank < 100, else
+  3), `network_type` and `is_visible`. Restorable documents go in
+  `document_groups` (FakeStore: one group, "Apps from your previous phone"),
+  unrestorable ones in `unrestorable_document_groups`. Play's error answer is
+  `error` alone (`atbp.y`: `no_account`, `network_failure`, `unknown`).
+- FakeStore answers an outage, the network, Play's 429/5xx or a token still
+  coming with Play's error alone, so Switch asks again; an account that is not
+  on the phone, no backup (404), an Aurora without op 9, or a bad request answer
+  an empty `document_groups` without an error, so Switch moves on. An app an
+  earlier account of the same copy restores is left out of a later account's
+  unrestorable list. Chosen documents come back through tx12 (type 2) and install
+  like matched iPhone apps, with the listing account tried first by Aurora.
+- tx20 `getP2pRestoreTransferOrder` (`package_names` in and out) is not called
+  by Switch 1167148 and stays unimplemented.
 
 ## Sessions and recovery
 

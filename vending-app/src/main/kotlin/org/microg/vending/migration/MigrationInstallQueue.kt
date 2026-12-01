@@ -1618,6 +1618,12 @@ internal class MigrationInstallQueue(private val context: Context,
         storeCall?.let { sentOptions?.invoke(operation, options); it(operation, name) }
             ?: AuroraMigrationClient(context).use { it.call(operation, name, options) }
     } catch (_: Exception) { unavailable(name, "store_unavailable").apply { putBoolean("recoverable", true) } }
+    /**
+     * CYC-3889: Play's backup of the other phone ([androidId], Switch's source device) for the phone's Google account
+     * [account], read by Aurora (op 9): `documents` and `unrestorable`, or `error` with `recoverable`.
+     */
+    fun backupDocuments(account: String, androidId: Long): Bundle =
+        control(9, Bundle().apply { putString("account", account); putLong("android_id", androidId) })
     fun control(operation: Int, options: Bundle = options(session())): Bundle = try {
         controlCall?.invoke(operation, options) ?: AuroraMigrationClient(context).use { it.control(operation, options) }
     } catch (_: Exception) { Bundle().apply { putBoolean("success", false); putBoolean("recoverable", true); putString("error", "store_unavailable") } }

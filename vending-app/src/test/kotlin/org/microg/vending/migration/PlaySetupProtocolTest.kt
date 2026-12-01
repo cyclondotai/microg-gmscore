@@ -34,6 +34,8 @@ class PlaySetupProtocolTest {
     private var pauseSucceeds = true
     private var ready = true
     private var supportsHold = true
+    /** Aurora's answer to op 9 (Play's backup of the other phone, CYC-3889). */
+    private var backupAnswer: (Bundle) -> Bundle = { Bundle().apply { putBoolean("success", true) } }
     private lateinit var queue: MigrationInstallQueue
     private lateinit var protocol: PlaySetupProtocol
 
@@ -50,6 +52,7 @@ class PlaySetupProtocolTest {
             }
         }, controlCall = { operation, options ->
             controls += operation to Bundle(options)
+            if (operation == 9) return@MigrationInstallQueue backupAnswer(options)
             Bundle().apply {
                 putBoolean("automatic_update_hold", supportsHold)
                 putBoolean("owner_approved_retry", true)
@@ -160,10 +163,9 @@ class PlaySetupProtocolTest {
     }
 
     @Test fun optionalGoogleCatalogTransactionsReturnEmptyGroups() {
-        for (code in listOf(4, 5, 6, 21)) {
+        for (code in listOf(4, 5, 21)) {
             val result = bundle(code) {
                 if (code != 21) writeString("owner-account-is-never-forwarded")
-                if (code == 6) writeLong(123456789L)
             }
             assertNotNull(result.getParcelableArray("document_groups"))
             assertTrue(resultDocuments(result, "document_groups").isEmpty())
@@ -316,6 +318,126 @@ class PlaySetupProtocolTest {
         assertEquals(3, retained.getInt("documents_type"))
         assertEquals(7, retained.getInt("restore_source"))
         assertTrue(retained.getBoolean("disable_pre_archiving"))
+    }
+
+    private fun backupDocument(name: String, title: String, available: Boolean = true, error: String? = null) = Bundle().apply {
+        putString("package_name", name); putString("title", title); putString("icon_url", "https://example.org/$name.png")
+        putLong("version_code", 9); putLong("install_size", 4_000_000); putBoolean("is_paid", false)
+        putInt("availability", if (available) 1 else 2)
+        if (error != null) { putString("error", error); putString("status", "unavailable"); putBoolean("recoverable", false) }
+    }
+
+    private fun backupAnswer(documents: List<Bundle>, unrestorable: List<Bundle> = emptyList()) = Bundle().apply {
+        putBoolean("success", true)
+        putParcelableArrayList("documents", ArrayList(documents)); putParcelableArrayList("unrestorable", ArrayList(unrestorable))
+    }
+
+    private fun backupDocuments(account: String? = OWNER, androidId: Long = SOURCE) = bundle(6) {
+        writeString(account); writeLong(androidId)
+    }
+
+    /** CYC-3889: Switch's fetchAppData asks this for each Google account right after the other phone's summary. */
+    @Test fun backupDocumentsListThePlayBackupOfTheOtherPhoneInThePlayStoresShape() {
+        backupAnswer = {
+            backupAnswer(listOf(backupDocument(APP, "Example app").apply { putInt("backup_priority", 5); putBoolean("install_before_setup", true) },
+                backupDocument("org.example.later", "Later app").apply { putInt("backup_priority", 400) }),
+                listOf(backupDocument(MISSING, "Elsewhere", available = false, error = "app_not_supported")))
+        }
+        val result = backupDocuments()
+        assertNull(result.getBundle("error"))
+        val (request) = controls.filter { it.first == 9 }.map { it.second }
+        assertEquals(OWNER, request.getString("account")); assertEquals(SOURCE, request.getLong("android_id"))
+        val listed = resultDocuments(result, "document_groups").associateBy { it.getString("package_name") }
+        assertEquals(setOf(APP, "org.example.later"), listed.keys)
+        val app = listed.getValue(APP)
+        assertEquals("Example app", app.getString("title")); assertEquals(4_000_000L, app.getLong("install_size"))
+        assertEquals(2, app.getInt("doc_type")); assertEquals(OWNER, app.getString("authAccount"))
+        assertTrue(app.getBoolean("is_default")); assertFalse(app.getBoolean("is_required")); assertTrue(app.getBoolean("is_visible"))
+        assertEquals(1, app.getInt("priority")); assertEquals(1, app.getInt("network_type"))
+        assertTrue(app.getBoolean("install_before_setup_complete"))
+        val later = listed.getValue("org.example.later")
+        assertEquals(3, later.getInt("priority")); assertEquals(0, later.getInt("network_type"))
+        assertFalse(later.getBoolean("install_before_setup_complete"))
+        val missing = resultDocuments(result, "unrestorable_document_groups").single()
+        assertEquals(MISSING, missing.getString("package_name")); assertEquals(2, missing.getInt("availability"))
+        // The copy's session knows each app's name and icon, and the one Play cannot restore.
+        val id = queue.currentSessionId()!!
+        val prefs = context.getSharedPreferences("migration-installs", 0)
+        assertEquals("Example app", prefs.getString("$id:$APP:title", null))
+        assertEquals(9L, prefs.getLong("$id:$APP:expectedVersion", 0))
+        assertEquals(setOf(MISSING), prefs.getStringSet("$id:excluded", null))
+        // Switch hands the chosen backup documents back with documents_type 2 (eko.c): they are installed.
+        val chosen = Bundle(app)
+        val accepted = bundle(12) {
+            parcelable(Bundle().apply { putParcelableArray("documents", arrayOf(chosen)); putInt("documents_type", 2); putInt("restore_source", 1) })
+        }
+        assertTrue(accepted.getBoolean("accepted"))
+        assertEquals(setOf(APP), queue.selected()); assertEquals(setOf(APP), queue.pending())
+        assertTrue(queue.isAndroidD2dTransfer())
+    }
+
+    @Test fun aPassingFailureIsPlaysErrorAloneSoSwitchAsksAgain() {
+        backupAnswer = { Bundle().apply { putBoolean("success", false); putBoolean("recoverable", true); putString("error", "unavailable") } }
+        val result = backupDocuments()
+        assertEquals("unavailable", result.getBundle("error")!!.getString("reason"))
+        assertNotNull(result.getBundle("error")!!.getString("exception_type"))
+        assertNull(result.getParcelableArray("document_groups"))
+        // Aurora unreachable: the queue's control call answers store_unavailable, also asked again.
+        backupAnswer = { throw IllegalStateException("Aurora migration bridge timed out") }
+        assertEquals("store_unavailable", backupDocuments().getBundle("error")!!.getString("reason"))
+    }
+
+    @Test fun anAuroraTooSlowToAnswerIsAskedAgainBySwitch() {
+        val previous = PlaySetupProtocol.backupSeconds
+        PlaySetupProtocol.backupSeconds = 1
+        try {
+            backupAnswer = { Thread.sleep(3_000); backupAnswer(listOf(backupDocument(APP, "Example app"))) }
+            val result = backupDocuments()
+            assertEquals("network_failure", result.getBundle("error")!!.getString("reason"))
+            assertNull(result.getParcelableArray("document_groups"))
+        } finally { PlaySetupProtocol.backupSeconds = previous }
+    }
+
+    @Test fun noBackupNoAccountOrAnOlderAuroraAnswerNoAppsWithoutAnError() {
+        for (answer in listOf(
+            Bundle().apply { putBoolean("success", false); putBoolean("recoverable", false); putString("error", "not_found") },
+            Bundle().apply { putBoolean("success", false); putBoolean("recoverable", false); putString("error", "no_google_account") },
+            Bundle().apply { putBoolean("success", false); putBoolean("unsupported", true); putBoolean("recoverable", true); putString("error", "bridge_update_required") },
+            backupAnswer(emptyList()),
+        )) {
+            backupAnswer = { answer }
+            val result = backupDocuments()
+            assertNull(result.getBundle("error"))
+            assertNotNull(result.getParcelableArray("document_groups"))
+            assertTrue(resultDocuments(result, "document_groups").isEmpty())
+        }
+    }
+
+    @Test fun aRequestNamingNoAccountOrPhoneDoesNotReachAurora() {
+        assertTrue(resultDocuments(backupDocuments(account = null), "document_groups").isEmpty())
+        assertTrue(resultDocuments(backupDocuments(androidId = 0L), "document_groups").isEmpty())
+        assertTrue(controls.none { it.first == 9 })
+    }
+
+    @Test fun anAppAnEarlierAccountRestoresIsNotLeftOutBecauseALaterOneCannot() {
+        backupAnswer = { request ->
+            if (request.getString("account") == OWNER) backupAnswer(listOf(backupDocument(APP, "Example app")))
+            else backupAnswer(emptyList(), listOf(backupDocument(APP, "Example app", available = false, error = "app_not_supported"),
+                backupDocument(MISSING, "Elsewhere", available = false, error = "app_not_supported")))
+        }
+        assertEquals(listOf(APP), resultDocuments(backupDocuments(), "document_groups").map { it.getString("package_name") })
+        val second = backupDocuments(account = "second@example.com")
+        assertEquals(listOf(MISSING), resultDocuments(second, "unrestorable_document_groups").map { it.getString("package_name") })
+        val id = queue.currentSessionId()!!
+        assertEquals(setOf(MISSING), context.getSharedPreferences("migration-installs", 0).getStringSet("$id:excluded", null))
+    }
+
+    @Test fun backupDocumentsWaitForAnAppStoreThatCanHoldUpdates() {
+        bundle(13) { parcelable(null); parcelable(Bundle()) } // Switch's pause records that the copy needs Aurora's hold
+        supportsHold = false
+        val result = backupDocuments()
+        assertEquals("StoreUpdateRequiredException", result.getBundle("error")!!.getString("exception_type"))
+        assertTrue(controls.none { it.first == 9 })
     }
 
     @Test fun unsupportedDocumentTypeIsNotEnqueued() {
@@ -540,6 +662,9 @@ class PlaySetupProtocolTest {
     companion object {
         private const val APP = "org.example.app"
         private const val MISSING = "org.example.missing"
+        private const val OWNER = "owner@example.com"
+        /** The other phone's Android ID as Switch sends it: 64 bits, so a Long that may be negative. */
+        private const val SOURCE = -0x3a5b0c0d0e0f1011L
     }
 }
 
