@@ -629,8 +629,12 @@ internal class MigrationInstallQueue(private val context: Context,
         }
         check(edit.commit())
     }
-    fun recordCatalog(documents: List<Bundle>) = synchronized(LOCK) {
-        val id = session(); val edit = prefs.edit()
+    fun recordCatalog(documents: List<Bundle>, expectedSession: String? = null) = synchronized(LOCK) {
+        val id = if (expectedSession != null) {
+            if (currentSessionId() != expectedSession || prefs.getBoolean("$expectedSession:selection_closed", false)) return@synchronized
+            expectedSession
+        } else session()
+        val edit = prefs.edit()
         val excluded = documents.filter { it.getInt("availability") != 1 && it.getString("error") != "provided_by_os" }
         val names = documents.map { it.getString("package_name")!! }.toSet()
         val previousExcluded = prefs.getStringSet("$id:excluded", emptySet()).orEmpty()
@@ -661,6 +665,9 @@ internal class MigrationInstallQueue(private val context: Context,
         if (doc.containsKey("install_size")) {
             val size = doc.getLong("install_size")
             if (size > 0L) edit.putLong("$id:$name:installSize", size)
+        }
+        doc.getString("authAccount")?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            edit.putString("$id:$name:auth_account", it)
         }
     }
     fun select(documents: List<Bundle>) {
@@ -1510,6 +1517,9 @@ internal class MigrationInstallQueue(private val context: Context,
                 putBoolean("owner_account_approved", ownerAccount)
                 // summary() queues a download Play refuses the anonymous session once more for the Google account.
                 putBoolean("owner_retry_on_refusal", !ownerAccount)
+                prefs.getString("$id:$name:auth_account", null)?.takeIf { it.isNotBlank() }?.let {
+                    putString("preferred_account", it)
+                }
                 if (priorityRank >= 0) {
                     putBoolean("priority", true)
                     putInt("priority_rank", priorityRank)

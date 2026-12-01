@@ -200,7 +200,7 @@ internal class PlaySetupProtocol(open: () -> MigrationInstallQueue,
      * answers no apps without an error, so Switch moves on to the next account at once.
      */
     private fun backup(account: String?, androidId: Long): Bundle {
-        queue.catalogSession()
+        val session = queue.catalogSession()
         if (account.isNullOrBlank() || androidId == 0L) return emptyDocuments()
         if (!queue.storeReady()) return playError("Update App Store before transferring apps", "StoreUpdateRequiredException")
         val call = lookups.submit<Bundle> { queue.backupDocuments(account, androidId) }
@@ -218,19 +218,21 @@ internal class PlaySetupProtocol(open: () -> MigrationInstallQueue,
             return playError(reason, "BackupDocumentsUnavailableException")
         }
         fun documents(key: String) = answer.getParcelableArrayList<Bundle>(key).orEmpty()
-            .filter { !it.getString("package_name").isNullOrBlank() && !it.getString("title").isNullOrBlank() }
+            .filter {
+                val pkg = it.getString("package_name")
+                !pkg.isNullOrBlank() && pkg.length <= 255 && PACKAGE.matches(pkg) && !it.getString("title").isNullOrBlank()
+            }
             .map { switchDocument(it, account) }
         val restorable = documents("documents")
         // Switch keeps the first account's answer for an app another account also lists (fetchAppData's sets): an app an
         // earlier account of this copy restores is not left out of it because a later one cannot.
-        val session = queue.currentSessionId()
         val listed = synchronized(backupLock) {
             ((if (backupSession == session) backupRestorable else emptySet()) + restorable.map { it.getString("package_name")!! })
                 .also { backupSession = session; backupRestorable = it }
         }
         val unrestorable = documents("unrestorable").filter { it.getString("package_name") !in listed }
         val all = restorable + unrestorable
-        queue.recordCatalog(all)
+        queue.recordCatalog(all, expectedSession = session)
         Log.i(TAG, "Play backup of the other phone: ${restorable.size} apps, ${unrestorable.size} it cannot restore")
         return PlaySetupService.catalog(all)
     }

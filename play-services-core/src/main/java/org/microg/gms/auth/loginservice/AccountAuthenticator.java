@@ -134,11 +134,34 @@ public class AccountAuthenticator extends AbstractAccountAuthenticator {
      */
     static boolean isImageStore(Context context, String requestingPackage, String overridePackage) {
         if (!IMAGE_STORES.contains(requestingPackage) || !"com.android.vending".equals(overridePackage)) return false;
+        return isSystemImageStore(context, requestingPackage);
+    }
+
+    private static boolean isSystemImageStore(Context context, String packageName) {
         try {
-            ApplicationInfo info = context.getPackageManager().getApplicationInfo(requestingPackage, 0);
+            ApplicationInfo info = context.getPackageManager().getApplicationInfo(packageName, 0);
             return (info.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
         } catch (PackageManager.NameNotFoundException e) {
             return false;
+        }
+    }
+
+    /**
+     * CYC-3889: Grants the image's preinstalled app store(s) visibility to an owner's Google account so Aurora can
+     * enumerate and fetch Play tokens for accounts Switch passes by name, even when default account visibility is off.
+     * Cyclon's hidden device account is never exposed.
+     */
+    public static void grantImageStoreAccountVisibility(Context context, AccountManager accountManager, Account account) {
+        if (SDK_INT < 26 || account == null || !DeviceAccount.INSTANCE.mayShow(context, account)) return;
+        for (String storePackage : IMAGE_STORES) {
+            if (!isSystemImageStore(context, storePackage)) continue;
+            try {
+                if (accountManager.getAccountVisibility(account, storePackage) != VISIBILITY_VISIBLE) {
+                    accountManager.setAccountVisibility(account, storePackage, VISIBILITY_VISIBLE);
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to grant account visibility to " + storePackage, e);
+            }
         }
     }
 
