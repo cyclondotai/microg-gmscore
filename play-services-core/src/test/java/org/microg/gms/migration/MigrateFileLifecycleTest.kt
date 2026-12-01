@@ -129,4 +129,19 @@ class MigrateFileLifecycleTest {
         assertTrue(completed.done.await(6, TimeUnit.SECONDS)); assertEquals(1, completed.result)
         assertEquals(listOf("scan_volume" to null), provider.calls)
     }
+
+    @Test fun androidD2dSystemPublishAcquiresRestoreTransportWithoutIosMetadata() {
+        val context = RuntimeEnvironment.getApplication()
+        val provider = RestoreTransportProvider()
+        ShadowContentResolver.registerProviderInternal("ai.cyclon.migration.restore", provider)
+        installRestoreTransportOwner(context)
+        val helper = EmptyMigrateHelper(Binder.getCallingUid(), context)
+        val input = source(byteArrayOf(1, 2, 3))
+        call(helper, 3, Callback()) { writeString("com.android.providers.telephony"); writeInt(1); input.writeToParcel(this, android.os.Parcelable.PARCELABLE_WRITE_RETURN_VALUE) }
+        val staged = Callback()
+        call(helper, 4, staged) { writeString("com.android.providers.telephony") }
+        assertTrue(staged.done.await(6, TimeUnit.SECONDS)); assertEquals(1, staged.result)
+        assertTrue("Expected acquire call for Android D2D system restore artifact, got ${provider.calls}",
+            provider.calls.any { it.first == "acquire" })
+    }
 }

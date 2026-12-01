@@ -59,6 +59,7 @@ class MigrateHelperService : Service() {
 internal class EmptyMigrateHelper(uid: Int, private val context: Context? = null) : MigrationBinder(HELPER, uid) {
     private val store by lazy { context?.let { MigrationArtifactStore(it) } }
     @Volatile private var stagingStarted = false
+    @Volatile private var transportAcquired = false
     private data class Write(val file: ParcelFileDescriptor, val completed: CompletableFuture<Unit>, val id: String = java.util.UUID.randomUUID().toString())
     private val writes = mutableMapOf<String, Write>()
     @Synchronized private fun startWrite(name: String, file: ParcelFileDescriptor) {
@@ -80,6 +81,16 @@ internal class EmptyMigrateHelper(uid: Int, private val context: Context? = null
             check(remoteSuccess) { "Peer reported migration failure" }
             write.completed.get(5, TimeUnit.SECONDS)
             requireNotNull(store).publish(name, write.id)
+            // Android D2D SystemRestoreService opens BackupManager.beginRestoreSession(null, null)
+            // directly without invoking iOS tx 7; acquire the migration restore transport lease as
+            // soon as a system restore artifact is published so SMS/call logs/settings restore (CYC-3889).
+            if (name in SYSTEM_RESTORE_ARTIFACTS && !transportAcquired) {
+                context?.let {
+                    runCatching { MigrationRestoreTransport(it).acquire() }
+                        .onSuccess { transportAcquired = true }
+                        .onFailure { err -> Log.w("GmsSwitchSupport", "D2D restore transport acquire skipped (${err.javaClass.simpleName})") }
+                }
+            }
         } finally {
             write.file.close()
             if (!write.completed.isDone) write.completed.cancel(true)
@@ -178,6 +189,16 @@ internal class EmptyMigrateHelper(uid: Int, private val context: Context? = null
         }
         reply?.writeNoException()
         return true
+    }
+    companion object {
+        private val SYSTEM_RESTORE_ARTIFACTS = setOf(
+            "@pm@",
+            "android",
+            "com.android.providers.settings",
+            "com.android.providers.telephony",
+            "com.android.calllogbackup",
+            "com.android.wallpaperbackup",
+        )
     }
 }
 

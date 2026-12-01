@@ -301,6 +301,7 @@ internal class MigrationInstallQueue(private val context: Context,
     private fun newSession(run: String? = null, deferBulk: Boolean = false): String {
         val id = UUID.randomUUID().toString()
         val edit = prefs.edit().putString("current_session", id).putString("sessions", (listOf(id) + sessions()).joinToString(","))
+            .putLong("$id:created_at", System.currentTimeMillis())
         val handoffSession = prefs.getString("handoff_session", null)
         var supersededDeferredId: String? = null
         if (run != null) {
@@ -1067,6 +1068,27 @@ internal class MigrationInstallQueue(private val context: Context,
     }
     private fun satisfies(name: String, result: Bundle, id: String): Boolean = result.getBoolean("installed") &&
         result.getLong("installed_version_code") >= expectedVersion(id, name)
+    /**
+     * An Aurora `installed` row whose package is absent on Android is a stale receipt from an earlier run
+     * (not "Removed by you" in this transfer) when it predates this session and this session never
+     * dispatched, acknowledged, or installed the app (CYC-3889).
+     */
+    private fun normalizeStalePriorInstall(id: String, name: String, result: Bundle): Bundle {
+        if (result.getString("status") != "installed" ||
+            result.getBoolean("installed") || result.getBoolean("package_present")) return result
+        val downloadedAt = result.getLong("downloaded_at", 0L)
+        val createdAt = prefs.getLong("$id:created_at", 0L)
+        val touchedBySession = prefs.getBoolean("$id:$name:install_dispatched", false) ||
+            prefs.getBoolean("$id:$name:acknowledged", false) ||
+            prefs.getBoolean("$id:$name:ever_installed", false)
+        if (downloadedAt <= 0L || createdAt <= 0L || downloadedAt >= createdAt || touchedBySession) return result
+        return Bundle(result).apply {
+            putString("status", "none")
+            putLong("version_code", 0L)
+            putInt("progress", 0)
+            putLong("downloaded_bytes", 0L)
+        }
+    }
     private fun removed(result: Bundle): Boolean = result.getString("status") == "installed" &&
         !result.getBoolean("installed") && !result.getBoolean("package_present")
     private fun olderAttempt(name: String, result: Bundle, id: String): Boolean {
@@ -1215,11 +1237,12 @@ internal class MigrationInstallQueue(private val context: Context,
             // Aurora's answer is stale when the app changed since it was asked, or an install request for it is still
             // waiting on Aurora: keep what was saved (open while in flight) and check it next time. An app that became
             // open after the others were asked is checked next time too, so Aurora is never called under the lock.
-            val current = asked[name]
-            if (current == null || key(id, name) in IN_FLIGHT || revision(id, name) != revs[name]) {
+            val rawCurrent = asked[name]
+            if (rawCurrent == null || key(id, name) in IN_FLIGHT || revision(id, name) != revs[name]) {
                 if (key(id, name) !in IN_FLIGHT) stale += name
                 return@map saved.apply { if (isPending(id, name) || key(id, name) in IN_FLIGHT) putBoolean("terminal", false) }
             }
+            val current = normalizeStalePriorInstall(id, name, rawCurrent)
             var result = saved.apply {
                 if (current.getString("status") != "none") { remove("error"); remove("errorCode") }
                 if (current.getString("title") == name) current.remove("title")
@@ -1448,8 +1471,9 @@ internal class MigrationInstallQueue(private val context: Context,
             val request = synchronized(LOCK) {
                 // The owner retried while Aurora was asked: decide in the next round, with nothing changed by this stale answer.
                 if (revision(id, name) != asked) return false
-                adoptGoogleAccount(id, name, current)
-                decide(name, id, current, approvedRetry)?.also { bump(id, name) }
+                val normalized = normalizeStalePriorInstall(id, name, current)
+                adoptGoogleAccount(id, name, normalized)
+                decide(name, id, normalized, approvedRetry)?.also { bump(id, name) }
             } ?: return true
             if (request.done != null) return request.done
             // Aurora tries every account in this one request: no second one for the Google account follows (CYC-2499).
