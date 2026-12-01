@@ -107,6 +107,7 @@ class MigrateFileLifecycleTest {
         call(helper, 7, ready) {}
         assertTrue(ready.done.await(6, TimeUnit.SECONDS)); assertEquals(1, ready.result)
         assertEquals(listOf("scan_volume" to null, "acquire" to null), provider.calls)
+        assertEquals(listOf(true), provider.acquireBatchPublished)
         MigrationBackupTransport(context).use { transport ->
             assertEquals(0, transport.startRestore(1, arrayOf(PackageInfo().apply { packageName = "@pm@" })))
             // A failed attempt also calls finishRestore before Switch schedules its retry.
@@ -128,5 +129,98 @@ class MigrateFileLifecycleTest {
         call(EmptyMigrateHelper(Binder.getCallingUid(), context), 7, completed) {}
         assertTrue(completed.done.await(6, TimeUnit.SECONDS)); assertEquals(1, completed.result)
         assertEquals(listOf("scan_volume" to null), provider.calls)
+    }
+
+    private fun stage(helper: IBinder, name: String): Int {
+        val input = source(byteArrayOf(1, 2, 3))
+        call(helper, 3, Callback()) { writeString(name); writeInt(1); input.writeToParcel(this, android.os.Parcelable.PARCELABLE_WRITE_RETURN_VALUE) }
+        val staged = Callback()
+        call(helper, 4, staged) { writeString(name) }
+        assertTrue(staged.done.await(6, TimeUnit.SECONDS))
+        return staged.result
+    }
+
+    private fun installTelephony(context: android.content.Context) = PackageInfo().apply {
+        packageName = "com.android.providers.telephony"
+        setLongVersionCode(37)
+        signingInfo = Shadow.newInstanceOf(SigningInfo::class.java).apply {
+            shadowOf(this).setSignatures(arrayOf(Signature(byteArrayOf(1, 2, 3))))
+        }
+    }.also { shadowOf(context.packageManager).installPackage(it) }
+
+    @Test fun androidD2dPmPublishAcquiresRestoreTransportOnceAfterBatchStarted() {
+        val context = RuntimeEnvironment.getApplication()
+        val provider = RestoreTransportProvider()
+        ShadowContentResolver.registerProviderInternal("ai.cyclon.migration.restore", provider)
+        installRestoreTransportOwner(context)
+        val helper = EmptyMigrateHelper(Binder.getCallingUid(), context)
+        assertEquals(1, stage(helper, "@pm@"))
+        assertEquals(listOf("batchStarted", "acquire"), provider.calls.map { it.first })
+        assertEquals(listOf(true), provider.acquireBatchPublished)
+        // Later system artifacts of the same copy keep the one lease.
+        assertEquals(1, stage(helper, "com.android.providers.telephony"))
+        assertEquals(1, stage(helper, "com.android.providers.settings"))
+        assertEquals(listOf(true), provider.acquireBatchPublished)
+    }
+
+    @Test fun telephonyPublishAloneNeverAcquiresTheTransportBeforeTx7() {
+        // An iPhone copy publishes its converted telephony archive through tx3/tx4 but never a peer @pm@.
+        val context = RuntimeEnvironment.getApplication()
+        val provider = RestoreTransportProvider()
+        ShadowContentResolver.registerProviderInternal("ai.cyclon.migration.restore", provider)
+        installRestoreTransportOwner(context)
+        val helper = EmptyMigrateHelper(Binder.getCallingUid(), context)
+        assertEquals(1, stage(helper, "com.android.providers.telephony"))
+        assertEquals(listOf("batchStarted"), provider.calls.map { it.first })
+        assertTrue(provider.acquireBatchPublished.isEmpty())
+    }
+
+    @Test fun androidD2dPmAcquireFailureDoesNotFailStaging() {
+        // A copy started outside Transfer Phone has no companion lease to take.
+        val context = RuntimeEnvironment.getApplication()
+        val provider = RestoreTransportProvider().apply { success = false }
+        ShadowContentResolver.registerProviderInternal("ai.cyclon.migration.restore", provider)
+        installRestoreTransportOwner(context)
+        val helper = EmptyMigrateHelper(Binder.getCallingUid(), context)
+        assertEquals(1, stage(helper, "@pm@"))
+        assertTrue(MigrationArtifactStore(context).contains("@pm@"))
+        assertEquals(listOf(true), provider.acquireBatchPublished)
+    }
+
+    @Test fun androidD2dRetriesAcquireOnLaterWritesAfterTransientPmFailure() {
+        val context = RuntimeEnvironment.getApplication()
+        val provider = RestoreTransportProvider().apply { success = false }
+        ShadowContentResolver.registerProviderInternal("ai.cyclon.migration.restore", provider)
+        installRestoreTransportOwner(context)
+        val helper = EmptyMigrateHelper(Binder.getCallingUid(), context)
+        // Transient failure during @pm@ does not fail staging and leaves transportAcquired false.
+        assertEquals(1, stage(helper, "@pm@"))
+        assertEquals(listOf(true), provider.acquireBatchPublished)
+        // Once the companion is reachable, the next write of this Android copy retries and acquires once.
+        provider.success = true
+        assertEquals(1, stage(helper, "com.android.providers.settings"))
+        assertEquals(listOf(true, true), provider.acquireBatchPublished)
+        // Subsequent writes keep the acquired lease without re-acquiring.
+        assertEquals(1, stage(helper, "com.android.providers.telephony"))
+        assertEquals(listOf(true, true), provider.acquireBatchPublished)
+    }
+
+    @Test fun tx7DeliversADroppedBatchStartedBeforeItAcquiresTheTransport() {
+        val context = RuntimeEnvironment.getApplication()
+        // tx3's publication, tx4's retry and tx7's staging retry are all dropped.
+        val provider = RestoreTransportProvider().apply { failNextBatchStarted = 3 }
+        ShadowContentResolver.registerProviderInternal("media", provider)
+        ShadowContentResolver.registerProviderInternal("ai.cyclon.migration.restore", provider)
+        installRestoreTransportOwner(context)
+        val telephony = installTelephony(context)
+        val helper = EmptyMigrateHelper(Binder.getCallingUid(), context)
+        assertEquals(1, stage(helper, telephony.packageName))
+        val ready = Callback()
+        call(helper, 7, ready) {}
+        assertTrue(ready.done.await(6, TimeUnit.SECONDS)); assertEquals(1, ready.result)
+        val methods = provider.calls.map { it.first }
+        assertEquals(listOf("batchStarted", "batchStarted", "batchStarted", "scan_volume", "batchStarted", "acquire"), methods)
+        assertEquals(1, provider.batchSeqs.toSet().size)
+        assertEquals(listOf(true), provider.acquireBatchPublished)
     }
 }

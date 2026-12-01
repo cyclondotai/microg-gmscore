@@ -58,6 +58,14 @@ class MigrationRestoreTransportTest {
         assertEquals(listOf("acquire" to null, "acquire" to null), provider.calls)
     }
 
+    @Test fun acquireSendsBatchPublishedOnlyWhenTheCallerPublishedTheBatch() {
+        val provider = provider()
+        MigrationRestoreTransport(context).acquire()
+        MigrationRestoreTransport(context).acquire(batchPublished = true)
+        assertEquals(listOf("acquire" to null, "acquire" to null), provider.calls)
+        assertEquals(listOf(false, true), provider.acquireBatchPublished)
+    }
+
     @Test fun deniedOrMissingAcquireResponseNeverClaimsALease() {
         val provider = provider()
         val selection = MigrationRestoreTransport(context)
@@ -189,10 +197,16 @@ internal class RestoreTransportProvider : ContentProvider() {
     val calls = mutableListOf<Pair<String, String?>>()
     val batchSeqs = mutableListOf<Long>()
     val batchStagedElapsed = mutableListOf<Long>()
+    /** `batch_published` of each `acquire`, in call order. */
+    val acquireBatchPublished = mutableListOf<Boolean>()
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
         calls += method to extras?.getString("lease_id")
         when (method) {
             "scan_volume" -> assertEquals("external_primary", arg)
+            "acquire" -> {
+                assertNull(arg)
+                acquireBatchPublished += extras?.getBoolean("batch_published", false) == true
+            }
             "batchStarted" -> {
                 val seq = extras?.getLong("batch_seq", -1L) ?: -1L
                 assertEquals(arg?.toLongOrNull() ?: -1L, seq)

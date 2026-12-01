@@ -86,6 +86,7 @@ public class AccountContentProvider extends ContentProvider {
                                 Log.d(TAG, "Make account " + account + " visible to " + packageName);
                                 am.setAccountVisibility(account, packageName, VISIBILITY_VISIBLE);
                             }
+                            org.microg.gms.auth.loginservice.AccountAuthenticator.grantImageStoreAccountVisibility(getContext(), am, account);
                         }
                     }
                 }

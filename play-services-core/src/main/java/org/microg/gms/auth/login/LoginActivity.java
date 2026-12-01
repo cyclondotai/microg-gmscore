@@ -401,6 +401,7 @@ public class LoginActivity extends AssistantActivity {
             accountManager.setUserData(account, "lastName", response.lastName);
             if (!TextUtils.isEmpty(response.accountId))
                 accountManager.setUserData(account, "GoogleUserId", response.accountId);
+            org.microg.gms.auth.loginservice.AccountAuthenticator.grantImageStoreAccountVisibility(this, accountManager, account);
 
             retrieveGmsToken(account);
             setResult(RESULT_OK);

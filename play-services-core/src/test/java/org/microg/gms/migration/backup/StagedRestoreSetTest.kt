@@ -102,4 +102,38 @@ class StagedRestoreSetTest {
             assertArrayEquals(byteArrayOf(), readAll(reader)); assertNull(reader.next())
         }
     }
+    @Test fun excludesSelfAndPlatformStorePackagesToPreventClearDataWipingStaging() {
+        val root = files()
+        val excluded = listOf(
+            "com.google.android.gms",
+            "com.android.vending",
+            "com.google.android.gsf",
+            "com.google.android.apps.restore",
+            "com.aurora.store",
+            "com.cyclon.app",
+            "ai.cyclon.migration",
+        )
+        excluded.forEach { File(root, it).writeBytes(byteArrayOf(1, 2, 3)) }
+        StagedRestoreSet(root).use { reader ->
+            val requested = listOf(pm, app) + excluded.map { StagedRestoreSet.Package(it, true) }
+            assertTrue(reader.start(42, requested))
+            assertEquals(pm, reader.next()); readAll(reader)
+            assertEquals(app, reader.next()); readAll(reader)
+            assertNull(reader.next())
+        }
+    }
+    @Test fun advancesCleanlyWhenFrameworkSkipsPackageWithoutReading() {
+        val root = files()
+        val skipped = StagedRestoreSet.Package("com.example.skipped", false)
+        File(root, skipped.name).writeBytes(byteArrayOf(1, 2, 3, 4))
+        StagedRestoreSet(root).use { reader ->
+            assertTrue(reader.start(42, listOf(pm, skipped, app)))
+            assertEquals(pm, reader.next()); readAll(reader)
+            // Framework inspects metadata and skips without calling getRestoreData() / read().
+            assertEquals(skipped, reader.next())
+            assertEquals(app, reader.next())
+            assertArrayEquals(File(root, app.name).readBytes(), readAll(reader))
+            assertNull(reader.next())
+        }
+    }
 }

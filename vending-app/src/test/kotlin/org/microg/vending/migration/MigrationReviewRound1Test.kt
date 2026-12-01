@@ -137,6 +137,22 @@ class MigrationReviewRound1Test {
         assertTrue(installs.isEmpty())
     }
 
+    @Test fun stalePriorInstalledRowBeforeSessionStartIsDispatchedNotMarkedRemoved() {
+        val queue = queue()
+        val id = select(queue, version = 13)
+        // Aurora still holds an INSTALLED receipt from an earlier transfer before this session started,
+        // while the package is not currently installed on Android.
+        rows[APP] = receipt("installed", rowVersion = 13, packagePresent = false).apply {
+            putLong("downloaded_at", 1_000L)
+        }
+        val beforeDispatch = queue.summary(id)
+        assertNotEquals("removed", result(beforeDispatch).getString("status"))
+        assertNotEquals("removed_by_owner", result(beforeDispatch).getString("error"))
+
+        queue.dispatch(APP, id)
+        assertEquals(1, installs.size)
+    }
+
     @Test fun interruptedAcknowledgedInstallBecomesReviewableAndCanBeExplicitlyResumed() {
         val original = queue()
         val id = select(original)

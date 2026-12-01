@@ -30,7 +30,9 @@ The cable path uses:
 - tx9: final-hold ResultReceiver. Result1 releases setup to Aurora's background
   work, with `cyclon_app_results`, `all_installed` and explicit
   `cyclon_hold_state=released_to_aurora`. It does not assert all apps installed.
-- tx22 shares availability lookup, tx3 reports no early update. Optional Google
+- tx22 shares availability lookup, tx3 reports no early update. tx6 (an Android
+  phone's Play backup for one of the phone's Google accounts) is read through
+  Aurora (CYC-3889, `vending-app/MIGRATION.md`). Optional Google
   cloud/source-device/preinstall collections are empty. P2P transfer-order tx20
   and Google restore/install machinery are not implemented. This is not a Play
   Store emulator or a replacement for all20 setup operations.
@@ -137,7 +139,18 @@ tx7. `iex.java` opens `cxi.a()`'s no-argument `BackupManager.beginRestoreSession
 it binds the current transport. `iev.java:restoreSetsAvailable` requires an exact
 match against `ies.b`, then calls `restorePackages` for `ies.c` (or `restoreAll`
 when that list is empty). The iOS restore token is 1. This path does not call tx6.
-Android-source transport switching is a separate task and does not fix iOS.
+
+An Android source takes the same lease earlier. Its Switch `SystemRestoreService`
+opens `BackupManager.beginRestoreSession(null, null)` on the current transport
+without calling tx7, so tx4 acquires the lease as soon as it publishes the
+peer-staged `@pm@` (CYC-3889). Only an Android source stages `@pm@` through
+tx3/tx4; an iPhone copy's `@pm@` is synthesized by tx7, so publishing its
+telephony archive never moves the transport before tx7. A failed or missing lease
+on this path is logged and does not fail the staged write (a copy started outside
+Transfer Phone has none). Both paths first make sure Transfer Phone has the
+staging batch's `batchStarted` notification, then call `acquire` with
+`batch_published=true` so Transfer Phone takes the lease without marking a
+second batch (which would make FakeStore's already-recorded session stale).
 
 The staged telephony set already satisfies that contract: `@pm@` is key/value,
 and Lineage's installed telephony package declares `fullBackupOnly=true`, so its

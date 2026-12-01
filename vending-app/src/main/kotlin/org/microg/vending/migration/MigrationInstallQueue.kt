@@ -301,6 +301,7 @@ internal class MigrationInstallQueue(private val context: Context,
     private fun newSession(run: String? = null, deferBulk: Boolean = false): String {
         val id = UUID.randomUUID().toString()
         val edit = prefs.edit().putString("current_session", id).putString("sessions", (listOf(id) + sessions()).joinToString(","))
+            .putLong("$id:created_at", System.currentTimeMillis())
         val handoffSession = prefs.getString("handoff_session", null)
         var supersededDeferredId: String? = null
         if (run != null) {
@@ -421,13 +422,18 @@ internal class MigrationInstallQueue(private val context: Context,
                 val inSelection = name in handoffPackages
                 excludedFlags[index] = !inSelection
                 recoverableFlags[index] = !inSelection && snapshot["$id:$name:recoverable"] == true
+                val installed = installedAtFloor(snapshot, id, name)
                 val baseStatus = when {
                     name in pending -> "pending"
                     // summary() may have lost its Aurora connection while checking a dispatched app.
                     inSelection && rawStatus == "unavailable" && rawError == "store_unavailable" -> "queued"
-                    // An app already on the phone has no Aurora download row: Aurora says "none", and summary() saved it
-                    // as installed (11-18 founders-02: Gmail and Chrome kept Setup's copy at "284 of 287" for good).
-                    rawStatus == "none" && snapshot["$id:$name:installed"] == true -> "installed"
+                    // An app already on the phone (or whose Aurora status lagged behind PackageManager, CYC-3889) may
+                    // have saved a non-installed raw status while installed=true: report it as installed in the handoff,
+                    // but only at the effective version floor (a row saved before save() applied it may hold a lower copy).
+                    installed && rawStatus !in KEEP_STATUS -> "installed"
+                    // Conversely, a saved "installed" status below the current floor (for example, a later selection chunk
+                    // raised expectedVersion) must not leak as "installed".
+                    !installed && rawStatus == "installed" -> if (inSelection) "queued" else "unavailable"
                     !inSelection && rawStatus.isEmpty() -> "unavailable"
                     else -> rawStatus
                 }
@@ -495,14 +501,19 @@ internal class MigrationInstallQueue(private val context: Context,
         } catch (_: Exception) {
             return false
         }
-        val listed = snapshot["$id:$name:expectedVersion"] as? Long ?: 0L
-        val expected = if (snapshot["$id:$name:owner_account"] == true) {
-            snapshot["$id:$name:ownerVersion"] as? Long ?: listed
-        } else {
-            listed
-        }
-        return info.longVersionCode >= expected
+        return info.longVersionCode >= expectedVersion(snapshot, id, name)
     }
+
+    /** [expectedVersion] read from one preferences snapshot. */
+    private fun expectedVersion(snapshot: Map<String, *>, id: String, name: String): Long {
+        val listed = snapshot["$id:$name:expectedVersion"] as? Long ?: 0L
+        return if (snapshot["$id:$name:owner_account"] == true) snapshot["$id:$name:ownerVersion"] as? Long ?: listed else listed
+    }
+
+    /** The saved installed flag, counted only when the saved installed version reaches [expectedVersion]. */
+    private fun installedAtFloor(snapshot: Map<String, *>, id: String?, name: String): Boolean =
+        id != null && snapshot["$id:$name:installed"] == true &&
+            (snapshot["$id:$name:installedVersion"] as? Long ?: 0L) >= expectedVersion(snapshot, id, name)
 
     fun endHandoff(run: String, outcome: String): Bundle = synchronized(LOCK) {
         if (prefs.getString("handoff_run", null) != run) return Bundle().apply { putBoolean("accepted", false) }
@@ -629,8 +640,12 @@ internal class MigrationInstallQueue(private val context: Context,
         }
         check(edit.commit())
     }
-    fun recordCatalog(documents: List<Bundle>) = synchronized(LOCK) {
-        val id = session(); val edit = prefs.edit()
+    fun recordCatalog(documents: List<Bundle>, expectedSession: String? = null) = synchronized(LOCK) {
+        val id = if (expectedSession != null) {
+            if (currentSessionId() != expectedSession || prefs.getBoolean("$expectedSession:selection_closed", false)) return@synchronized
+            expectedSession
+        } else session()
+        val edit = prefs.edit()
         val excluded = documents.filter { it.getInt("availability") != 1 && it.getString("error") != "provided_by_os" }
         val names = documents.map { it.getString("package_name")!! }.toSet()
         val previousExcluded = prefs.getStringSet("$id:excluded", emptySet()).orEmpty()
@@ -661,6 +676,9 @@ internal class MigrationInstallQueue(private val context: Context,
         if (doc.containsKey("install_size")) {
             val size = doc.getLong("install_size")
             if (size > 0L) edit.putLong("$id:$name:installSize", size)
+        }
+        doc.getString("authAccount")?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            edit.putString("$id:$name:auth_account", it)
         }
     }
     fun select(documents: List<Bundle>) {
@@ -855,7 +873,10 @@ internal class MigrationInstallQueue(private val context: Context,
         synchronized(LOCK) {
             val before = row(id, name)
             val edit = prefs.edit()
-            for (key in listOf("status", "error")) edit.putString("$id:$name:$key", result.getString(key) ?: if (key == "error") result.getString("errorCode") else "unknown")
+            val nowInstalled = result.getBoolean("installed") && result.getLong("installed_version_code") >= expectedVersion(id, name)
+            val statusToSave = if (nowInstalled && result.getString("status") != "removed") "installed" else result.getString("status") ?: "unknown"
+            edit.putString("$id:$name:status", statusToSave)
+            edit.putString("$id:$name:error", result.getString("error") ?: result.getString("errorCode"))
             // Backfill a real display title learned later from Aurora when catalog metadata only has the package name.
             val existingTitle = prefs.getString("$id:$name:title", null)?.trim()
             if (existingTitle.isNullOrEmpty() || existingTitle == name) {
@@ -865,10 +886,10 @@ internal class MigrationInstallQueue(private val context: Context,
             }
             // The store's own failure code beside the error: a refusal of the anonymous session stays known ([refusedBefore]).
             if (result.getString("errorCode") != null) edit.putString("$id:$name:errorCode", result.getString("errorCode")) else edit.remove("$id:$name:errorCode")
-            edit.putBoolean("$id:$name:installed", result.getBoolean("installed"))
+            // Installed only at the effective version floor: a lower copy on the phone is not this transfer's app.
+            edit.putBoolean("$id:$name:installed", nowInstalled)
             edit.putBoolean("$id:$name:terminal", result.getBoolean("terminal"))
             edit.putLong("$id:$name:installedVersion", result.getLong("installed_version_code"))
-            val nowInstalled = result.getBoolean("installed") && result.getLong("installed_version_code") >= expectedVersion(id, name)
             if (!nowInstalled) {
                 val transientReadFailure = result.getString("error") == "store_unavailable" ||
                     result.getString("status").isNullOrEmpty() || result.getString("status") == "unknown"
@@ -1046,8 +1067,17 @@ internal class MigrationInstallQueue(private val context: Context,
         for (key in listOf("title", "icon_url", "developer_name", "error", "status")) putString(key, prefs.getString("$id:$name:$key", null))
         putLong("version_code", prefs.getLong("$id:$name:expectedVersion", 0))
         putLong("installed_version_code", prefs.getLong("$id:$name:installedVersion", 0))
-        putBoolean("installed", prefs.getBoolean("$id:$name:installed", false))
-        putBoolean("terminal", prefs.getBoolean("$id:$name:terminal", false))
+        // A row saved before save() applied the version floor (or before a later chunk raised expectedVersion)
+        // may say installed for a lower copy: never count or freeze that one as installed.
+        val installed = prefs.getBoolean("$id:$name:installed", false) &&
+            prefs.getLong("$id:$name:installedVersion", 0) >= expectedVersion(id, name)
+        val rawStatus = getString("status")
+        val staleInstalled = !installed && rawStatus == "installed"
+        val terminal = !staleInstalled && prefs.getBoolean("$id:$name:terminal", false)
+        putBoolean("installed", installed)
+        putBoolean("terminal", terminal)
+        if (staleInstalled) putString("status", "queued")
+        else if (installed && terminal && rawStatus !in KEEP_STATUS) putString("status", "installed")
     }
     /**
      * The lowest version that counts as installed: the one Switch listed, or, once the app fell back to the phone's
@@ -1060,6 +1090,27 @@ internal class MigrationInstallQueue(private val context: Context,
     }
     private fun satisfies(name: String, result: Bundle, id: String): Boolean = result.getBoolean("installed") &&
         result.getLong("installed_version_code") >= expectedVersion(id, name)
+    /**
+     * An Aurora `installed` row whose package is absent on Android is a stale receipt from an earlier run
+     * (not "Removed by you" in this transfer) when it predates this session and this session never
+     * dispatched, acknowledged, or installed the app (CYC-3889).
+     */
+    private fun normalizeStalePriorInstall(id: String, name: String, result: Bundle): Bundle {
+        if (result.getString("status") != "installed" ||
+            result.getBoolean("installed") || result.getBoolean("package_present")) return result
+        val downloadedAt = result.getLong("downloaded_at", 0L)
+        val createdAt = prefs.getLong("$id:created_at", 0L)
+        val touchedBySession = prefs.getBoolean("$id:$name:install_dispatched", false) ||
+            prefs.getBoolean("$id:$name:acknowledged", false) ||
+            prefs.getBoolean("$id:$name:ever_installed", false)
+        if (downloadedAt <= 0L || createdAt <= 0L || downloadedAt >= createdAt || touchedBySession) return result
+        return Bundle(result).apply {
+            putString("status", "none")
+            putLong("version_code", 0L)
+            putInt("progress", 0)
+            putLong("downloaded_bytes", 0L)
+        }
+    }
     private fun removed(result: Bundle): Boolean = result.getString("status") == "installed" &&
         !result.getBoolean("installed") && !result.getBoolean("package_present")
     private fun olderAttempt(name: String, result: Bundle, id: String): Boolean {
@@ -1115,12 +1166,14 @@ internal class MigrationInstallQueue(private val context: Context,
             putLong("version_code", snapshot["$id:$name:expectedVersion"] as? Long ?: 0L)
             putLong("installed_version_code", snapshot["$id:$name:installedVersion"] as? Long ?: 0L)
             putLong("install_size", snapshot["$id:$name:installSize"] as? Long ?: 0L)
-            val installed = flag("$id:$name:installed")
+            val installed = installedAtFloor(snapshot, id, name)
             val pending = name in pendingSet
             val rawStatus = string("$id:$name:status")
+            val staleInstalled = !installed && rawStatus == "installed"
             val status = when {
                 pending -> "pending"
                 rawStatus == "none" && installed -> "installed"
+                staleInstalled -> if (excluded) "unavailable" else "queued"
                 excluded && rawStatus.isNullOrEmpty() -> "unavailable"
                 else -> rawStatus
             }
@@ -1136,7 +1189,7 @@ internal class MigrationInstallQueue(private val context: Context,
             if (pending) { remove("error"); remove("errorCode") }
             putBoolean("installed", effectiveInstalled)
             if (restoringData) putBoolean("restoring_data", true)
-            putBoolean("terminal", excluded || (!pending && (installed || flag("$id:$name:terminal"))))
+            putBoolean("terminal", excluded || (!pending && !staleInstalled && (installed || flag("$id:$name:terminal"))))
             putBoolean("excluded", excluded)
             putBoolean("recoverable", excluded && flag("$id:$name:recoverable"))
         }
@@ -1174,8 +1227,11 @@ internal class MigrationInstallQueue(private val context: Context,
                 val bulkDeferred = isBulkDeferred(id)
                 val prioritySet = if (bulkDeferred) priorityOrder(id).toSet() else emptySet()
                 selected(id).filter { name ->
+                    val staleInstalled = prefs.getString("$id:$name:status", null) == "installed" &&
+                        !(prefs.getBoolean("$id:$name:installed", false) &&
+                            prefs.getLong("$id:$name:installedVersion", 0) >= expectedVersion(id, name))
                     (only == null || name in only!!) &&
-                        (!(prefs.getBoolean("$id:$name:terminal", false) && name !in pending) || refusedBefore(id, name)) &&
+                        (!(prefs.getBoolean("$id:$name:terminal", false) && !staleInstalled && name !in pending) || refusedBefore(id, name)) &&
                         !isDeferredUnpolled(id, name, bulkDeferred, pending, prioritySet)
                 }.associateWith { revision(id, it) }
             }
@@ -1208,11 +1264,12 @@ internal class MigrationInstallQueue(private val context: Context,
             // Aurora's answer is stale when the app changed since it was asked, or an install request for it is still
             // waiting on Aurora: keep what was saved (open while in flight) and check it next time. An app that became
             // open after the others were asked is checked next time too, so Aurora is never called under the lock.
-            val current = asked[name]
-            if (current == null || key(id, name) in IN_FLIGHT || revision(id, name) != revs[name]) {
+            val rawCurrent = asked[name]
+            if (rawCurrent == null || key(id, name) in IN_FLIGHT || revision(id, name) != revs[name]) {
                 if (key(id, name) !in IN_FLIGHT) stale += name
                 return@map saved.apply { if (isPending(id, name) || key(id, name) in IN_FLIGHT) putBoolean("terminal", false) }
             }
+            val current = normalizeStalePriorInstall(id, name, rawCurrent)
             var result = saved.apply {
                 if (current.getString("status") != "none") { remove("error"); remove("errorCode") }
                 if (current.getString("title") == name) current.remove("title")
@@ -1265,6 +1322,7 @@ internal class MigrationInstallQueue(private val context: Context,
                 result = ownerReview(result, "installation_verification_required")
             }
             if (!satisfies(name, result, id)) result.putBoolean("installed", false)
+            else if (result.getString("status") != "removed") result.putString("status", "installed")
             val terminal = result.getBoolean("installed") || (!isPending(id, name) &&
                 result.getString("status") in TERMINAL && result.getString("error") != "store_unavailable")
             result.putBoolean("terminal", terminal)
@@ -1441,8 +1499,9 @@ internal class MigrationInstallQueue(private val context: Context,
             val request = synchronized(LOCK) {
                 // The owner retried while Aurora was asked: decide in the next round, with nothing changed by this stale answer.
                 if (revision(id, name) != asked) return false
-                adoptGoogleAccount(id, name, current)
-                decide(name, id, current, approvedRetry)?.also { bump(id, name) }
+                val normalized = normalizeStalePriorInstall(id, name, current)
+                adoptGoogleAccount(id, name, normalized)
+                decide(name, id, normalized, approvedRetry)?.also { bump(id, name) }
             } ?: return true
             if (request.done != null) return request.done
             // Aurora tries every account in this one request: no second one for the Google account follows (CYC-2499).
@@ -1510,6 +1569,9 @@ internal class MigrationInstallQueue(private val context: Context,
                 putBoolean("owner_account_approved", ownerAccount)
                 // summary() queues a download Play refuses the anonymous session once more for the Google account.
                 putBoolean("owner_retry_on_refusal", !ownerAccount)
+                prefs.getString("$id:$name:auth_account", null)?.takeIf { it.isNotBlank() }?.let {
+                    putString("preferred_account", it)
+                }
                 if (priorityRank >= 0) {
                     putBoolean("priority", true)
                     putInt("priority_rank", priorityRank)
@@ -1618,6 +1680,12 @@ internal class MigrationInstallQueue(private val context: Context,
         storeCall?.let { sentOptions?.invoke(operation, options); it(operation, name) }
             ?: AuroraMigrationClient(context).use { it.call(operation, name, options) }
     } catch (_: Exception) { unavailable(name, "store_unavailable").apply { putBoolean("recoverable", true) } }
+    /**
+     * CYC-3889: Play's backup of the other phone ([androidId], Switch's source device) for the phone's Google account
+     * [account], read by Aurora (op 9): `documents` and `unrestorable`, or `error` with `recoverable`.
+     */
+    fun backupDocuments(account: String, androidId: Long): Bundle =
+        control(9, Bundle().apply { putString("account", account); putLong("android_id", androidId) })
     fun control(operation: Int, options: Bundle = options(session())): Bundle = try {
         controlCall?.invoke(operation, options) ?: AuroraMigrationClient(context).use { it.control(operation, options) }
     } catch (_: Exception) { Bundle().apply { putBoolean("success", false); putBoolean("recoverable", true); putString("error", "store_unavailable") } }
@@ -1739,6 +1807,8 @@ internal class MigrationInstallQueue(private val context: Context,
         private val DOWNLOAD_REFUSALS = setOf("app_not_purchased", RATE_LIMITED)
         private val ACTIVE = setOf("queued", "purchasing", "downloading", "verifying", "completed", "installing")
         private val TERMINAL = setOf("failed", "cancelled", "unavailable", "removed", "owner_action_required")
+        /** Saved statuses an installed flag never turns into "installed" on read. */
+        private val KEEP_STATUS = setOf("removed", "owner_action_required")
         fun unavailable(name: String, reason: String) = Bundle().apply {
             putString("package_name", name); putString("title", name); putInt("availability", 2)
             putString("status", "unavailable"); putString("error", reason); putBoolean("installed", false)
