@@ -43,7 +43,7 @@ public class TriggerReceiver extends WakefulBroadcastReceiver {
     static final String ACTION_NETWORK = "org.microg.gms.checkin.NETWORK_AVAILABLE";
     static final String ACTION_RETRY = "org.microg.gms.checkin.NETWORK_RETRY";
     static final long NETWORK_RETRY_DELAY = 5 * 60 * 1000L;
-    private static final CheckinNetworkRetry networkRetry = new CheckinNetworkRetry();
+    static final CheckinNetworkRetry networkRetry = new CheckinNetworkRetry();
 
     private static PendingIntent networkIntent(Context context, String action) {
         return PendingIntentCompat.getBroadcast(context, 0,
@@ -71,17 +71,25 @@ public class TriggerReceiver extends WakefulBroadcastReceiver {
             boolean networkDelivery = ACTION_NETWORK.equals(intent.getAction())
                     || intent.hasExtra(ConnectivityManager.EXTRA_NETWORK);
             if (networkDelivery) clearNetworkWait(context, cm);
-            boolean force = "android.provider.Telephony.SECRET_CODE".equals(intent.getAction());
+            boolean secretCode = "android.provider.Telephony.SECRET_CODE".equals(intent.getAction());
 
-            if (CheckinPreferences.isEnabled(context) || force) {
-                if (LastCheckinInfo.read(context).getLastCheckin() > System.currentTimeMillis() - REGULAR_CHECKIN_INTERVAL && !force) {
+            if (CheckinPreferences.isEnabled(context) || secretCode) {
+                LastCheckinInfo info = LastCheckinInfo.read(context);
+                boolean needsResync = CheckinManager.needsGServicesResync(context, info);
+                // Cyclon (CYC-3890): recover an already-affected phone right on package update or boot instead of
+                // waiting for the 12-hour interval, while keeping the offline network-wait path intact.
+                boolean force = secretCode || (needsResync && (
+                        Intent.ACTION_MY_PACKAGE_REPLACED.equals(intent.getAction())
+                                || Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction())));
+                long interval = needsResync ? CheckinManager.MIN_CHECKIN_INTERVAL : REGULAR_CHECKIN_INTERVAL;
+                if (info.getLastCheckin() > System.currentTimeMillis() - interval && !force) {
                     clearNetworkWait(context, cm);
                     CheckinService.schedule(context);
                     return;
                 }
 
                 NetworkInfo networkInfo = cm.getActiveNetworkInfo();
-                if (networkInfo != null && networkInfo.isConnected() || force) {
+                if (networkInfo != null && networkInfo.isConnected() || secretCode) {
                     clearNetworkWait(context, cm);
                     Intent subIntent = new Intent(context, CheckinService.class);
                     subIntent.putExtra(EXTRA_FORCE_CHECKIN, force);

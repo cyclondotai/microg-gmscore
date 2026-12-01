@@ -39,7 +39,7 @@ import java.util.List;
 public class CheckinManager {
     private static final String TAG = "GmsCheckinManager";
     private static final String ANDROID_ID = "android_id";
-    private static final long MIN_CHECKIN_INTERVAL = 3 * 60 * 60 * 1000; // 3 hours
+    static final long MIN_CHECKIN_INTERVAL = 3 * 60 * 60 * 1000; // 3 hours
 
     @SuppressWarnings("MissingPermission")
     public static synchronized LastCheckinInfo checkin(Context context, boolean force) throws IOException {
@@ -79,6 +79,23 @@ public class CheckinManager {
         );
     }
 
+    private static LastCheckinInfo withInitialDigest(LastCheckinInfo info) {
+        String digest = SettingsContract.CheckIn.INITIAL_DIGEST;
+        if (digest.equals(info.getDigest())) return info;
+        return new LastCheckinInfo(info.getLastCheckin(), info.getAndroidId(), info.getSecurityToken(), digest,
+                info.getVersionInfo(), info.getDeviceDataVersionInfo());
+    }
+
+    /**
+     * Cyclon (CYC-3890): true when this phone has a check-in identity whose GServices settings are missing or
+     * incomplete (either gservices.db has no matching android_id row, or a prior save left digest at INITIAL_DIGEST).
+     */
+    static boolean needsGServicesResync(Context context, LastCheckinInfo info) {
+        if (info.getAndroidId() <= 0) return false;
+        if (SettingsContract.CheckIn.INITIAL_DIGEST.equals(info.getDigest())) return true;
+        return !Long.toString(info.getAndroidId()).equals(storedAndroidId(context));
+    }
+
     /**
      * Cyclon (CYC-3890): the identity to check in with, asking for every GServices setting again while gservices.db
      * holds no android_id for it. The digest tells Google which settings the phone already has, so a digest kept
@@ -86,11 +103,8 @@ public class CheckinManager {
      * leave gservices.db empty for good. Only the request changes: the response saves the digest it answers.
      */
     static LastCheckinInfo forRequest(Context context, LastCheckinInfo info) {
-        String digest = SettingsContract.CheckIn.INITIAL_DIGEST;
-        if (info.getAndroidId() <= 0 || digest.equals(info.getDigest())) return info;
-        if (Long.toString(info.getAndroidId()).equals(storedAndroidId(context))) return info;
-        return new LastCheckinInfo(info.getLastCheckin(), info.getAndroidId(), info.getSecurityToken(), digest,
-                info.getVersionInfo(), info.getDeviceDataVersionInfo());
+        if (!needsGServicesResync(context, info)) return info;
+        return withInitialDigest(info);
     }
 
     /** The android_id row of gservices.db itself, without the provider's fallback to the check-in identity. */
@@ -107,20 +121,70 @@ public class CheckinManager {
         }
     }
 
+    private static boolean hasOtherSettings(CheckinResponse response) {
+        if (response.setting == null) return false;
+        for (CheckinResponse.GservicesSetting setting : response.setting) {
+            if (setting != null && setting.name != null && !ANDROID_ID.equals(setting.name.utf8())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void setGService(ContentResolver resolver, String name, String value) throws IOException {
+        try {
+            if (GServices.setString(resolver, name, value) <= 0) {
+                throw new IOException("GServices setting not saved");
+            }
+        } catch (RuntimeException e) {
+            throw new IOException("GServices setting not saved: " + e.getClass().getSimpleName());
+        }
+    }
+
     /** Null when a factory-baseline restore replaced the identity this check-in was requested for (CYC-2935). */
     static LastCheckinInfo handleResponse(Context context, CheckinResponse response, long requestedFor) throws IOException {
         LastCheckinInfo info = createLastCheckinInfo(response);
-        if (!FactoryBaseline.storeCheckinResponse(context, requestedFor, info)) return null;
+        boolean hasSettings = hasOtherSettings(response);
+        boolean isDiff = Boolean.TRUE.equals(response.settingsDiff);
+        return FactoryBaseline.withCheckinLock(context, requestedFor, current -> {
+            String expectedAndroidId = info.getAndroidId() > 0 ? Long.toString(info.getAndroidId()) : null;
+            boolean needsFullSync = expectedAndroidId != null
+                    && (SettingsContract.CheckIn.INITIAL_DIGEST.equals(current.getDigest())
+                    || !expectedAndroidId.equals(storedAndroidId(context)));
+            boolean completesSync = !needsFullSync || (hasSettings && !isDiff);
+            if (!hasSettings) {
+                // Cyclon (CYC-3890): keep INITIAL_DIGEST when an empty response answers a full-sync / repair request,
+                // so the phone keeps requesting settings until Google returns them.
+                LastCheckinInfo toStore = completesSync ? info : withInitialDigest(info);
+                FactoryBaseline.writeCheckinInfo(context, toStore);
+                return toStore;
+            }
 
-        ContentResolver resolver = context.getContentResolver();
-        for (CheckinResponse.GservicesSetting setting : response.setting) {
-            GServices.setString(resolver, setting.name.utf8(), setting.value_.utf8());
-        }
-        // Cyclon (CYC-3890): last, so it marks this identity's settings as saved; forRequest resyncs until it is there.
-        if (info.getAndroidId() > 0) {
-            GServices.setString(resolver, ANDROID_ID, Long.toString(info.getAndroidId()));
-        }
+            // Cyclon (CYC-3890): persist identity with INITIAL_DIGEST before writing GServices so a crash or
+            // failed write mid-loop cannot leave the new digest committed without its settings.
+            LastCheckinInfo provisional = withInitialDigest(info);
+            FactoryBaseline.writeCheckinInfo(context, provisional);
 
-        return info;
+            ContentResolver resolver = context.getContentResolver();
+            for (CheckinResponse.GservicesSetting setting : response.setting) {
+                if (setting == null || setting.name == null) continue;
+                String name = setting.name.utf8();
+                if (ANDROID_ID.equals(name)) continue;
+                String value = setting.value_ != null ? setting.value_.utf8() : null;
+                setGService(resolver, name, value);
+            }
+            if (!completesSync) {
+                return provisional;
+            }
+            // Write android_id last so it marks this identity's settings as saved; forRequest resyncs until it is there.
+            if (expectedAndroidId != null) {
+                setGService(resolver, ANDROID_ID, expectedAndroidId);
+            }
+
+            if (!provisional.equals(info)) {
+                FactoryBaseline.writeCheckinInfo(context, info);
+            }
+            return info;
+        });
     }
 }
