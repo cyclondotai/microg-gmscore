@@ -427,8 +427,9 @@ internal class MigrationInstallQueue(private val context: Context,
                     // summary() may have lost its Aurora connection while checking a dispatched app.
                     inSelection && rawStatus == "unavailable" && rawError == "store_unavailable" -> "queued"
                     // An app already on the phone (or whose Aurora status lagged behind PackageManager, CYC-3889) may
-                    // have saved a non-installed raw status while installed=true: report it as installed in the handoff.
-                    snapshot["$id:$name:installed"] == true && rawStatus != "removed" -> "installed"
+                    // have saved a non-installed raw status while installed=true: report it as installed in the handoff,
+                    // but only at the effective version floor (a row saved before save() applied it may hold a lower copy).
+                    installedAtFloor(snapshot, id, name) && rawStatus !in KEEP_STATUS -> "installed"
                     !inSelection && rawStatus.isEmpty() -> "unavailable"
                     else -> rawStatus
                 }
@@ -496,14 +497,19 @@ internal class MigrationInstallQueue(private val context: Context,
         } catch (_: Exception) {
             return false
         }
-        val listed = snapshot["$id:$name:expectedVersion"] as? Long ?: 0L
-        val expected = if (snapshot["$id:$name:owner_account"] == true) {
-            snapshot["$id:$name:ownerVersion"] as? Long ?: listed
-        } else {
-            listed
-        }
-        return info.longVersionCode >= expected
+        return info.longVersionCode >= expectedVersion(snapshot, id, name)
     }
+
+    /** [expectedVersion] read from one preferences snapshot. */
+    private fun expectedVersion(snapshot: Map<String, *>, id: String, name: String): Long {
+        val listed = snapshot["$id:$name:expectedVersion"] as? Long ?: 0L
+        return if (snapshot["$id:$name:owner_account"] == true) snapshot["$id:$name:ownerVersion"] as? Long ?: listed else listed
+    }
+
+    /** The saved installed flag, counted only when the saved installed version reaches [expectedVersion]. */
+    private fun installedAtFloor(snapshot: Map<String, *>, id: String?, name: String): Boolean =
+        id != null && snapshot["$id:$name:installed"] == true &&
+            (snapshot["$id:$name:installedVersion"] as? Long ?: 0L) >= expectedVersion(snapshot, id, name)
 
     fun endHandoff(run: String, outcome: String): Bundle = synchronized(LOCK) {
         if (prefs.getString("handoff_run", null) != run) return Bundle().apply { putBoolean("accepted", false) }
@@ -876,7 +882,8 @@ internal class MigrationInstallQueue(private val context: Context,
             }
             // The store's own failure code beside the error: a refusal of the anonymous session stays known ([refusedBefore]).
             if (result.getString("errorCode") != null) edit.putString("$id:$name:errorCode", result.getString("errorCode")) else edit.remove("$id:$name:errorCode")
-            edit.putBoolean("$id:$name:installed", result.getBoolean("installed"))
+            // Installed only at the effective version floor: a lower copy on the phone is not this transfer's app.
+            edit.putBoolean("$id:$name:installed", nowInstalled)
             edit.putBoolean("$id:$name:terminal", result.getBoolean("terminal"))
             edit.putLong("$id:$name:installedVersion", result.getLong("installed_version_code"))
             if (!nowInstalled) {
@@ -1056,11 +1063,13 @@ internal class MigrationInstallQueue(private val context: Context,
         for (key in listOf("title", "icon_url", "developer_name", "error", "status")) putString(key, prefs.getString("$id:$name:$key", null))
         putLong("version_code", prefs.getLong("$id:$name:expectedVersion", 0))
         putLong("installed_version_code", prefs.getLong("$id:$name:installedVersion", 0))
-        val installed = prefs.getBoolean("$id:$name:installed", false)
+        // A row saved before save() applied the version floor may say installed for a lower copy: never count that one.
+        val installed = prefs.getBoolean("$id:$name:installed", false) &&
+            prefs.getLong("$id:$name:installedVersion", 0) >= expectedVersion(id, name)
         val terminal = prefs.getBoolean("$id:$name:terminal", false)
         putBoolean("installed", installed)
         putBoolean("terminal", terminal)
-        if (installed && terminal && getString("status") != "removed") putString("status", "installed")
+        if (installed && terminal && getString("status") !in KEEP_STATUS) putString("status", "installed")
     }
     /**
      * The lowest version that counts as installed: the one Switch listed, or, once the app fell back to the phone's
@@ -1149,7 +1158,7 @@ internal class MigrationInstallQueue(private val context: Context,
             putLong("version_code", snapshot["$id:$name:expectedVersion"] as? Long ?: 0L)
             putLong("installed_version_code", snapshot["$id:$name:installedVersion"] as? Long ?: 0L)
             putLong("install_size", snapshot["$id:$name:installSize"] as? Long ?: 0L)
-            val installed = flag("$id:$name:installed")
+            val installed = installedAtFloor(snapshot, id, name)
             val pending = name in pendingSet
             val rawStatus = string("$id:$name:status")
             val status = when {
@@ -1785,6 +1794,8 @@ internal class MigrationInstallQueue(private val context: Context,
         private val DOWNLOAD_REFUSALS = setOf("app_not_purchased", RATE_LIMITED)
         private val ACTIVE = setOf("queued", "purchasing", "downloading", "verifying", "completed", "installing")
         private val TERMINAL = setOf("failed", "cancelled", "unavailable", "removed", "owner_action_required")
+        /** Saved statuses an installed flag never turns into "installed" on read. */
+        private val KEEP_STATUS = setOf("removed", "owner_action_required")
         fun unavailable(name: String, reason: String) = Bundle().apply {
             putString("package_name", name); putString("title", name); putInt("availability", 2)
             putString("status", "unavailable"); putString("error", reason); putBoolean("installed", false)

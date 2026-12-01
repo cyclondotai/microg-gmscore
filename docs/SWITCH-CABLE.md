@@ -139,7 +139,18 @@ tx7. `iex.java` opens `cxi.a()`'s no-argument `BackupManager.beginRestoreSession
 it binds the current transport. `iev.java:restoreSetsAvailable` requires an exact
 match against `ies.b`, then calls `restorePackages` for `ies.c` (or `restoreAll`
 when that list is empty). The iOS restore token is 1. This path does not call tx6.
-Android-source transport switching is a separate task and does not fix iOS.
+
+An Android source takes the same lease earlier. Its Switch `SystemRestoreService`
+opens `BackupManager.beginRestoreSession(null, null)` on the current transport
+without calling tx7, so tx4 acquires the lease as soon as it publishes the
+peer-staged `@pm@` (CYC-3889). Only an Android source stages `@pm@` through
+tx3/tx4; an iPhone copy's `@pm@` is synthesized by tx7, so publishing its
+telephony archive never moves the transport before tx7. A failed or missing lease
+on this path is logged and does not fail the staged write (a copy started outside
+Transfer Phone has none). Both paths first make sure Transfer Phone has the
+staging batch's `batchStarted` notification, then call `acquire` with
+`batch_published=true` so Transfer Phone takes the lease without marking a
+second batch (which would make FakeStore's already-recorded session stale).
 
 The staged telephony set already satisfies that contract: `@pm@` is key/value,
 and Lineage's installed telephony package declares `fullBackupOnly=true`, so its

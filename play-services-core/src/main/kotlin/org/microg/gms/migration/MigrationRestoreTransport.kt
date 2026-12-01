@@ -12,13 +12,20 @@ import android.provider.Settings
 
 /** Transfer Phone owns the durable lease on the owner's selected backup transport. */
 internal class MigrationRestoreTransport(private val context: Context) {
-    fun acquire() {
+    /**
+     * Takes the restore transport lease. [batchPublished] tells Transfer Phone that this staging batch is published
+     * through `batchStarted` ([ensureBatchNotified], retried with its original staging time), so `acquire` must not
+     * mark a batch itself: a second mark after `batchStarted` consumed the launch markers would move the active batch
+     * past FakeStore's already-recorded session (`stale_session`). Older companions ignore the extra.
+     */
+    fun acquire(batchPublished: Boolean = false) {
         val identity = Binder.clearCallingIdentity()
         try {
             val provider = context.packageManager.resolveContentProvider(AUTHORITY.authority!!, 0) ?: return
             if (provider.packageName != "ai.cyclon.migration" ||
                 (provider.applicationInfo?.flags ?: 0) and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0) return
-            val result = context.contentResolver.call(AUTHORITY, "acquire", null, null)
+            val extras = Bundle().apply { if (batchPublished) putBoolean(EXTRA_BATCH_PUBLISHED, true) }
+            val result = context.contentResolver.call(AUTHORITY, "acquire", null, extras)
             check(result?.getBoolean("success") == true) { "Migration restore transport acquire failed" }
         } finally { Binder.restoreCallingIdentity(identity) }
     }
@@ -104,6 +111,7 @@ internal class MigrationRestoreTransport(private val context: Context) {
         const val EXTRA_BATCH_SEQ = "batch_seq"
         const val EXTRA_BATCH_STAGED_BOOT = "batch_staged_boot"
         const val EXTRA_BATCH_STAGED_ELAPSED = "batch_staged_elapsed"
+        const val EXTRA_BATCH_PUBLISHED = "batch_published"
         private const val BATCH_PREFS = "migration_staging_batch"
         private const val KEY_BATCH_SEQ = "batch_seq"
         private const val KEY_BATCH_STAGED_BOOT = "batch_staged_boot"
