@@ -11,6 +11,7 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.content.pm.ProviderInfo
 import android.os.Bundle
+import android.os.Process
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -26,6 +27,8 @@ import org.junit.runner.RunWith
 import org.microg.gms.checkin.CheckinLock
 import org.microg.gms.checkin.CheckinService
 import org.microg.gms.checkin.LastCheckinInfo
+import org.microg.gms.gservices.GServices
+import org.microg.gms.gservices.GServicesProvider
 import org.microg.gms.settings.SettingsContract
 import org.microg.gms.settings.SettingsProvider
 import org.robolectric.Robolectric
@@ -650,6 +653,21 @@ class FactoryBaselineProviderTest {
         assertEquals(SettingsContract.CheckIn.INITIAL_DIGEST, info.digest)
         assertEquals("provisioned", provider.call("status", null, null).getString("state"))
         assertEquals("target_provisioned", provider.call("restore", null, restoreExtras()).getString("outcome"))
+    }
+
+    @Test fun aRestoredPhoneAnswersAndroidIdBeforeItsFirstCheckin() {
+        val gservices = GServicesProvider().also {
+            it.attachInfo(context, ProviderInfo().apply { authority = "com.google.android.gsf.gservices" })
+        }
+        ShadowContentResolver.registerProviderInternal("com.google.android.gsf.gservices", gservices)
+
+        assertEquals("applied", provider.call("restore", null, restoreExtras()).getString("outcome"))
+
+        // gservices.db stays empty until the check-in with the initial digest refills it; until then Play reads the
+        // restored identity instead of device ID 1 (CYC-3890).
+        ShadowBinder.setCallingUid(Process.myUid())
+        assertEquals(ANDROID_ID.toString(), GServices.getString(context.contentResolver, "android_id", "1"))
+        assertEquals(SettingsContract.CheckIn.INITIAL_DIGEST, LastCheckinInfo.read(context).digest)
     }
 
     @Test fun aFailedIdentityCommitIsBusyLeaksNothingAndARetryApplies() {

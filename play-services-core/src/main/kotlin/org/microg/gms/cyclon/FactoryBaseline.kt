@@ -96,6 +96,44 @@ object FactoryBaseline {
     internal fun holds(pending: Boolean, elapsedMs: Long, androidId: () -> Long): Boolean =
         pending && elapsedMs < HOLD_WINDOW_MS && androidId() <= 0
 
+    fun interface CheckinStoreAction<T> {
+        @Throws(IOException::class)
+        fun run(current: LastCheckinInfo): T
+    }
+
+    /**
+     * Runs [action] under [CheckinLock] only while the stored check-in identity is still [requestedFor], returning null
+     * when a factory-baseline restore replaced it (CYC-2935, CYC-3890). The lock is held around local writes only,
+     * never across a network call, so a restore is not held up by a slow check-in and wins over one in flight.
+     */
+    @JvmStatic
+    @Throws(IOException::class)
+    fun <T> withCheckinLock(context: Context, requestedFor: Long, action: CheckinStoreAction<T>): T? {
+        val held = CheckinLock.acquire(lockFile(context))
+        try {
+            val current = try {
+                LastCheckinInfo.read(context)
+            } catch (_: RuntimeException) {
+                throw IOException("Check-in identity not read")
+            }
+            if (current.androidId != requestedFor) return null
+            return action.run(current)
+        } finally {
+            held.release()
+        }
+    }
+
+    /** Persists [info] without leaking its identity or token in failure messages (CYC-2935). */
+    @JvmStatic
+    @Throws(IOException::class)
+    fun writeCheckinInfo(context: Context, info: LastCheckinInfo) {
+        try {
+            info.write(context)
+        } catch (_: RuntimeException) {
+            throw IOException("Check-in identity not saved")
+        }
+    }
+
     /**
      * Saves a check-in response unless the identity it was requested for has changed since. The lock is taken only here,
      * never across the network call, so a restore is not held up by a slow check-in and wins over one in flight: the stale
@@ -106,18 +144,11 @@ object FactoryBaseline {
      */
     @JvmStatic
     @Throws(IOException::class)
-    fun storeCheckinResponse(context: Context, requestedFor: Long, info: LastCheckinInfo): Boolean {
-        val held = CheckinLock.acquire(lockFile(context))
-        try {
-            if (LastCheckinInfo.read(context).androidId != requestedFor) return false
-            info.write(context)
-            return true
-        } catch (_: RuntimeException) {
-            throw IOException("Check-in identity not saved")
-        } finally {
-            held.release()
-        }
-    }
+    fun storeCheckinResponse(context: Context, requestedFor: Long, info: LastCheckinInfo): Boolean =
+        withCheckinLock(context, requestedFor) {
+            writeCheckinInfo(context, info)
+            true
+        } ?: false
 
     internal fun lockFile(context: Context) = File(context.noBackupFilesDir, CheckinLock.FILE_NAME)
 

@@ -11,4 +11,8 @@ final class CheckinNetworkRetry {
         nextRegistration = now + TriggerReceiver.NETWORK_RETRY_DELAY;
         return true;
     }
+
+    void reset() {
+        nextRegistration = 0;
+    }
 }
