@@ -440,6 +440,30 @@ class PlaySetupProtocolTest {
         assertTrue(controls.none { it.first == 9 })
     }
 
+    @Test fun androidSwitchSelfUpdateIsExcludedFromBackupAndSelect() {
+        backupAnswer = {
+            backupAnswer(
+                listOf(backupDocument(APP, "Example app"), backupDocument(PlaySetupService.SWITCH, "Android Switch")),
+                listOf(backupDocument(PlaySetupService.SWITCH, "Android Switch", available = false, error = "provided_by_os"))
+            )
+        }
+        val result = backupDocuments()
+        assertNull(result.getBundle("error"))
+        assertEquals(listOf(APP), resultDocuments(result, "document_groups").map { it.getString("package_name") })
+        assertTrue(resultDocuments(result, "unrestorable_document_groups").isEmpty())
+
+        val accepted = bundle(12) {
+            parcelable(Bundle().apply {
+                putParcelableArray("documents", arrayOf(document(APP), document(PlaySetupService.SWITCH)))
+                putInt("documents_type", 2)
+                putInt("restore_source", 1)
+            })
+        }
+        assertTrue(accepted.getBoolean("accepted"))
+        assertEquals(setOf(APP), queue.selected())
+        assertEquals(setOf(APP), queue.pending())
+    }
+
     @Test fun unsupportedDocumentTypeIsNotEnqueued() {
         val reply = select(options = Bundle().apply { putInt("documents_type", 99) })
         assertFalse(reply.getBoolean("accepted"))

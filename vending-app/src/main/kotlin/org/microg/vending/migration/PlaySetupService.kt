@@ -33,7 +33,7 @@ class PlaySetupService : Service() {
     override fun onDestroy() { protocol.close(); work.shutdown(); super.onDestroy() }
     companion object {
         const val DESCRIPTOR = "com.android.vending.setup.IPlaySetupServiceV2"
-        private const val SWITCH = "com.google.android.apps.restore"
+        internal const val SWITCH = "com.google.android.apps.restore"
         internal fun catalog(documents: List<Bundle>) = Bundle().apply {
             fun group(items: List<Bundle>) = arrayOf(Bundle().apply {
                 putString("title", "Apps from your previous phone")
@@ -220,7 +220,7 @@ internal class PlaySetupProtocol(open: () -> MigrationInstallQueue,
         fun documents(key: String) = answer.getParcelableArrayList<Bundle>(key).orEmpty()
             .filter {
                 val pkg = it.getString("package_name")
-                !pkg.isNullOrBlank() && pkg.length <= 255 && PACKAGE.matches(pkg) && !it.getString("title").isNullOrBlank()
+                !pkg.isNullOrBlank() && pkg != PlaySetupService.SWITCH && pkg.length <= 255 && PACKAGE.matches(pkg) && !it.getString("title").isNullOrBlank()
             }
             .map { switchDocument(it, account) }
         val restorable = documents("documents")
@@ -245,8 +245,10 @@ internal class PlaySetupProtocol(open: () -> MigrationInstallQueue,
         putLong("install_size", 0); putBoolean("is_paid", false); putBoolean("unchecked", true)
     }
     private fun select(documents: List<Bundle>) {
-        validate(documents.map { requireNotNull(it.getString("package_name")) })
-        queue.select(documents)
+        // Never allow Switch to queue a self-update over the pinned system Android Switch mid-transfer (CYC-3889).
+        val filtered = documents.filter { it.getString("package_name") != PlaySetupService.SWITCH }
+        validate(filtered.map { requireNotNull(it.getString("package_name")) })
+        queue.select(filtered)
     }
     fun publish() = MigrationSetupReceivers.publish(queue)
     companion object {
