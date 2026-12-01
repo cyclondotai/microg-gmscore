@@ -159,10 +159,19 @@ class TriggerReceiverTest {
         prefs.digest = "1-already-synced"
         Connectivity.connected = true
 
-        // Within 3h MIN_CHECKIN_INTERVAL: skipped to avoid retry storms.
+        // Within 3h MIN_CHECKIN_INTERVAL: skipped to avoid retry storms, and reschedules a broadcast alarm for TriggerReceiver.
         prefs.lastCheckin = System.currentTimeMillis() - 60_000L
         TriggerReceiver().onReceive(context, Intent(TriggerReceiver.ACTION_NETWORK))
         assertNull(shadowOf(RuntimeEnvironment.getApplication()).nextStartedService)
+        val alarms = shadowOf(context.getSystemService(Context.ALARM_SERVICE) as AlarmManager).scheduledAlarms
+        assertEquals(1, alarms.size)
+        val pending = shadowOf(alarms.single().operation)
+        assertTrue("Scheduled checkin alarm must deliver a broadcast to TriggerReceiver", pending.isBroadcastIntent)
+        assertEquals(TriggerReceiver::class.java.name, pending.savedIntent.component?.className)
+        assertTrue(
+            "Expected reschedule within resync window (~3h), got ${alarms.single().triggerAtTime - System.currentTimeMillis()}ms",
+            alarms.single().triggerAtTime <= System.currentTimeMillis() + CheckinService.BACKUP_CHECKIN_DELAY + 60_000L,
+        )
 
         // Past 3h MIN_CHECKIN_INTERVAL (still within 12h REGULAR_CHECKIN_INTERVAL): starts CheckinService.
         prefs.lastCheckin = System.currentTimeMillis() - CheckinManager.MIN_CHECKIN_INTERVAL - 60_000L

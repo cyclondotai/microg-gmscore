@@ -62,10 +62,11 @@ public class CheckinManager {
                 accounts.add(new CheckinClient.Account(account.name, token));
             }
         }
+        LastCheckinInfo requestInfo = forRequest(context, info);
         CheckinRequest request = CheckinClient.makeRequest(context,
                 new DeviceConfiguration(context), Utils.getDeviceIdentifier(context),
-                Utils.getPhoneInfo(context), forRequest(context, info), Utils.getLocale(context), accounts);
-        return handleResponse(context, CheckinClient.request(request), info.getAndroidId());
+                Utils.getPhoneInfo(context), requestInfo, Utils.getLocale(context), accounts);
+        return handleResponse(context, CheckinClient.request(request), info, requestInfo.getDigest());
     }
 
     private static LastCheckinInfo createLastCheckinInfo(CheckinResponse r) {
@@ -100,7 +101,8 @@ public class CheckinManager {
      * Cyclon (CYC-3890): the identity to check in with, asking for every GServices setting again while gservices.db
      * holds no android_id for it. The digest tells Google which settings the phone already has, so a digest kept
      * without them (a factory-baseline restore, or a check-in that stopped while saving its settings) would otherwise
-     * leave gservices.db empty for good. Only the request changes: the response saves the digest it answers.
+     * leave gservices.db empty for good. Only the request changes; handleResponse commits the new digest only after
+     * the settings save succeeds.
      */
     static LastCheckinInfo forRequest(Context context, LastCheckinInfo info) {
         if (!needsGServicesResync(context, info)) return info;
@@ -143,15 +145,37 @@ public class CheckinManager {
 
     /** Null when a factory-baseline restore replaced the identity this check-in was requested for (CYC-2935). */
     static LastCheckinInfo handleResponse(Context context, CheckinResponse response, long requestedFor) throws IOException {
+        return handleResponse(context, response, requestedFor, null, null);
+    }
+
+    /**
+     * Applies [response] only if the stored check-in state still matches [requested], dropping stale concurrent
+     * responses from another process (e.g. `:ui` vs main) as well as responses invalidated by a restore.
+     */
+    static LastCheckinInfo handleResponse(Context context, CheckinResponse response, LastCheckinInfo requested,
+                                          String sentDigest) throws IOException {
+        return handleResponse(context, response, requested.getAndroidId(), requested, sentDigest);
+    }
+
+    private static LastCheckinInfo handleResponse(Context context, CheckinResponse response, long requestedFor,
+                                                  LastCheckinInfo requested, String sentDigest) throws IOException {
         LastCheckinInfo info = createLastCheckinInfo(response);
         boolean hasSettings = hasOtherSettings(response);
         boolean isDiff = Boolean.TRUE.equals(response.settingsDiff);
+        boolean sentInitialDigest = SettingsContract.CheckIn.INITIAL_DIGEST.equals(sentDigest);
         return FactoryBaseline.withCheckinLock(context, requestedFor, current -> {
+            if (requested != null && !current.equals(requested)) {
+                return null;
+            }
+            if (current.getAndroidId() > 0 && (info.getAndroidId() <= 0
+                    || (current.getSecurityToken() != 0L && info.getSecurityToken() == 0L))) {
+                throw new IOException("Check-in response missing identity");
+            }
             String expectedAndroidId = info.getAndroidId() > 0 ? Long.toString(info.getAndroidId()) : null;
             boolean needsFullSync = expectedAndroidId != null
                     && (SettingsContract.CheckIn.INITIAL_DIGEST.equals(current.getDigest())
                     || !expectedAndroidId.equals(storedAndroidId(context)));
-            boolean completesSync = !needsFullSync || (hasSettings && !isDiff);
+            boolean completesSync = !needsFullSync || (hasSettings && (sentInitialDigest || !isDiff));
             if (!hasSettings) {
                 // Cyclon (CYC-3890): keep INITIAL_DIGEST when an empty response answers a full-sync / repair request,
                 // so the phone keeps requesting settings until Google returns them.

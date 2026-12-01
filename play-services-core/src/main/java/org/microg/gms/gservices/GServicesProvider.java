@@ -124,17 +124,19 @@ public class GServicesProvider extends ContentProvider {
         }
         MatrixCursor cursor = new MatrixCursor(new String[]{"name", "value"});
         if (PREFIX_URI.equals(uri)) {
-            for (String prefix : selectionArgs) {
-                if (!cachedPrefixes.contains(prefix)) {
-                    cache.putAll(databaseHelper.search(prefix + "%"));
-                    cachedPrefixes.add(prefix);
-                }
+            synchronized (cache) {
+                for (String prefix : selectionArgs) {
+                    if (!cachedPrefixes.contains(prefix)) {
+                        cache.putAll(databaseHelper.search(prefix + "%"));
+                        cachedPrefixes.add(prefix);
+                    }
 
-                for (String name : cache.keySet()) {
-                    if (name.startsWith(prefix)) {
-                        String value = cache.get(name);
-                        if (value != null) {
-                            cursor.addRow(new String[]{name, value});
+                    for (String name : cache.keySet()) {
+                        if (name.startsWith(prefix)) {
+                            String value = cache.get(name);
+                            if (value != null) {
+                                cursor.addRow(new String[]{name, value});
+                            }
                         }
                     }
                 }
@@ -150,11 +152,15 @@ public class GServicesProvider extends ContentProvider {
                     }
                     Log.d(TAG, "Granted access to android_id for package " + getCallingPackage());
                     value = androidId();
-                } else if (cache.containsKey(name)) {
-                    value = cache.get(name);
                 } else {
-                    value = databaseHelper.get(name);
-                    cache.put(name, value);
+                    synchronized (cache) {
+                        if (cache.containsKey(name)) {
+                            value = cache.get(name);
+                        } else {
+                            value = databaseHelper.get(name);
+                            cache.put(name, value);
+                        }
+                    }
                 }
                 if (value != null) {
                     cursor.addRow(new String[]{name, value});
@@ -171,14 +177,17 @@ public class GServicesProvider extends ContentProvider {
      * cached, so the identity shows as soon as a check-in saves it.
      */
     private String androidId() {
-        String value = cache.get(ANDROID_ID);
-        if (value == null || value.isEmpty()) value = databaseHelper.get(ANDROID_ID);
-        if (value == null || value.isEmpty()) {
+        synchronized (cache) {
+            String value = cache.get(ANDROID_ID);
+            if (value != null && !value.isEmpty()) return value;
+            value = databaseHelper.get(ANDROID_ID);
+            if (value != null && !value.isEmpty()) {
+                cache.put(ANDROID_ID, value);
+                return value;
+            }
             cache.remove(ANDROID_ID);
-            return checkinAndroidId();
         }
-        cache.put(ANDROID_ID, value);
-        return value;
+        return checkinAndroidId();
     }
 
     private String checkinAndroidId() {
@@ -214,15 +223,17 @@ public class GServicesProvider extends ContentProvider {
         }
         Log.d(TAG, "update caller=" + getCallingPackage() + " table=" + uri.getLastPathSegment()
                 + " name=" + values.getAsString("name") + " value=" + values.getAsString("value"));
-        if (uri.equals(MAIN_URI)) {
-            databaseHelper.put("main", values);
-        } else if (uri.equals(OVERRIDE_URI)) {
-            databaseHelper.put("override", values);
+        synchronized (cache) {
+            if (uri.equals(MAIN_URI)) {
+                databaseHelper.put("main", values);
+            } else if (uri.equals(OVERRIDE_URI)) {
+                databaseHelper.put("override", values);
+            }
+            String name = values.getAsString("name");
+            cache.remove(name);
+            Iterator<String> iterator = cachedPrefixes.iterator();
+            while (iterator.hasNext()) if (name.startsWith(iterator.next())) iterator.remove();
         }
-        String name = values.getAsString("name");
-        cache.remove(name);
-        Iterator<String> iterator = cachedPrefixes.iterator();
-        while (iterator.hasNext()) if (name.startsWith(iterator.next())) iterator.remove();
         return 1;
     }
 }

@@ -317,4 +317,67 @@ class GServicesResyncTest {
         assertEquals(INITIAL_DIGEST, LastCheckinInfo.read(context).digest)
         assertTrue(CheckinManager.needsGServicesResync(context, LastCheckinInfo.read(context)))
     }
+
+    @Test fun aResponseMissingIdentityFieldsDoesNotEraseTheStoredIdentity() {
+        val stored = identity(SYNCED)
+        stored.write(context)
+
+        val missingAndroidId = CheckinResponse.Builder()
+            .timeMs(1_800_000_000_000L)
+            .digest("1-empty")
+            .build()
+        assertThrows(IOException::class.java) {
+            CheckinManager.handleResponse(context, missingAndroidId, stored, INITIAL_DIGEST)
+        }
+        assertEquals(stored, LastCheckinInfo.read(context))
+        assertEquals(ANDROID_ID.toString(), GServices.getString(context.contentResolver, "android_id"))
+
+        val missingToken = CheckinResponse.Builder()
+            .androidId(ANDROID_ID)
+            .timeMs(1_800_000_000_000L)
+            .digest("1-empty")
+            .build()
+        assertThrows(IOException::class.java) {
+            CheckinManager.handleResponse(context, missingToken, stored, INITIAL_DIGEST)
+        }
+        assertEquals(stored, LastCheckinInfo.read(context))
+    }
+
+    @Test fun aStaleConcurrentResponseForTheSameAndroidIdIsDropped() {
+        val initial = identity(SYNCED)
+        initial.write(context)
+        CheckinManager.handleResponse(context, response("1-v1", "gms:base" to "1"), ANDROID_ID)
+        val startedAt = LastCheckinInfo.read(context)
+
+        // Process 1 commits a newer check-in (1-v2) first.
+        assertNotNull(CheckinManager.handleResponse(
+            context, response("1-v2", "gms:new" to "yes"), startedAt, startedAt.digest,
+        ))
+        val committed = LastCheckinInfo.read(context)
+        assertEquals("1-v2", committed.digest)
+
+        // Process 2 finishes later with an empty reply carrying the older digest: must be dropped.
+        assertNull(CheckinManager.handleResponse(
+            context, response("1-v1"), startedAt, startedAt.digest,
+        ))
+        assertEquals(committed, LastCheckinInfo.read(context))
+        assertEquals("yes", GServices.getString(context.contentResolver, "gms:new"))
+    }
+
+    @Test fun aDiffFramedResponseWithSettingsCompletesSyncWhenInitialDigestWasSent() {
+        val stored = identity(SYNCED)
+        stored.write(context)
+        assertEquals(0, storedRows())
+
+        val result = CheckinManager.handleResponse(
+            context,
+            response("1-full-diff", "gms:feature" to "true", settingsDiff = true),
+            stored,
+            INITIAL_DIGEST,
+        )
+        assertNotNull(result)
+        assertEquals("1-full-diff", LastCheckinInfo.read(context).digest)
+        assertEquals(ANDROID_ID.toString(), storedAndroidId())
+        assertFalse(CheckinManager.needsGServicesResync(context, LastCheckinInfo.read(context)))
+    }
 }

@@ -12,6 +12,7 @@ import android.content.pm.ProviderInfo
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -138,6 +139,36 @@ class GServicesAndroidIdTest {
         shadowOf(context.getSystemService(DevicePolicyManager::class.java))
             .setDeviceOwner(ComponentName(READER, "$READER.Admin"))
         callAs(READER, READER_UID)
+        assertEquals(ANDROID_ID.toString(), androidId())
+    }
+
+    @Test fun concurrentReadsDoNotRepopulateAStaleCachedAndroidIdAfterUpdate() {
+        checkIn(ANDROID_ID)
+        GServices.setString(context.contentResolver, "android_id", STORED_ID)
+        assertEquals(STORED_ID, androidId())
+
+        val done = java.util.concurrent.atomic.AtomicBoolean(false)
+        val errors = java.util.concurrent.ConcurrentLinkedQueue<Throwable>()
+        val reader = Thread {
+            try {
+                while (!done.get()) {
+                    val value = androidId()
+                    if (value != STORED_ID && value != ANDROID_ID.toString()) {
+                        errors.add(AssertionError("Unexpected android_id=$value"))
+                    }
+                }
+            } catch (t: Throwable) {
+                errors.add(t)
+            }
+        }.apply { start() }
+
+        repeat(20) { Thread.yield() }
+        GServices.setString(context.contentResolver, "android_id", ANDROID_ID.toString())
+        repeat(20) { Thread.yield() }
+        done.set(true)
+        reader.join()
+
+        assertTrue("Concurrent reader errors: $errors", errors.isEmpty())
         assertEquals(ANDROID_ID.toString(), androidId())
     }
 }
