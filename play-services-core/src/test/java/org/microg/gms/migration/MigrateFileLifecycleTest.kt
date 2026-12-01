@@ -187,6 +187,24 @@ class MigrateFileLifecycleTest {
         assertEquals(listOf(true), provider.acquireBatchPublished)
     }
 
+    @Test fun androidD2dRetriesAcquireOnLaterWritesAfterTransientPmFailure() {
+        val context = RuntimeEnvironment.getApplication()
+        val provider = RestoreTransportProvider().apply { success = false }
+        ShadowContentResolver.registerProviderInternal("ai.cyclon.migration.restore", provider)
+        installRestoreTransportOwner(context)
+        val helper = EmptyMigrateHelper(Binder.getCallingUid(), context)
+        // Transient failure during @pm@ does not fail staging and leaves transportAcquired false.
+        assertEquals(1, stage(helper, "@pm@"))
+        assertEquals(listOf(true), provider.acquireBatchPublished)
+        // Once the companion is reachable, the next write of this Android copy retries and acquires once.
+        provider.success = true
+        assertEquals(1, stage(helper, "com.android.providers.settings"))
+        assertEquals(listOf(true, true), provider.acquireBatchPublished)
+        // Subsequent writes keep the acquired lease without re-acquiring.
+        assertEquals(1, stage(helper, "com.android.providers.telephony"))
+        assertEquals(listOf(true, true), provider.acquireBatchPublished)
+    }
+
     @Test fun tx7DeliversADroppedBatchStartedBeforeItAcquiresTheTransport() {
         val context = RuntimeEnvironment.getApplication()
         // tx3's publication, tx4's retry and tx7's staging retry are all dropped.

@@ -581,6 +581,20 @@ class MigrationInstallQueueTest {
             assertFalse(row(receipt).getBoolean("installed"))
             assertFalse(receipt.getBoolean("all_installed"))
         }
+
+        // A saved status="installed" below a raised floor (for example, another selection chunk raised expectedVersion)
+        // must never leak as "installed" from handoff(), cachedSummary(), or summary().
+        legacyRow(id, "installed", installedVersion = 12)
+        assertEquals("queued", handoffStatus(queue, id))
+        val cachedStale = queue.cachedSummary(id)
+        assertEquals("queued", row(cachedStale).getString("status"))
+        assertFalse(row(cachedStale).getBoolean("installed"))
+        assertFalse(row(cachedStale).getBoolean("terminal"))
+        assertFalse(cachedStale.getBoolean("all_installed"))
+        val liveStale = queue.summary(id, reschedule = false)
+        assertNotEquals("installed", row(liveStale).getString("status"))
+        assertFalse(row(liveStale).getBoolean("installed"))
+        assertFalse(liveStale.getBoolean("all_installed"))
     }
 
     @Test fun satisfyingCopyNormalizesStaleStatusAtTheOwnerAccountFloorAndKeepsRemovedAndRestoringData() {

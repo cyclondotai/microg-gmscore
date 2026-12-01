@@ -422,6 +422,7 @@ internal class MigrationInstallQueue(private val context: Context,
                 val inSelection = name in handoffPackages
                 excludedFlags[index] = !inSelection
                 recoverableFlags[index] = !inSelection && snapshot["$id:$name:recoverable"] == true
+                val installed = installedAtFloor(snapshot, id, name)
                 val baseStatus = when {
                     name in pending -> "pending"
                     // summary() may have lost its Aurora connection while checking a dispatched app.
@@ -429,7 +430,10 @@ internal class MigrationInstallQueue(private val context: Context,
                     // An app already on the phone (or whose Aurora status lagged behind PackageManager, CYC-3889) may
                     // have saved a non-installed raw status while installed=true: report it as installed in the handoff,
                     // but only at the effective version floor (a row saved before save() applied it may hold a lower copy).
-                    installedAtFloor(snapshot, id, name) && rawStatus !in KEEP_STATUS -> "installed"
+                    installed && rawStatus !in KEEP_STATUS -> "installed"
+                    // Conversely, a saved "installed" status below the current floor (for example, a later selection chunk
+                    // raised expectedVersion) must not leak as "installed".
+                    !installed && rawStatus == "installed" -> if (inSelection) "queued" else "unavailable"
                     !inSelection && rawStatus.isEmpty() -> "unavailable"
                     else -> rawStatus
                 }
@@ -1063,13 +1067,17 @@ internal class MigrationInstallQueue(private val context: Context,
         for (key in listOf("title", "icon_url", "developer_name", "error", "status")) putString(key, prefs.getString("$id:$name:$key", null))
         putLong("version_code", prefs.getLong("$id:$name:expectedVersion", 0))
         putLong("installed_version_code", prefs.getLong("$id:$name:installedVersion", 0))
-        // A row saved before save() applied the version floor may say installed for a lower copy: never count that one.
+        // A row saved before save() applied the version floor (or before a later chunk raised expectedVersion)
+        // may say installed for a lower copy: never count or freeze that one as installed.
         val installed = prefs.getBoolean("$id:$name:installed", false) &&
             prefs.getLong("$id:$name:installedVersion", 0) >= expectedVersion(id, name)
-        val terminal = prefs.getBoolean("$id:$name:terminal", false)
+        val rawStatus = getString("status")
+        val staleInstalled = !installed && rawStatus == "installed"
+        val terminal = !staleInstalled && prefs.getBoolean("$id:$name:terminal", false)
         putBoolean("installed", installed)
         putBoolean("terminal", terminal)
-        if (installed && terminal && getString("status") !in KEEP_STATUS) putString("status", "installed")
+        if (staleInstalled) putString("status", "queued")
+        else if (installed && terminal && rawStatus !in KEEP_STATUS) putString("status", "installed")
     }
     /**
      * The lowest version that counts as installed: the one Switch listed, or, once the app fell back to the phone's
@@ -1161,9 +1169,11 @@ internal class MigrationInstallQueue(private val context: Context,
             val installed = installedAtFloor(snapshot, id, name)
             val pending = name in pendingSet
             val rawStatus = string("$id:$name:status")
+            val staleInstalled = !installed && rawStatus == "installed"
             val status = when {
                 pending -> "pending"
                 rawStatus == "none" && installed -> "installed"
+                staleInstalled -> if (excluded) "unavailable" else "queued"
                 excluded && rawStatus.isNullOrEmpty() -> "unavailable"
                 else -> rawStatus
             }
@@ -1179,7 +1189,7 @@ internal class MigrationInstallQueue(private val context: Context,
             if (pending) { remove("error"); remove("errorCode") }
             putBoolean("installed", effectiveInstalled)
             if (restoringData) putBoolean("restoring_data", true)
-            putBoolean("terminal", excluded || (!pending && (installed || flag("$id:$name:terminal"))))
+            putBoolean("terminal", excluded || (!pending && !staleInstalled && (installed || flag("$id:$name:terminal"))))
             putBoolean("excluded", excluded)
             putBoolean("recoverable", excluded && flag("$id:$name:recoverable"))
         }
@@ -1217,8 +1227,11 @@ internal class MigrationInstallQueue(private val context: Context,
                 val bulkDeferred = isBulkDeferred(id)
                 val prioritySet = if (bulkDeferred) priorityOrder(id).toSet() else emptySet()
                 selected(id).filter { name ->
+                    val staleInstalled = prefs.getString("$id:$name:status", null) == "installed" &&
+                        !(prefs.getBoolean("$id:$name:installed", false) &&
+                            prefs.getLong("$id:$name:installedVersion", 0) >= expectedVersion(id, name))
                     (only == null || name in only!!) &&
-                        (!(prefs.getBoolean("$id:$name:terminal", false) && name !in pending) || refusedBefore(id, name)) &&
+                        (!(prefs.getBoolean("$id:$name:terminal", false) && !staleInstalled && name !in pending) || refusedBefore(id, name)) &&
                         !isDeferredUnpolled(id, name, bulkDeferred, pending, prioritySet)
                 }.associateWith { revision(id, it) }
             }

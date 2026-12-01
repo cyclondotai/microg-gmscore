@@ -59,6 +59,7 @@ class MigrateHelperService : Service() {
 internal class EmptyMigrateHelper(uid: Int, private val context: Context? = null) : MigrationBinder(HELPER, uid) {
     private val store by lazy { context?.let { MigrationArtifactStore(it) } }
     @Volatile private var stagingStarted = false
+    @Volatile private var pmStaged = false
     @Volatile private var transportAcquired = false
     private data class Write(val file: ParcelFileDescriptor, val completed: CompletableFuture<Unit>, val id: String = java.util.UUID.randomUUID().toString())
     private val writes = mutableMapOf<String, Write>()
@@ -85,9 +86,11 @@ internal class EmptyMigrateHelper(uid: Int, private val context: Context? = null
             // directly without invoking iOS tx 7; acquire the migration restore transport lease once the
             // peer-staged @pm@ is published so SMS/call logs/settings restore (CYC-3889). Only an Android
             // source stages @pm@ through tx 3/4 (an iPhone copy's @pm@ is synthesized in tx 7), so this
-            // never moves an iPhone copy's transport before tx 7. A run outside Transfer Phone has no
-            // companion lease: its failure must not fail the staged write.
-            if (name == ANDROID_SOURCE_PM_ARTIFACT && !transportAcquired) {
+            // never moves an iPhone copy's transport before tx 7. If a transient failure skips the @pm@
+            // acquire, retry on subsequent writes of the same Android copy once pmStaged is set. A run
+            // outside Transfer Phone has no companion lease: its failure must not fail the staged write.
+            if (name == ANDROID_SOURCE_PM_ARTIFACT) pmStaged = true
+            if (pmStaged && !transportAcquired) {
                 context?.let {
                     runCatching { acquireRestoreTransport(it) }
                         .onSuccess { transportAcquired = true }
