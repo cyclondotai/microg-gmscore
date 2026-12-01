@@ -525,6 +525,11 @@ class MigrationInstallQueueTest {
         prefs.edit().putString("$id:org.example.app:status", "installing").commit()
         val healed = queue.summary(id).getParcelableArray("cyclon_app_results")!!.single() as Bundle
         assertEquals("installed", healed.getString("status"))
+        // And handoff() must also report "installed" for a previously persisted installed=true / status="installing" row.
+        val run = "11111111-1111-1111-1111-111111111111"
+        prefs.edit().putString("handoff_run", run).putString("handoff_session", id)
+            .putStringSet("$id:handoff_packages", setOf("org.example.app")).commit()
+        assertEquals(listOf("installed"), queue.handoff(run).getStringArrayList("statuses"))
     }
 
 }

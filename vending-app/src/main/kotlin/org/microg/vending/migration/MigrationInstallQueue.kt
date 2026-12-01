@@ -426,9 +426,9 @@ internal class MigrationInstallQueue(private val context: Context,
                     name in pending -> "pending"
                     // summary() may have lost its Aurora connection while checking a dispatched app.
                     inSelection && rawStatus == "unavailable" && rawError == "store_unavailable" -> "queued"
-                    // An app already on the phone has no Aurora download row: Aurora says "none", and summary() saved it
-                    // as installed (11-18 founders-02: Gmail and Chrome kept Setup's copy at "284 of 287" for good).
-                    rawStatus == "none" && snapshot["$id:$name:installed"] == true -> "installed"
+                    // An app already on the phone (or whose Aurora status lagged behind PackageManager, CYC-3889) may
+                    // have saved a non-installed raw status while installed=true: report it as installed in the handoff.
+                    snapshot["$id:$name:installed"] == true && rawStatus != "removed" -> "installed"
                     !inSelection && rawStatus.isEmpty() -> "unavailable"
                     else -> rawStatus
                 }
