@@ -26,7 +26,8 @@ internal class ImportContactsProvider : ContentProvider() {
             version INTEGER NOT NULL DEFAULT 1, dirty INTEGER NOT NULL DEFAULT 0,
             deleted INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0,
             raw_contact_is_read_only INTEGER NOT NULL DEFAULT 0, contact_id INTEGER,
-            aggregation_mode INTEGER NOT NULL DEFAULT 0, custom_ringtone TEXT, send_to_voicemail INTEGER NOT NULL DEFAULT 0)
+            aggregation_mode INTEGER NOT NULL DEFAULT 0, custom_ringtone TEXT, send_to_voicemail INTEGER NOT NULL DEFAULT 0,
+            display_name TEXT)
         """.trimIndent())
         execSQL("""CREATE TABLE data (
             _id INTEGER PRIMARY KEY AUTOINCREMENT, raw_contact_id INTEGER NOT NULL, mimetype TEXT,
@@ -64,6 +65,12 @@ internal class ImportContactsProvider : ContentProvider() {
      *  sync for every contacts sync adapter: any of these tables written without CALLER_IS_SYNCADAPTER (a superset). */
     val uploadSyncRequests: List<Write> get() = writes.filter { !it.syncAdapter && it.table != "syncstate" }
     val rawIds: List<Long> get() = ids("raw_contacts", null, null)
+    /** Every provider query (also batch assertions), to check what a sync pass reads. */
+    data class Query(val table: String, val selection: String?, val args: List<String>)
+    val queries = mutableListOf<Query>()
+    /** Full per-contact data reads (the store reading one raw contact's rows), by raw contact ID. */
+    val contactDataReads: List<Long> get() = queries.filter { it.table == "data" && it.selection == "${Data.RAW_CONTACT_ID}=?" }
+        .map { it.args.single().toLong() }
     var completeNameAvailable = true
     var completeNameResponse: ((Map<String, String>) -> ContentValues)? = null
     val nameInputs = mutableListOf<Map<String, String>>()
@@ -95,7 +102,9 @@ internal class ImportContactsProvider : ContentProvider() {
             val columns = projection ?: (1..11).map { "data$it" }.toTypedArray()
             return MatrixCursor(columns).apply { addRow(columns.map { values.get(it) }) }
         }
-        return database.query(table(uri), projection, selection(uri, selection), selectionArgs, null, null, sortOrder)
+        queries.add(Query(table(uri), selection, selectionArgs.orEmpty().toList()))
+        // The device provider's LOCALIZED collation isn't registered in host SQLite.
+        return database.query(table(uri), projection, selection(uri, selection), selectionArgs, null, null, sortOrder?.replace(" COLLATE LOCALIZED", ""))
     }
 
     /** Small deterministic fixture; non-Western/phonetic cases supply literal provider responses. */

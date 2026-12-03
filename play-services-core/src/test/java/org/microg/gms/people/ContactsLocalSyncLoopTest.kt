@@ -190,7 +190,7 @@ class ContactsLocalSyncLoopTest {
         provider.addFields(device, person(phone = "555"))
         provider.writes.clear()
 
-        assertEquals(DeviceContacts.MoveResult(1, 0), DeviceContacts(client, context).moveTo(account, listOf(device)))
+        assertEquals(DeviceContacts.MoveResult(1, 0), DeviceContacts(client).moveTo(account, listOf(device)))
         // A normal write, not a sync-adapter one: Android queues the upload and the copy waits DIRTY for it.
         assertTrue(provider.writes.isNotEmpty()); assertTrue(provider.writes.none { it.syncAdapter })
         val moved = provider.query(RawContacts.CONTENT_URI, arrayOf("_id"), "account_name=? AND account_type=?",

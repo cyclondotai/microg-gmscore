@@ -26,12 +26,20 @@ class ContactsSyncTest {
         var afterBegin: (() -> Unit)? = null
         var nextId = 1L
         val rows = linkedMapOf<Long, LocalContact>()
+        /** What the store says about its stored baseline once the caller's etag/fields checks passed. */
+        var upToDate = false
+        var fullReads = 0
+        var applies = 0
         override fun checkpoint() = token
         override fun checkpoint(token: String) { this.token = token; commits++ }
-        override fun contacts() = rows.values.toList()
+        override fun contacts() = rows.values.toList().also { fullReads++ }
+        override fun contacts(resources: Set<String>) = rows.values.filter { it.resource in resources }
+        override fun dirtyOrPendingContacts() = rows.values.filter { it.dirty || it.pending != null }
+        override fun isUpToDate(existing: LocalContact, remote: Person) = upToDate
         override fun project(person: Person): Fields = person.json.keys().asSequence()
             .filter { it in PeopleApi.EDITABLE_FIELDS }.associateWith { canonical(person.json.get(it)) }
         override fun apply(person: Person, existing: LocalContact?, readOnly: Boolean) {
+            applies++
             if (existing != null) check(rows.getValue(existing.id).version == existing.version)
             val id = existing?.id ?: nextId++
             rows[id] = LocalContact(id, (existing?.version ?: 0) + 1, person.resource, person.etag,
@@ -405,6 +413,49 @@ class ContactsSyncTest {
         val store = Store(); val api = Api().apply { page = { _, _ -> Page(listOf(person()), null, null) } }
         assertThrows(IOException::class.java) { ContactsSync(api, store) { SyncMode.DOWNLOAD }.sync() }
         assertTrue(store.rows.isEmpty())
+    }
+    @Test fun unchangedContactsInAFullSnapshotAreNotRewritten() {
+        val (store, api) = setup(); store.upToDate = true; store.token = null
+        api.remote["people/b"] = person("b", fields = fields(name = "Bob"))
+        val applies = store.applies
+        val report = ContactsSync(api, store) { SyncMode.DOWNLOAD }.sync()
+        assertEquals(1, report.downloaded); assertEquals(applies + 1, store.applies) // only the new contact
+        assertEquals(1L, store.rows.getValue(1).version); assertEquals("checkpoint", store.token)
+    }
+    @Test fun aStoredCopyTheStoreCannotConfirmIsStillRewritten() {
+        val (store, api) = setup(); store.token = null // upToDate=false: e.g. a legacy baseline without memberships
+        ContactsSync(api, store) { SyncMode.DOWNLOAD }.sync()
+        assertEquals(2L, store.rows.getValue(1).version)
+    }
+    @Test fun aNewEtagChangedFieldsOrALocalEditAreNeverSkipped() {
+        val (store, api) = setup(); store.upToDate = true
+        api.remote["people/a"] = person(etag = "e2") // same fields, new etag: re-read and stored
+        ContactsSync(api, store) { SyncMode.DOWNLOAD }.sync()
+        assertEquals(2L, store.rows.getValue(1).version); assertEquals("e2", store.rows.getValue(1).etag)
+        store.rows[1] = store.rows.getValue(1).copy(fields = fields(phone = "000")) // e.g. what an older mapper stored
+        ContactsSync(api, store) { SyncMode.DOWNLOAD }.sync()
+        assertEquals(fields(), store.rows.getValue(1).fields)
+        store.edit(fields = fields(phone = "456"))
+        val applies = store.applies
+        ContactsSync(api, store) { SyncMode.DOWNLOAD }.sync()
+        assertEquals(applies, store.applies); assertEquals(fields(phone = "456"), store.rows.getValue(1).fields)
+    }
+    @Test fun fullAbsenceCheckDoesNotRewriteAnUnchangedRowTheListMissed() {
+        val (store, api) = setup(); store.upToDate = true; store.token = null
+        api.page = { _, _ -> Page(emptyList(), null, "new") } // the list lags; a direct read still finds the contact
+        ContactsSync(api, store) { SyncMode.DOWNLOAD }.sync()
+        assertEquals(1L, store.rows.getValue(1).version); assertEquals("new", store.token)
+    }
+    @Test fun idleIncrementalPassDoesNotReadEveryContact() {
+        val (store, api) = setup()
+        val reads = store.fullReads
+        api.page = { token, _ -> assertEquals("checkpoint", token); Page(emptyList(), null, "next") }
+        val report = ContactsSync(api, store) { SyncMode.TWO_WAY }.sync()
+        assertEquals(reads, store.fullReads); assertEquals(SyncReport(0, 0, 0, 0), report); assertEquals("next", store.token)
+        val changed = person(etag = "e2", fields = fields(phone = "789")); api.remote["people/a"] = changed
+        api.page = { _, _ -> Page(listOf(changed), null, "after") }
+        ContactsSync(api, store) { SyncMode.TWO_WAY }.sync()
+        assertEquals(reads, store.fullReads); assertEquals(fields(phone = "789"), store.rows.getValue(1).fields)
     }
     @Test fun unsupportedLocalFieldsAreNotSilentlyUploaded() {
         val (store, api) = setup(); store.edit(fields = fields(phone = "456"))

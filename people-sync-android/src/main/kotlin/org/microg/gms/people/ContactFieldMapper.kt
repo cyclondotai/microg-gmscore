@@ -77,11 +77,31 @@ object ContactFieldMapper {
         return mime in specs.map { it.mime }
     }
 
+    /** A row with none of its item's values, such as an Organization holding only TYPE_OTHER: it is not contact data. */
+    private fun contentEmpty(spec: Spec, row: ContentValues) = spec.columns.values.all { row.getAsString(it).isNullOrEmpty() } &&
+        (spec.field != "names" || row.getAsString(StructuredName.DISPLAY_NAME).isNullOrEmpty())
+
     /** Import ownership/deletion requires every populated native value to survive projection. */
     fun losslessImport(row: ContentValues, normalize: (String?, ContentValues) -> ContentValues? = { _, _ -> null },
         uniqueMime: Boolean = true): Boolean {
         val mime = row.getAsString(Data.MIMETYPE)
         val spec = specs.firstOrNull { it.mime == mime }
+        val undefinedStyles = when (mime) {
+            // Full-name style is data10; its named constant is public only from API 21.
+            StructuredName.CONTENT_ITEM_TYPE -> setOf(Data.DATA10, StructuredName.PHONETIC_NAME_STYLE)
+            Organization.CONTENT_ITEM_TYPE -> setOf(Organization.PHONETIC_NAME_STYLE)
+            else -> emptySet()
+        }
+        val flags = setOf(Data.IS_PRIMARY, Data.IS_SUPER_PRIMARY, Data.IS_READ_ONLY)
+        val columns = (1..15).map { "data$it" } + flags + listOf(Data.SYNC1, Data.SYNC2, Data.SYNC3, Data.SYNC4)
+        fun blank(value: Any?) = value == null || value == "" || value is ByteArray && value.isEmpty()
+        if (spec != null && contentEmpty(spec, row)) {
+            // fields() drops an item without values, so nothing describing it survives either. Its type, label,
+            // protocol, styles and flags describe nothing; any other value (e.g. an office location) would be lost.
+            val descriptive = setOfNotNull(spec.typeColumn, spec.labelColumn) + flags + undefinedStyles +
+                if (mime == Im.CONTENT_ITEM_TYPE) setOf(Im.PROTOCOL, Im.CUSTOM_PROTOCOL) else emptySet()
+            return columns.all { it in descriptive || blank(row.get(it)) }
+        }
         val reconstructed = when (mime) {
             Photo.CONTENT_ITEM_TYPE -> ContentValues().apply {
                 put(Photo.PHOTO, row.getAsByteArray(Photo.PHOTO)); put(Data.IS_PRIMARY, 1)
@@ -107,19 +127,11 @@ object ContactFieldMapper {
             }
         }
         val projected = ContentValues(reconstructed).apply { normalize(mime, reconstructed)?.let(::putAll) }
-        val undefinedStyles = when (mime) {
-            // Full-name style is data10; its named constant is public only from API 21.
-            StructuredName.CONTENT_ITEM_TYPE -> setOf(Data.DATA10, StructuredName.PHONETIC_NAME_STYLE)
-            Organization.CONTENT_ITEM_TYPE -> setOf(Organization.PHONETIC_NAME_STYLE)
-            else -> emptySet()
-        }
-        val flags = setOf(Data.IS_PRIMARY, Data.IS_SUPER_PRIMARY, Data.IS_READ_ONLY)
         val defaults = flags + undefinedStyles
-        val columns = (1..15).map { "data$it" } + flags + listOf(Data.SYNC1, Data.SYNC2, Data.SYNC3, Data.SYNC4)
         return columns.all { column ->
             val value = row.get(column)
             when {
-                value == null || value == "" || value is ByteArray && value.isEmpty() -> true
+                blank(value) -> true
                 // Switch writes undefined name styles (0); unset flags also carry no preference.
                 column in defaults && row.getAsString(column) == "0" -> true
                 // Google FSA2 ignores IS_PRIMARY/IS_SUPER_PRIMARY on StructuredName/Note, and Switch sets both on
@@ -136,8 +148,10 @@ object ContactFieldMapper {
                     projected.getAsString(column) == spec.types["other"]?.toString() -> true
                 mime == Event.CONTENT_ITEM_TYPE && column == Event.TYPE && row.getAsString(column) == "0" &&
                     row.getAsString(Event.LABEL).isNullOrEmpty() && projected.getAsString(column) == Event.TYPE_OTHER.toString() -> true
-                // Permit only an exactly redundant normalized phone number, not guessed country/format equivalence.
-                mime == Phone.CONTENT_ITEM_TYPE && column == Phone.NORMALIZED_NUMBER && value is String && value == row.getAsString(Phone.NUMBER) -> true
+                // ContactsProvider derives NORMALIZED_NUMBER (data4) from NUMBER and the phone's current country (or keeps the
+                // one a copy brought from the old phone); the owner never enters it and Google rebuilds it from the number.
+                // Comparing it would hold every national number copied in a different country as "unsupported".
+                mime == Phone.CONTENT_ITEM_TYPE && column == Phone.NORMALIZED_NUMBER -> true
                 value is ByteArray -> (projected.get(column) as? ByteArray)?.contentEquals(value) == true
                 else -> row.getAsString(column) == projected.getAsString(column)
             }
@@ -205,7 +219,9 @@ object ContactFieldMapper {
         val result = PeopleApi.EDITABLE_FIELDS.associateWith { JSONArray() }
         for (row in rows) {
             val spec = specs.firstOrNull { it.mime == row.getAsString(Data.MIMETYPE) }
-            if (spec != null) result.getValue(spec.field).put(toJson(spec, row))
+            // An item without values (e.g. an Organization with only TYPE_OTHER, as phone transfers write) would project as
+            // {"type":"other"}: it would never equal Google's copy, so the contact could never be matched or linked.
+            if (spec != null) { if (!contentEmpty(spec, row)) result.getValue(spec.field).put(toJson(spec, row)) }
             else if (row.getAsString(Data.MIMETYPE) == Event.CONTENT_ITEM_TYPE) {
                 val type = row.getAsInteger(Event.TYPE)
                 ContactDates.parse(row.getAsString(Event.START_DATE).orEmpty())?.let { date ->

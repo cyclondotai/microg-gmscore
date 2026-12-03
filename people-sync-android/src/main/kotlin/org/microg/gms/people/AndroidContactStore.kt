@@ -35,7 +35,7 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
     private fun syncUri(uri: Uri) = uri.buildUpon().appendQueryParameter(ContactsContract.CALLER_IS_SYNCADAPTER, "true").build()
     private fun rawScope(id: Long) = "$scope AND ${RawContacts._ID}=$id"
     private val privateBackend get() = backendOwner == PrivatePeopleApi.OWNER
-    private val normalization = ContactProviderNormalization(provider, prefs.context)
+    private val normalization = ContactProviderNormalization(provider)
     private var stagedCheckpoint: String? = null
     fun commitCheckpoint() { stagedCheckpoint?.let { saveCheckpoint(it) }; stagedCheckpoint = null }
     /** One-time replacement of hypothetical public-v1 imports, never native edits. */
@@ -140,6 +140,17 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
     private val importScope get() = "$scope AND ${RawContacts.SYNC4} IS NULL AND ${RawContacts.SYNC2} IS NULL AND ${RawContacts.SYNC3} IS NULL AND ${RawContacts._ID}>?"
     private val importArgs get() = args + importFloor.toString()
     override fun contacts(): List<LocalContact> = readContacts("$scope AND ${RawContacts.SYNC4}=?", args + backendOwner)
+    override fun contacts(resources: Set<String>): List<LocalContact> = when {
+        resources.isEmpty() -> emptyList()
+        // SQLite caps bound arguments (999 before 3.32); a page that large reads the account once instead.
+        resources.size > 500 -> contacts().filter { it.resource in resources }
+        else -> readContacts("$scope AND ${RawContacts.SYNC4}=? AND ${RawContacts.SOURCE_ID} IN (${resources.joinToString(",") { "?" }})",
+            args + backendOwner + resources)
+    }
+    override fun dirtyOrPendingContacts(): List<LocalContact> = readContacts(
+        "$scope AND ${RawContacts.SYNC4}=? AND (${RawContacts.DIRTY}!=0 OR ${RawContacts.SYNC3} IS NOT NULL)", args + backendOwner)
+    /** One owned row, read on its own: the upload, acknowledge and photo paths touch a single contact. */
+    private fun contact(id: Long): LocalContact = readContacts("${rawScope(id)} AND ${RawContacts.SYNC4}=?", args + backendOwner).single()
     private fun imports(): List<LocalContact> = if (prefs.mode == SyncMode.OFF || !prefs.uploadNewContacts) emptyList() else
         readContacts("$importScope AND (${RawContacts.SOURCE_ID} IS NOT NULL OR ${RawContacts.DIRTY}=1)", importArgs, imported = true)
     private fun readContacts(selection: String, selectionArgs: Array<String>, imported: Boolean = false): List<LocalContact> =
@@ -157,7 +168,8 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
                 val legacyNeedsReview = legacyMemberships && (number(RawContacts.DIRTY) != 0L || number(RawContacts.STARRED) != 0L ||
                     rows.any { it.getAsString(Data.MIMETYPE) == GroupMembership.CONTENT_ITEM_TYPE })
                 var unreadablePhoto = false
-                val hasPhoto = try { photoToken(id) != ContactPhotos.NONE } catch (error: UnreadableContact) { unreadablePhoto = true; true }
+                val hasPhoto = try { photoToken(rows.filter { it.getAsString(Data.MIMETYPE) == Photo.CONTENT_ITEM_TYPE }.map(::photoRow)) != ContactPhotos.NONE }
+                    catch (error: UnreadableContact) { unreadablePhoto = true; true }
                 val mimeCounts = if (imported) rows.groupingBy { it.getAsString(Data.MIMETYPE) }.eachCount() else emptyMap()
                 val unsupported = legacyNeedsReview || unreadablePhoto || rows.any { !ContactFieldMapper.supported(it) && it.getAsString(Data.MIMETYPE) != Photo.CONTENT_ITEM_TYPE &&
                     !(groupStore != null && it.getAsString(Data.MIMETYPE) == GroupMembership.CONTENT_ITEM_TYPE) } || membership.any { it.startsWith("localGroup:") } ||
@@ -191,6 +203,24 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
     private fun importSignatures(json: JSONObject): Set<String> = json.optJSONArray("_imports")?.let { values ->
         (0 until values.length()).map { values.getString(it) }.toSet()
     }.orEmpty()
+    /** A copied contact the last pass could not link to Google ("import_review"); it stays on this phone, unowned. */
+    data class UnlinkedImport(val id: Long, val contactId: Long?, val name: String?,
+        /** Has details sync can't store, as opposed to no single matching Google contact. */
+        val unsupported: Boolean)
+    /** The copies held for review by the last pass, for the settings screen: display names only, no other contact data. */
+    fun unlinkedImports(): List<UnlinkedImport> {
+        if (prefs.mode == SyncMode.OFF || !prefs.uploadNewContacts) return emptyList()
+        val held = prefs.importChecks(backendOwner)
+        if (held.isEmpty()) return emptyList()
+        return provider.query(RawContacts.CONTENT_URI, arrayOf(RawContacts._ID, RawContacts.CONTACT_ID, RawContacts.DISPLAY_NAME_PRIMARY),
+            "$importScope AND ${RawContacts.DELETED}=0", importArgs, "${RawContacts.DISPLAY_NAME_PRIMARY} COLLATE LOCALIZED")!!.use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) held[cursor.getLong(0)]?.let { check ->
+                    add(UnlinkedImport(cursor.getLong(0), if (cursor.isNull(1)) null else cursor.getLong(1), cursor.getString(2), check < 0))
+                }
+            }
+        }
+    }
     override fun hasImportCandidates(): Boolean {
         val checked = prefs.importChecks(backendOwner)
         return imports().any { checked[it.id] != if (it.unsupported) -it.version - 1 else it.version }
@@ -201,7 +231,7 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
         if (candidates.isEmpty()) return 0
         val candidateIds = candidates.map { it.id }.toSet()
         val checked = prefs.importChecks(backendOwner).filterKeys { it in candidateIds }.toMutableMap()
-        val owned = contacts().associateBy { it.id }.toMutableMap()
+        val owned = mutableMapOf<Long, LocalContact>()
         val resources = mutableMapOf<String, MutableSet<Long>>()
         val byFields = mutableMapOf<String, MutableSet<Long>>()
         fun index(row: LocalContact) {
@@ -209,7 +239,14 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
             val fields = setOf(importFields(row.fields)) + importSignatures(state(row.id)).map { it.substringBefore(':') }
             for (key in fields) byFields.getOrPut(key) { mutableSetOf() }.add(row.id)
         }
-        owned.values.forEach(::index)
+        // Read and indexed on first need: on an incremental pass a candidate is matched only through a remote person in
+        // that pass, so the usual idle pass (no remote changes) never reads the account's owned rows.
+        var indexed = false
+        fun indexOwned() {
+            if (indexed) return
+            indexed = true
+            for (row in contacts()) { owned[row.id] = row; index(row) }
+        }
         val remoteBySource = people.filter { !it.deleted }.flatMap { person ->
             // Switch copies sourceid verbatim and transfers no etag/baseline
             // (hmg.java:1059-1069, eif.java:14). Never guess decimal/hex aliases.
@@ -235,6 +272,7 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
                 unverified++; continue
             }
             val remote = remoteMatches.singleOrNull()
+            indexOwned()
             val matches = if (remote != null) resources[remote.resource].orEmpty().toList()
                 else if (emptyText) {
                     val signature = importSignature(candidate)
@@ -246,7 +284,7 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
                 val keeperRemote = remote ?: keeper.resource?.let(remoteByResource::get)
                 if (!collapseImport(candidate, keeper, keeperRemote, fetch)) { checked[candidate.id] = candidate.version; unverified++; continue }
                 checked.remove(candidate.id)
-                val current = readContacts("${rawScope(keeper.id)} AND ${RawContacts.SYNC4}=?", args + backendOwner).single()
+                val current = contact(keeper.id)
                 owned[current.id] = current; index(current)
             } else {
                 // A source-less row is new only after ruling out a unique full
@@ -274,7 +312,7 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
                 }
                 provider.applyBatch(arrayListOf(assertImport(candidate), ContentProviderOperation.newUpdate(syncUri(RawContacts.CONTENT_URI))
                     .withSelection(rawScope(candidate.id), args).withValues(values).withExpectedCount(1).build()))
-                val current = readContacts("${rawScope(candidate.id)} AND ${RawContacts.SYNC4}=?", args + backendOwner).single()
+                val current = contact(candidate.id)
                 owned[current.id] = current; index(current)
                 checked.remove(candidate.id)
             }
@@ -299,7 +337,13 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
             val live = fetch(keeperResource)
             if (live == null || live.deleted || ContactPhotos.reference(live) != null) copyPhoto = false
         }
-        if (signature !in signatures && (!sameFields || candidate.hasPhoto && !copyPhoto && signature.split(':')[1] != importSignature(keeper).split(':')[1])) return false
+        // Google re-encodes and resizes every uploaded photo, so a copy's photo bytes never match the photo Google serves
+        // back. With the same contact data, a clean Google-backed keeper's photo wins: the copy and its photo are dropped,
+        // its labels and favorite are kept. Image comparison could not tell a re-encode from a small edit either.
+        val googlePhotoWins = sameFields && keeper.hasPhoto && !keeper.dirty && keeper.pending == null && keeper.resource != null &&
+            remote?.deleted != true
+        if (signature !in signatures && (!sameFields || candidate.hasPhoto && !copyPhoto && !googlePhotoWins &&
+                signature.split(':')[1] != importSignature(keeper).split(':')[1])) return false
         val operations = arrayListOf(assertImport(candidate), assertVersion(keeper))
         if (signature in signatures) {
             // The entire import (including photo, favorite and memberships) was
@@ -360,11 +404,11 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
         }
         return true
     }
-    private fun baseline(person: Person, existing: LocalContact?): String = JSONObject().apply {
+    /** The SYNC2 that [write] stores for [person], carrying photo and import state over from [previous]. */
+    private fun baseline(person: Person, previous: JSONObject?): String = JSONObject().apply {
         for ((key, value) in project(person)) put(key, org.json.JSONArray(value))
         val ref = ContactPhotos.reference(person)
-        existing?.let {
-            val previous = state(it.id)
+        if (previous != null) {
             previous.optJSONObject("_photo")?.let { put("_photo", it) }
             previous.optJSONArray("_imports")?.let { put("_imports", it) }
             val hadRemote = !previous.isNull("_photoRemote") && previous.optString("_photoRemote").isNotEmpty()
@@ -382,10 +426,30 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
     override fun apply(person: Person, existing: LocalContact?, readOnly: Boolean) {
         write(person, existing, readOnly, person, false)
     }
+    override fun isUpToDate(existing: LocalContact, remote: Person): Boolean {
+        check(prefs.mode != SyncMode.OFF)
+        val (stored, starred, readOnly) = provider.query(RawContacts.CONTENT_URI, arrayOf(RawContacts.SYNC2, RawContacts.STARRED,
+            RawContacts.RAW_CONTACT_IS_READ_ONLY), "${rawScope(existing.id)} AND ${RawContacts.VERSION}=? AND ${RawContacts.SYNC4}=?",
+            args + arrayOf(existing.version.toString(), backendOwner), null)!!.use {
+            if (!it.moveToFirst() || it.isNull(0)) return false
+            Triple(JSONObject(it.getString(0)), it.getLong(1) != 0L, it.getLong(2) != 0L)
+        }
+        // The same values write() would store; a legacy baseline (e.g. without memberships) differs and is rewritten.
+        val expectedStarred = when {
+            groupStore != null -> (groupStore.starredResource ?: STARRED) in Memberships.resources(remote)
+            privateBackend && remote.json.has("_privateStarred") -> remote.json.getBoolean("_privateStarred")
+            else -> starred
+        }
+        val photoClean = try { photoToken(existing.id) == (photoBaseline(stored)?.token ?: ContactPhotos.NONE) }
+            catch (error: UnreadableContact) { false }
+        return starred == expectedStarred && readOnly == (prefs.mode != SyncMode.TWO_WAY) && photoClean &&
+            canonical(stored) == canonical(JSONObject(baseline(remote, stored)))
+    }
     private fun write(person: Person, existing: LocalContact?, readOnly: Boolean, remoteBaseline: Person, dirty: Boolean) {
         check(prefs.mode != SyncMode.OFF)
-        if (groupStore != null && existing?.resource != null && !state(existing.id).has("memberships")) {
-            val legacy = contacts().single { it.id == existing.id }
+        val previous = existing?.let { state(it.id) }
+        if (groupStore != null && existing?.resource != null && previous?.has("memberships") == false) {
+            val legacy = contact(existing.id)
             if (legacy.unsupported) throw UnreadableContact() // Do not reinterpret pre-mapping native edits as cloud changes.
         }
         val memberships = if (groupStore != null) Memberships.resources(person) else emptySet()
@@ -397,7 +461,7 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
         val values = ContentValues().apply {
             put(RawContacts.ACCOUNT_NAME, account.name); put(RawContacts.ACCOUNT_TYPE, account.type)
             put(RawContacts.SOURCE_ID, person.resource); put(RawContacts.SYNC1, person.etag)
-            put(RawContacts.SYNC2, baseline(remoteBaseline, existing)); putNull(RawContacts.SYNC3); put(RawContacts.SYNC4, backendOwner)
+            put(RawContacts.SYNC2, baseline(remoteBaseline, previous)); putNull(RawContacts.SYNC3); put(RawContacts.SYNC4, backendOwner)
             put(RawContacts.DIRTY, if (dirty || photoDirty(existing)) 1 else 0)
             if (groupStore != null) put(RawContacts.STARRED, if ((groupStore?.starredResource ?: STARRED) in memberships) 1 else 0)
             put(RawContacts.RAW_CONTACT_IS_READ_ONLY, if (readOnly || prefs.mode != SyncMode.TWO_WAY) 1 else 0)
@@ -438,7 +502,7 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
         provider.applyBatch(arrayListOf(assertVersion(existing), ContentProviderOperation.newUpdate(syncUri(RawContacts.CONTENT_URI))
             .withSelection(rawScope(existing.id), args).withValue(RawContacts.SYNC3, pending.toString())
             .withValue(RawContacts.SYNC4, backendOwner).withExpectedCount(1).build()))
-        val current = contacts().single { it.id == existing.id }
+        val current = contact(existing.id)
         if (current.fields != existing.fields || current.deleted != existing.deleted) {
             rejected(current) // No network request has been dispatched yet.
             throw IllegalStateException("Contact changed before upload")
@@ -449,7 +513,7 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
         provider.update(syncUri(RawContacts.CONTENT_URI), ContentValues().apply { putNull(RawContacts.SYNC3) }, rawScope(existing.id), args)
     }
     override fun acknowledge(existing: LocalContact, remote: Person?) {
-        val current = contacts().single { it.id == existing.id }
+        val current = contact(existing.id)
         if (remote == null) {
             // A concurrent edit must survive an acknowledged remote deletion.
             if (current.version == existing.version && current.deleted) remove(current)
@@ -468,27 +532,74 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
             write(Person.parse(merged), current, prefs.mode != SyncMode.TWO_WAY, remote, true)
         }
     }
+    /** A Photo data row: [stored] when it holds a display photo file or thumbnail bytes. */
+    private class PhotoRow(val id: Long, val version: Long, val marker: String?, val stored: Boolean)
+    private fun photoRow(values: ContentValues) = PhotoRow(values.getAsLong(Data._ID), values.getAsLong(Data.DATA_VERSION) ?: 0L,
+        values.getAsString(Data.SYNC1), values.getAsLong(Photo.PHOTO_FILE_ID) != null || values.getAsByteArray(Photo.PHOTO)?.isNotEmpty() == true)
+    private fun photoToken(rows: List<PhotoRow>): String {
+        val row = rows.firstOrNull() ?: return ContactPhotos.NONE
+        if (rows.size != 1) throw UnreadableContact()
+        if (!row.stored) return ContactPhotos.NONE
+        // AOSP initializes DATA_VERSION=0 and increments it on every data update.
+        // A sync-created immutable row carries its nonce only while unedited.
+        val untouched = row.marker != null && (row.marker.startsWith(PHOTO_MARKER) && row.version == 0L ||
+            row.marker.startsWith(LEGACY_PHOTO_MARKER) && row.version <= 1L)
+        return if (untouched) "sync:${row.marker}" else "${row.id}:${row.version}"
+    }
     private fun photoToken(id: Long): String = provider.query(Data.CONTENT_URI,
         arrayOf(Data._ID, Data.DATA_VERSION, Data.SYNC1, Photo.PHOTO_FILE_ID, Photo.PHOTO),
         "${Data.RAW_CONTACT_ID}=? AND ${Data.MIMETYPE}=?", arrayOf(id.toString(), Photo.CONTENT_ITEM_TYPE), null)!!.use {
-        if (!it.moveToFirst()) return@use ContactPhotos.NONE
-        if (it.count != 1) throw UnreadableContact()
-        if (it.isNull(3) && (it.isNull(4) || it.getBlob(4).isEmpty())) return@use ContactPhotos.NONE
-        val marker = it.getString(2)
-        val version = it.getLong(1)
-        // AOSP initializes DATA_VERSION=0 and increments it on every data update.
-        // A sync-created immutable row carries its nonce only while unedited.
-        val untouched = marker != null && (marker.startsWith(PHOTO_MARKER) && version == 0L ||
-            marker.startsWith(LEGACY_PHOTO_MARKER) && version <= 1L)
-        if (untouched) "sync:$marker" else "${it.getLong(0)}:$version"
+        photoToken(ContactFieldMapper.readRows(it).map(::photoRow))
     }
-    override fun photoContacts(): List<PhotoContact> = contacts().map { row ->
-        val state = state(row.id)
+    /** Photo rows of many raw contacts in a few queries, without moving thumbnail bytes. */
+    private fun photoRows(ids: List<Long>): Map<Long, List<PhotoRow>> {
+        val result = mutableMapOf<Long, MutableList<PhotoRow>>()
+        for (chunk in ids.chunked(500)) {
+            val selection = "${Data.MIMETYPE}=? AND ${Data.RAW_CONTACT_ID} IN (${chunk.joinToString(",")})"
+            val mime = arrayOf(Photo.CONTENT_ITEM_TYPE)
+            val withBytes = provider.query(Data.CONTENT_URI, arrayOf(Data._ID),
+                "$selection AND ${Photo.PHOTO} IS NOT NULL AND length(${Photo.PHOTO})>0", mime, null)!!.use { cursor ->
+                buildSet { while (cursor.moveToNext()) add(cursor.getLong(0)) }
+            }
+            provider.query(Data.CONTENT_URI, arrayOf(Data._ID, Data.RAW_CONTACT_ID, Data.DATA_VERSION, Data.SYNC1, Photo.PHOTO_FILE_ID),
+                selection, mime, null)!!.use { cursor ->
+                while (cursor.moveToNext()) result.getOrPut(cursor.getLong(1)) { mutableListOf() }.add(PhotoRow(cursor.getLong(0),
+                    cursor.getLong(2), cursor.getString(3), !cursor.isNull(4) || cursor.getLong(0) in withBytes))
+            }
+        }
+        return result
+    }
+    private fun photoContact(row: LocalContact, state: JSONObject, token: String, unreadable: Boolean) = PhotoContact(row, token,
+        photoBaseline(state), if (state.isNull("_photoRemote")) null else state.optString("_photoRemote").takeIf { it.isNotEmpty() }, unreadable,
+        if (state.isNull("_photoRevision")) null else state.optString("_photoRevision"),
+        remoteKnownNone = state.has("_photoRemote") && state.isNull("_photoRemote"))
+    /**
+     * Reads raw contact columns and photo rows only, never names, numbers or labels: photo sync visits every contact each
+     * pass, but writes only a few. The returned contacts carry no fields or baseline; the photo write paths reload their row.
+     */
+    override fun photoContacts(): List<PhotoContact> {
+        val raws = provider.query(RawContacts.CONTENT_URI, arrayOf(RawContacts._ID, RawContacts.VERSION, RawContacts.SOURCE_ID,
+            RawContacts.SYNC1, RawContacts.SYNC2, RawContacts.SYNC3, RawContacts.DIRTY, RawContacts.DELETED),
+            "$scope AND ${RawContacts.SYNC4}=?", args + backendOwner, "${RawContacts._ID} ASC")!!.use { ContactFieldMapper.readRows(it) }
+        val photos = photoRows(raws.map { it.getAsLong(RawContacts._ID) })
+        return raws.map { raw ->
+            val id = raw.getAsLong(RawContacts._ID)
+            val state = raw.getAsString(RawContacts.SYNC2)?.let(::JSONObject) ?: JSONObject()
+            var unreadable = false
+            val token = try { photoToken(photos[id].orEmpty()) } catch (error: UnreadableContact) { unreadable = true; "unreadable" }
+            val contact = LocalContact(id, raw.getAsLong(RawContacts.VERSION), raw.getAsString(RawContacts.SOURCE_ID),
+                raw.getAsString(RawContacts.SYNC1), emptyMap(), emptyMap(), raw.getAsLong(RawContacts.DIRTY) != 0L,
+                raw.getAsLong(RawContacts.DELETED) != 0L, raw.getAsString(RawContacts.SYNC3)?.let(::JSONObject),
+                hasPhoto = unreadable || token != ContactPhotos.NONE, photoRevision = photoBaseline(state)?.revision)
+            photoContact(contact, state, token, unreadable)
+        }
+    }
+    /** One contact with its fields loaded, for the photo write paths. */
+    private fun photoContact(id: Long): PhotoContact {
+        val row = contact(id)
         var unreadable = false
-        val token = try { photoToken(row.id) } catch (error: UnreadableContact) { unreadable = true; "unreadable" }
-        PhotoContact(row, token, photoBaseline(state), if (state.isNull("_photoRemote")) null else state.optString("_photoRemote").takeIf { it.isNotEmpty() }, unreadable,
-            if (state.isNull("_photoRevision")) null else state.optString("_photoRevision"),
-            remoteKnownNone = state.has("_photoRemote") && state.isNull("_photoRemote"))
+        val token = try { photoToken(id) } catch (error: UnreadableContact) { unreadable = true; "unreadable" }
+        return photoContact(row, state(id), token, unreadable)
     }
     override fun photoBytes(existing: PhotoContact): ByteArray? {
         if (existing.token == ContactPhotos.NONE) return null
@@ -514,8 +625,10 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
         }
     }
     override fun beginPhoto(existing: PhotoContact, pending: JSONObject): PhotoContact {
-        val saved = begin(existing.contact, pending)
-        val current = photoContacts().single { it.contact.id == saved.id }
+        val full = contact(existing.contact.id)
+        if (full.version != existing.contact.version) throw IllegalStateException("Photo changed before upload")
+        val saved = begin(full, pending)
+        val current = photoContact(saved.id)
         if (current.token != existing.token) { rejected(current.contact); throw IllegalStateException("Photo changed before upload") }
         return current
     }
@@ -549,7 +662,7 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
     }
     override fun completePhoto(existing: PhotoContact, remote: Person, sentToken: String, remoteHash: String?) {
         check(prefs.mode != SyncMode.OFF)
-        val current = photoContacts().single { it.contact.id == existing.contact.id }
+        val current = photoContact(existing.contact.id)
         if (existing.contact.pending != null) check(current.contact.pending?.let(::canonical) == canonical(existing.contact.pending)) { "Photo operation changed" }
         val values = ContentValues().apply {
             put(RawContacts.SYNC2, photoState(state(current.contact.id), sentToken, remote, remoteHash).toString())
@@ -562,6 +675,9 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
     }
     override fun installPhoto(existing: PhotoContact, remote: Person, bytes: ByteArray?) {
         check(prefs.mode != SyncMode.OFF)
+        // photoContacts() rows carry no fields; textDirty and the etag decision need this row's. A changed row fails the
+        // version assertion below.
+        val contact = contact(existing.contact.id)
         val prepared = bytes?.let(PhotoEncoding::providerBytes)
         val marker = PHOTO_MARKER + UUID.randomUUID()
         val token = if (prepared == null) ContactPhotos.NONE else "sync:$marker"
@@ -573,8 +689,8 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
         val values = ContentValues().apply {
             put(RawContacts.SYNC2, photoState(state(existing.contact.id), token, remote, bytes?.let(ContactPhotos::hash)).toString())
             putNull(RawContacts.SYNC3) // Closes a lost-reply photo journal in the same batch.
-            put(RawContacts.DIRTY, if (textDirty(existing.contact)) 1 else 0)
-            if (existing.contact.baseline == project(remote)) put(RawContacts.SYNC1, remote.etag)
+            put(RawContacts.DIRTY, if (textDirty(contact)) 1 else 0)
+            if (contact.baseline == project(remote)) put(RawContacts.SYNC1, remote.etag)
         }
         operations.add(ContentProviderOperation.newUpdate(syncUri(RawContacts.CONTENT_URI)).withSelection(rawScope(existing.contact.id), args)
             .withValues(values).withExpectedCount(1).build())

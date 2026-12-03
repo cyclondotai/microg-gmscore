@@ -41,14 +41,17 @@ class ContactSyncPreferences(internal val context: Context, val account: Account
     // unchanged foreign source ID does not force a full account read every hour.
     // The policy binding invalidates earlier name/style holds; negative values
     // distinguish unavailable/unrepresentable normalization from identity holds.
+    // v4 (CYC-3939): Google's photo wins over a copied one, empty items and derived normalized numbers no longer
+    // block imports, so rows held under v3 are checked again.
+    private fun importChecksKey(backend: String) = prefix + "importChecks:provider-v4:${mode.name}:" + backend
     fun importChecks(backend: String): Map<Long, Long> = runCatching {
-        val json = org.json.JSONObject(prefs.getString(prefix + "importChecks:provider-v3:${mode.name}:" + backend, "{}")!!)
+        val json = org.json.JSONObject(prefs.getString(importChecksKey(backend), "{}")!!)
         json.keys().asSequence().associate { it.toLong() to json.getLong(it) }
     }.getOrDefault(emptyMap())
     fun importChecks(backend: String, rows: Map<Long, Long>) {
         val json = org.json.JSONObject()
         rows.forEach { (id, version) -> json.put(id.toString(), version) }
-        check(prefs.edit().putString(prefix + "importChecks:provider-v3:${mode.name}:" + backend, json.toString()).commit())
+        check(prefs.edit().putString(importChecksKey(backend), json.toString()).commit())
     }
     fun completePrivateLegacyCleanup() {
         check(prefs.edit().putBoolean(prefix + "privateLegacyCleanupComplete", true)

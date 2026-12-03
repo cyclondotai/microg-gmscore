@@ -6,7 +6,6 @@ import android.app.Application
 import android.content.ContentProviderClient
 import android.content.ContentValues
 import android.content.Context
-import android.content.ContextWrapper
 import android.content.pm.ProviderInfo
 import android.provider.ContactsContract
 import android.provider.ContactsContract.CommonDataKinds.Phone
@@ -48,9 +47,12 @@ class ImportedContactsSyncTest {
         var canUpload: () -> Boolean = { true }
         var afterList: (() -> Unit)? = null
         var directGet: ((String) -> Person?)? = null
+        /** What an incremental read returns; by default every read lists every contact. */
+        var changes: List<Person>? = null
         override fun list(syncToken: String?, pageToken: String?): Page {
             listTokens.add(syncToken)
-            return Page(remote.values.toList() + tombstones, null, "cursor", skipped).also { afterList?.invoke() }
+            val people = changes?.takeIf { syncToken != null } ?: (remote.values.toList() + tombstones)
+            return Page(people, null, "cursor", skipped).also { afterList?.invoke() }
         }
         override fun get(resource: String) = directGet?.invoke(resource) ?: remote[resource]
         override fun create(body: JSONObject): Person {
@@ -101,12 +103,14 @@ class ImportedContactsSyncTest {
         fun raw(id: Long, column: String): String? = provider.query(RawContacts.CONTENT_URI, arrayOf(column), "_id=?", arrayOf(id.toString()), null).use {
             assertTrue(it.moveToFirst()); it.getString(0)
         }
+        fun syncWrite(uri: android.net.Uri, values: ContentValues, selection: String, vararg args: String) = provider.update(
+            uri.buildUpon().appendQueryParameter(ContactsContract.CALLER_IS_SYNCADAPTER, "true").build(), values, selection, arrayOf(*args))
+        fun dataIds(id: Long): List<Long> = provider.query(Data.CONTENT_URI, arrayOf(Data._ID), "${Data.RAW_CONTACT_ID} IN (?)", arrayOf(id.toString()),
+            "${Data._ID} ASC").use { buildList { while (it.moveToNext()) add(it.getLong(0)) } }
+        fun people(count: Int) = (1..count).map { person("$it", name = "Synthetic $it", phone = "30$it") }.onEach { api.remote[it.resource] = it }
     }
-    private fun fixture(mode: SyncMode = SyncMode.TWO_WAY, countryDetector: Any? = null, block: Fixture.() -> Unit) {
-        val application: Context = RuntimeEnvironment.getApplication()
-        val context = if (countryDetector == null) application else object : ContextWrapper(application) {
-            override fun getSystemService(name: String): Any? = if (name == "country_detector") countryDetector else super.getSystemService(name)
-        }
+    private fun fixture(mode: SyncMode = SyncMode.TWO_WAY, block: Fixture.() -> Unit) {
+        val context: Context = RuntimeEnvironment.getApplication()
         context.getSharedPreferences("contacts-sync", 0).edit().clear().commit()
         context.getSharedPreferences("contacts-migration-privacy", 0).edit().clear().commit()
         val provider = ImportContactsProvider()
@@ -410,7 +414,6 @@ class ImportedContactsSyncTest {
             native(Nickname.CONTENT_ITEM_TYPE) { put(Nickname.NAME, "Nickname"); put(Nickname.TYPE, Nickname.TYPE_DEFAULT) },
             native(Nickname.CONTENT_ITEM_TYPE) { put(Nickname.NAME, "Nickname"); put(Nickname.LABEL, "Custom nickname") },
             native(Phone.CONTENT_ITEM_TYPE) { put(Phone.NUMBER, "123"); put(Phone.TYPE, Phone.TYPE_CAR) },
-            native(Phone.CONTENT_ITEM_TYPE) { put(Phone.NUMBER, "123"); put(Phone.NORMALIZED_NUMBER, "+1123") },
             native(Website.CONTENT_ITEM_TYPE) { put(Website.URL, "https://example.invalid"); put(Website.TYPE, 99) },
             native(Email.CONTENT_ITEM_TYPE) { put(Email.ADDRESS, "native@invalid"); put(Email.TYPE, Email.TYPE_HOME); put(Email.LABEL, "Extra label") },
             native(Email.CONTENT_ITEM_TYPE) { put(Email.ADDRESS, "native@invalid"); put(Email.TYPE, Email.TYPE_CUSTOM); put(Email.LABEL, "home") },
@@ -540,28 +543,19 @@ class ImportedContactsSyncTest {
         assertEquals(1, api.creates); assertEquals(listOf(id), provider.rawIds)
         assertEquals(listOf<String?>(null, null), api.listTokens)
     }
-    class FixtureCountry(private val iso: String) { fun getCountryIso() = iso }
-    class FixtureCountryDetector(private val iso: String) { fun detectCountry() = FixtureCountry(iso) }
-    @Test fun providerNormalizedNationalPhonesUseDetectedCountryAndKeepDifferentValues() = fixture(countryDetector = FixtureCountryDetector("US")) {
+    @Test fun providerDerivedNormalizedNumbersNeverHoldABareNationalNumber() = fixture {
+        // ContactsProvider derives data4 from the number and the phone's country, or a transfer keeps the old phone's:
+        // either way the owner entered only the number, and Google rebuilds the rest.
         val number = ContentValues().apply {
-            put(Data.MIMETYPE, Phone.CONTENT_ITEM_TYPE); put(Phone.NUMBER, "(415) 555-0123"); put(Phone.TYPE, Phone.TYPE_MOBILE)
-            put(Phone.NORMALIZED_NUMBER, "+14155550123")
+            put(Data.MIMETYPE, Phone.CONTENT_ITEM_TYPE); put(Phone.NUMBER, "0491 570 156"); put(Phone.TYPE, Phone.TYPE_MOBILE)
+            put(Phone.NORMALIZED_NUMBER, "+61491570156")
         }
-        val first = nativeImported(null, number); sync(); nativeImported(null, number); sync()
+        val first = nativeImported(null, number)
+        assertEquals(0, sync().unverifiedImports); assertEquals(1, api.creates); assertEquals(PrivatePeopleApi.OWNER, raw(first, RawContacts.SYNC4))
+        // A copy made where the same number normalizes differently (or not at all) is the same contact.
+        nativeImported(null, ContentValues(number).apply { put(Phone.NORMALIZED_NUMBER, "+44491570156") }); sync()
+        nativeImported(null, ContentValues(number).apply { remove(Phone.NORMALIZED_NUMBER) }); sync()
         assertEquals(1, api.creates); assertEquals(listOf(first), provider.rawIds)
-        val different = nativeImported(null, ContentValues(number).apply { put(Phone.NORMALIZED_NUMBER, "+442079460000") })
-        assertEquals(1, sync().unverifiedImports); assertNull(raw(different, RawContacts.SYNC4))
-        provider.query(Data.CONTENT_URI, arrayOf(Phone.NORMALIZED_NUMBER), "${Data.RAW_CONTACT_ID}=? AND ${Phone.NUMBER}=?",
-            arrayOf(different.toString(), "(415) 555-0123"), null).use {
-            assertTrue(it.moveToFirst()); assertEquals("+442079460000", it.getString(0))
-        }
-    }
-    @Test fun detectorFailureDoesNotInventACountryForPhoneReconstruction() = fixture(countryDetector = Any()) {
-        val id = nativeImported(null, ContentValues().apply {
-            put(Data.MIMETYPE, Phone.CONTENT_ITEM_TYPE); put(Phone.NUMBER, "(415) 555-0123"); put(Phone.TYPE, Phone.TYPE_MOBILE)
-            put(Phone.NORMALIZED_NUMBER, "+14155550123")
-        })
-        assertEquals(1, sync().unverifiedImports); assertNull(raw(id, RawContacts.SYNC4)); assertEquals(0, api.creates)
     }
     @Test fun providerPhotoFileReferencesDoNotBlockContentVerifiedImports() = fixture {
         fun photo(file: Long) = ContentValues().apply {
@@ -747,19 +741,20 @@ class ImportedContactsSyncTest {
         assertArrayEquals(photoBytes, uploadedPhotos.single().second)
         assertFalse(store.contacts().single().dirty)
 
-        // A different copied photo when keeper already has a photo is still held for review, never overwritten.
-        val conflicting = nativeImported(null, ContentValues().apply {
+        // Google re-encodes uploads, so a later copy of this contact never carries the photo bytes Google serves. The clean
+        // Google contact's photo wins: the copy is removed and the keeper's photo is neither replaced nor uploaded again.
+        val keptPhoto = store.photoContacts().single().token
+        nativeImported(null, ContentValues().apply {
             put(Data.MIMETYPE, ContactsContract.CommonDataKinds.Photo.CONTENT_ITEM_TYPE)
             put(ContactsContract.CommonDataKinds.Photo.PHOTO, byteArrayOf(99, 98, 97))
         })
-        assertEquals(1, sync().unverifiedImports)
-        assertEquals(listOf(keeper, conflicting), provider.rawIds)
-        assertNull(raw(conflicting, RawContacts.SYNC4))
+        assertEquals(0, sync().unverifiedImports)
+        assertEquals(listOf(keeper), provider.rawIds)
+        assertEquals(keptPhoto, store.photoContacts().single().token); assertFalse(store.contacts().single().dirty)
+        assertEquals(1, uploadedPhotos.size)
 
-        // Remove the conflicting row, then delete keeper's photo locally and sync the deletion to Google.
+        // Delete keeper's photo locally and sync the deletion to Google.
         // Repeating the original copied import must not resurrect a photo the owner deleted.
-        provider.delete(RawContacts.CONTENT_URI.buildUpon().appendQueryParameter(ContactsContract.CALLER_IS_SYNCADAPTER, "true").build(),
-            "_id=?", arrayOf(conflicting.toString()))
         provider.delete(Data.CONTENT_URI, "${Data.RAW_CONTACT_ID}=? AND ${Data.MIMETYPE}=?",
             arrayOf(keeper.toString(), ContactsContract.CommonDataKinds.Photo.CONTENT_ITEM_TYPE))
         assertEquals(1, PhotosSync(api, photosApi, store) { prefs.mode }.sync().uploaded)
@@ -1049,5 +1044,166 @@ class ImportedContactsSyncTest {
         assertEquals(listOf(keeper, copied), provider.rawIds)
         assertNull(raw(copied, RawContacts.SYNC4))
         assertFalse(store.contacts().single().hasPhoto)
+    }
+
+    private val photoMime = ContactsContract.CommonDataKinds.Photo.CONTENT_ITEM_TYPE
+    private fun photo(vararg bytes: Byte) = ContentValues().apply {
+        put(Data.MIMETYPE, photoMime); put(ContactsContract.CommonDataKinds.Photo.PHOTO, bytes)
+    }
+    /** A clean Google contact whose photo Google now serves: a transfer's copy brought it, sync uploaded and acknowledged it. */
+    private fun Fixture.keeperWithGooglePhoto(): Long {
+        val remote = person(); api.remote[remote.resource] = remote
+        sync()
+        nativeImported(null, photo(10, 20, 30, 40)); sync()
+        val photos = object : PhotosApi {
+            var stored: ByteArray? = null
+            override fun readPhoto(url: String): ByteArray = stored!!
+            override fun writePhoto(resource: String, bytes: ByteArray?): Person {
+                stored = bytes
+                return Person.parse(JSONObject(api.remote.getValue(resource).json.toString()).put("photos", JSONArray().put(JSONObject()
+                    .put("url", "fsa2-photo:17:${ContactPhotos.hash(bytes!!)}")
+                    .put("metadata", JSONObject().put("source", JSONObject().put("type", "CONTACT")))))).also { api.remote[resource] = it }
+            }
+        }
+        assertEquals(1, PhotosSync(api, photos, store) { prefs.mode }.sync().uploaded)
+        return store.contacts().single().also { assertTrue(it.hasPhoto); assertFalse(it.dirty); assertNotNull(it.resource) }.id
+    }
+
+    @Test fun googlesPhotoWinsOverTheCopiedPhotoOfTheSameContact() = fixture {
+        val keeper = keeperWithGooglePhoto()
+        val keptPhoto = store.photoContacts().single().token
+        // Google re-encodes and resizes uploads: a copy of this contact never has the bytes Google serves back.
+        fun copy() = nativeImported(null, photo(99, 98, 97)).also {
+            provider.update(RawContacts.CONTENT_URI, ContentValues().apply { put(RawContacts.STARRED, 1) }, "_id=?", arrayOf(it.toString()))
+        }
+        copy()
+        assertEquals(0, sync().unverifiedImports)
+        assertEquals(listOf(keeper), provider.rawIds)
+        assertEquals(keptPhoto, store.photoContacts().single().token)
+        assertEquals("1", raw(keeper, RawContacts.STARRED)) // The copy's favorite is kept.
+        assertEquals(2, JSONObject(raw(keeper, RawContacts.SYNC2)!!).getJSONArray("_imports").length())
+        // The same copy arriving again (another transfer) is recognized by its recorded signature.
+        copy()
+        assertEquals(0, sync().unverifiedImports)
+        assertEquals(listOf(keeper), provider.rawIds); assertEquals(keptPhoto, store.photoContacts().single().token)
+        assertEquals(0, api.creates)
+    }
+    @Test fun aCopiedPhotoStaysHeldWhileTheKeepersOwnPhotoEditIsUnsent() = fixture {
+        val keeper = keeperWithGooglePhoto()
+        provider.update(Data.CONTENT_URI, ContentValues().apply { put(ContactsContract.CommonDataKinds.Photo.PHOTO, byteArrayOf(5, 5, 5)) },
+            "${Data.RAW_CONTACT_ID}=? AND ${Data.MIMETYPE}=?", arrayOf(keeper.toString(), photoMime))
+        val copied = nativeImported(null, photo(99, 98, 97))
+        assertEquals(1, sync().unverifiedImports)
+        assertEquals(listOf(keeper, copied), provider.rawIds); assertNull(raw(copied, RawContacts.SYNC4))
+        assertTrue(store.contacts().single().dirty)
+    }
+    @Test fun aCopyWithAnEmptyOrganizationMatchesItsGoogleContact() {
+        // Phone transfers write an Organization row with only TYPE_OTHER for a contact without a company.
+        val empty = ContentValues().apply { put(Data.MIMETYPE, Organization.CONTENT_ITEM_TYPE); put(Organization.TYPE, Organization.TYPE_OTHER) }
+        for (source in listOf(null, "17")) fixture {
+            val remote = person(); api.remote[remote.resource] = remote
+            sync()
+            val keeper = store.contacts().single().id
+            nativeImported(source, empty)
+            assertEquals(0, sync().unverifiedImports)
+            assertEquals(listOf(keeper), provider.rawIds); assertEquals(0, api.creates + api.updates)
+            assertEquals("[]", store.contacts().single().fields["organizations"])
+        }
+    }
+    @Test fun providerV3ReviewCacheIsCheckedAgain() = fixture {
+        val remote = person(); api.remote[remote.resource] = remote
+        sync()
+        val keeper = store.contacts().single().id
+        val copied = nativeImported(null, ContentValues().apply {
+            put(Data.MIMETYPE, Organization.CONTENT_ITEM_TYPE); put(Organization.TYPE, Organization.TYPE_OTHER)
+        })
+        // Held by an earlier version (as on phones that showed "import_review").
+        val v3Key = "${account.type}:${account.name}:importChecks:provider-v3:${SyncMode.TWO_WAY.name}:${PrivatePeopleApi.OWNER}"
+        RuntimeEnvironment.getApplication().getSharedPreferences("contacts-sync", 0).edit()
+            .putString(v3Key, JSONObject().put(copied.toString(), raw(copied, RawContacts.VERSION)!!.toLong()).toString()).commit()
+        store.checkpoint("old-cursor")
+        api.listTokens.clear()
+        assertEquals(0, sync().unverifiedImports)
+        assertEquals(listOf<String?>(null), api.listTokens); assertEquals(listOf(keeper), provider.rawIds)
+    }
+
+    @Test fun fullSnapshotLeavesUnchangedContactsAndTheirRowsUntouched() = fixture {
+        val people = people(3)
+        sync()
+        val ids = store.contacts().map { it.id }
+        // The owner's default number: a data-row flag that the projected fields don't carry.
+        syncWrite(Data.CONTENT_URI, ContentValues().apply { put(Data.IS_SUPER_PRIMARY, 1) },
+            "${Data.RAW_CONTACT_ID}=? AND ${Data.MIMETYPE}=?", ids[0].toString(), Phone.CONTENT_ITEM_TYPE)
+        fun stored() = ids.associateWith { listOf(raw(it, RawContacts.VERSION), raw(it, RawContacts.SYNC2), dataIds(it).toString()) }
+        val before = stored()
+        // A new contact without a Google ID makes the next pass read the full snapshot.
+        imported(data = person("9", name = "New copy", phone = "999"))
+        api.listTokens.clear()
+        val report = sync()
+        assertEquals(listOf<String?>(null), api.listTokens); assertEquals(1, api.creates); assertEquals(0, report.downloaded)
+        assertEquals(before, stored())
+        assertEquals("1", data(ids[0], Phone.CONTENT_ITEM_TYPE, Data.IS_SUPER_PRIMARY))
+        // A real change on Google is still downloaded.
+        api.remote[people[1].resource] = person("2", name = "Changed on Google", phone = "302", etag = "e2")
+        assertEquals(1, sync().downloaded)
+        assertEquals("Changed on Google", data(ids[1], StructuredName.CONTENT_ITEM_TYPE, StructuredName.GIVEN_NAME))
+        assertEquals(before[ids[0]], stored()[ids[0]])
+    }
+    @Test fun anOutdatedBaselineIsRewrittenEvenWithTheSameEtagAndFields() = fixture {
+        people(1); sync()
+        val id = store.contacts().single().id
+        val legacy = JSONObject(raw(id, RawContacts.SYNC2)!!).apply { remove("_photoRevision") }
+        syncWrite(RawContacts.CONTENT_URI, ContentValues().apply { put(RawContacts.SYNC2, legacy.toString()) }, "_id=?", id.toString())
+        sync()
+        assertTrue(JSONObject(raw(id, RawContacts.SYNC2)!!).has("_photoRevision"))
+    }
+    @Test fun switchingToTwoWayStillClearsReadOnlyWithoutARemoteChange() = fixture(SyncMode.DOWNLOAD) {
+        people(1); sync()
+        val id = store.contacts().single().id
+        assertEquals("1", raw(id, RawContacts.RAW_CONTACT_IS_READ_ONLY))
+        prefs.configure(SyncMode.TWO_WAY, 0, requestImmediate = false)
+        sync()
+        assertEquals("0", raw(id, RawContacts.RAW_CONTACT_IS_READ_ONLY))
+    }
+    @Test fun idlePassReadsOnlyTheHeldCopyNeverEveryContact() = fixture {
+        people(5); sync()
+        val held = imported("foreign-id")
+        assertEquals(1, sync().unverifiedImports)
+        val versions = store.contacts().associate { it.id to it.version }
+        api.changes = emptyList()
+        provider.queries.clear()
+        assertEquals(1, sync().unverifiedImports)
+        val noPhotoCalls = object : PhotosApi {
+            override fun readPhoto(url: String): ByteArray = throw AssertionError(url)
+            override fun writePhoto(resource: String, bytes: ByteArray?): Person = throw AssertionError(resource)
+        }
+        assertEquals(SyncReport(0, 0, 0, 0), PhotosSync(api, noPhotoCalls, store) { prefs.mode }.sync())
+        // Only the held copy is read (to see whether it changed); no owned contact's rows are.
+        assertEquals(setOf(held), provider.contactDataReads.toSet())
+        assertEquals(versions, store.contacts().associate { it.id to it.version })
+    }
+    @Test fun uploadingOneEditReadsOnlyThatContact() = fixture {
+        people(5); sync()
+        val target = store.contacts()[2].id
+        api.changes = emptyList()
+        editPhone(target, "777")
+        provider.queries.clear()
+        assertEquals(1, sync().uploaded)
+        assertEquals(setOf(target), provider.contactDataReads.toSet()); assertEquals(1, api.updates)
+        assertEquals("777", JSONArray(store.contacts().single { it.id == target }.fields.getValue("phoneNumbers")).getJSONObject(0).getString("value"))
+    }
+    @Test fun heldCopiesAreListedByNameForReview() = fixture {
+        val remote = organizationPerson(); api.remote[remote.resource] = remote
+        sync()
+        val unmatched = imported("foreign-id", data = person("23", name = "Unmatched copy"))
+        val lossy = nativeImported("17", nativeOrganization("Floor 4"))
+        for ((id, name) in listOf(unmatched to "Unmatched copy", lossy to "Office copy"))
+            syncWrite(RawContacts.CONTENT_URI, ContentValues().apply { put(RawContacts.DISPLAY_NAME_PRIMARY, name) }, "_id=?", id.toString())
+        assertEquals(2, sync().unverifiedImports)
+        assertEquals(listOf(AndroidContactStore.UnlinkedImport(lossy, null, "Office copy", unsupported = true),
+            AndroidContactStore.UnlinkedImport(unmatched, null, "Unmatched copy", unsupported = false)), store.unlinkedImports())
+        // A copy the owner deleted is no longer offered.
+        provider.delete(RawContacts.CONTENT_URI, "_id=?", arrayOf(lossy.toString()))
+        assertEquals(listOf(unmatched), store.unlinkedImports().map { it.id })
     }
 }
