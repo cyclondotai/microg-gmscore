@@ -1148,6 +1148,65 @@ class ImportedContactsSyncTest {
         assertEquals("777", cloud.getJSONArray("phoneNumbers").getJSONObject(0).getString("value"))
         assertEquals("Floor 4", cloud.getJSONArray("organizations").getJSONObject(0).getString("location"))
     }
+    @Test fun sourceLessNameOnlyContactWithDifferentPhotoStaysHeld() = fixture {
+        val nameOnly = Person.parse(JSONObject().put("resourceName", "people/fsa_17")
+            .put("metadata", JSONObject().put("sources", JSONArray()
+                .put(JSONObject().put("type", "CONTACT").put("id", "17").put("etag", "e1"))))
+            .put("names", JSONArray().put(JSONObject().put("givenName", "Synthetic"))))
+        api.remote[nameOnly.resource] = nameOnly
+        sync()
+        val keeper = store.contacts().single().id
+        val firstCopy = provider.addRaw(account, null).also { id ->
+            provider.insert(Data.CONTENT_URI, ContentValues().apply {
+                put(Data.RAW_CONTACT_ID, id); put(Data.MIMETYPE, StructuredName.CONTENT_ITEM_TYPE)
+                put(StructuredName.GIVEN_NAME, "Synthetic"); put(StructuredName.DISPLAY_NAME, "Synthetic")
+            })
+            provider.insert(Data.CONTENT_URI, ContentValues(photo(10, 20, 30, 40)).apply { put(Data.RAW_CONTACT_ID, id) })
+        }
+        sync()
+        assertEquals(listOf(keeper), provider.rawIds)
+        val photos = object : PhotosApi {
+            var stored: ByteArray? = null
+            override fun readPhoto(url: String): ByteArray = stored!!
+            override fun writePhoto(resource: String, bytes: ByteArray?): Person {
+                stored = bytes
+                return Person.parse(JSONObject(api.remote.getValue(resource).json.toString()).put("photos", JSONArray().put(JSONObject()
+                    .put("url", "fsa2-photo:17:${ContactPhotos.hash(bytes!!)}")
+                    .put("metadata", JSONObject().put("source", JSONObject().put("type", "CONTACT")))))).also { api.remote[resource] = it }
+            }
+        }
+        assertEquals(1, PhotosSync(api, photos, store) { prefs.mode }.sync().uploaded)
+
+        // A second source-less name-only contact with a different photo could be a distinct person: hold it for review.
+        val distinct = provider.addRaw(account, null).also { id ->
+            provider.insert(Data.CONTENT_URI, ContentValues().apply {
+                put(Data.RAW_CONTACT_ID, id); put(Data.MIMETYPE, StructuredName.CONTENT_ITEM_TYPE)
+                put(StructuredName.GIVEN_NAME, "Synthetic"); put(StructuredName.DISPLAY_NAME, "Synthetic")
+            })
+            provider.insert(Data.CONTENT_URI, ContentValues(photo(99, 98, 97)).apply { put(Data.RAW_CONTACT_ID, id) })
+        }
+        assertEquals(1, sync().unverifiedImports)
+        assertEquals(listOf(keeper, distinct), provider.rawIds)
+        assertNull(raw(distinct, RawContacts.SYNC4))
+    }
+    @Test fun legacyDeleteJournalWithEmptyOrganizationRecoversCleanly() = fixture {
+        val remote = person(); api.remote[remote.resource] = remote
+        sync()
+        val keeper = store.contacts().single()
+        // Simulate a pre-upgrade delete that already succeeded on Google, with a SYNC3.local snapshot holding an empty org item.
+        val legacyLocal = ContactsSync.fieldsJson(keeper.fields, PeopleApi.EDITABLE_FIELDS).put("organizations", JSONArray()
+            .put(JSONObject().put("metadata", JSONObject().put("sourcePrimary", false)).put("type", "other")))
+        val pendingDelete = JSONObject().put("kind", "delete").put("resource", remote.resource).put("local", legacyLocal)
+        syncWrite(RawContacts.CONTENT_URI, ContentValues().apply {
+            put(RawContacts.DELETED, 1); put(RawContacts.DIRTY, 1); put(RawContacts.SYNC3, pendingDelete.toString())
+        }, "_id=?", keeper.id.toString())
+        api.remote.remove(remote.resource)
+        api.changes = emptyList()
+        val report = sync()
+        assertEquals(1, report.uploaded)
+        assertEquals(0, report.uncertain + report.conflicts)
+        assertTrue(provider.rawIds.isEmpty())
+    }
     @Test fun aCopyWithAnEmptyOrganizationMatchesItsGoogleContact() {
         // Phone transfers write an Organization row with only TYPE_OTHER for a contact without a company.
         val empty = ContentValues().apply { put(Data.MIMETYPE, Organization.CONTENT_ITEM_TYPE); put(Organization.TYPE, Organization.TYPE_OTHER) }

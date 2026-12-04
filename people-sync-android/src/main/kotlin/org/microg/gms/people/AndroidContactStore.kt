@@ -122,6 +122,16 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
     }
     private fun baselineFields(json: JSONObject): Fields =
         ContactFieldMapper.stripEmptyItems(ContactsSync.jsonFields(json).filterKeys { it in PeopleApi.EDITABLE_FIELDS })
+    /** Normalizes pre-upgrade SYNC3 journal field snapshots ("local"/"expected") so content-empty items never trigger false mismatches. */
+    private fun pendingJournal(raw: String): JSONObject = JSONObject(raw).apply {
+        for (key in listOf("local", "expected")) optJSONObject(key)?.let { fields ->
+            val normalized = JSONObject()
+            for ((field, value) in ContactFieldMapper.stripEmptyItems(ContactsSync.jsonFields(fields))) {
+                normalized.put(field, org.json.JSONArray(value))
+            }
+            put(key, normalized)
+        }
+    }
     private fun photoBaseline(json: JSONObject): PhotoBaseline? = json.optJSONObject("_photo")?.let {
         PhotoBaseline(it.getString("token"), if (it.isNull("remote")) null else it.getString("remote"),
             if (it.isNull("revision")) null else it.getString("revision"), if (it.isNull("hash")) null else it.getString("hash"))
@@ -179,7 +189,7 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
                 add(LocalContact(id, number(RawContacts.VERSION), text(RawContacts.SOURCE_ID), text(RawContacts.SYNC1),
                     fields, text(RawContacts.SYNC2)?.let { baselineFields(JSONObject(it)) }.orEmpty(),
                     number(RawContacts.DIRTY) != 0L, number(RawContacts.DELETED) != 0L,
-                    text(RawContacts.SYNC3)?.let { JSONObject(it) }, unsupported, hasPhoto, photoBaseline(oldBaseline)?.revision))
+                    text(RawContacts.SYNC3)?.let(::pendingJournal), unsupported, hasPhoto, photoBaseline(oldBaseline)?.revision))
             }
         }
     }
@@ -339,11 +349,15 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
             if (live == null || live.deleted || ContactPhotos.reference(live) != null) copyPhoto = false
         }
         // Google re-encodes and resizes every uploaded photo, so a copy's photo bytes never match the photo Google serves
-        // back. With the same contact data, a clean Google-backed keeper's photo wins only while Google still has a live
-        // photo for that contact: the copy and its photo are dropped, its labels and favorite are kept. Image comparison
-        // could not tell a re-encode from a small edit either.
-        val googlePhotoWins = sameFields && keeper.hasPhoto && !keeper.dirty && keeper.pending == null && keeper.resource != null &&
-            !keeper.unsupported && remote != null && !remote.deleted && ContactPhotos.reference(remote) != null
+        // back. With the same contact data (and either a matching source ID or a non-name field, so two different people
+        // sharing only a name and different photos are never collapsed), a clean Google-backed keeper's photo wins only
+        // while Google still has a live photo for that contact: the copy and its photo are dropped, its labels and
+        // favorite are kept. Image comparison could not tell a re-encode from a small edit either.
+        val hasIdentifyingDetail = !candidate.resource.isNullOrEmpty() ||
+            candidate.fields.any { (field, value) -> field != "names" && field != "memberships" && value != "[]" }
+        val googlePhotoWins = sameFields && hasIdentifyingDetail && keeper.hasPhoto && !keeper.dirty &&
+            keeper.pending == null && keeper.resource != null && !keeper.unsupported &&
+            remote != null && !remote.deleted && ContactPhotos.reference(remote) != null
         if (signature !in signatures && (!sameFields || candidate.hasPhoto && !copyPhoto && !googlePhotoWins &&
                 signature.split(':')[1] != importSignature(keeper).split(':')[1])) return false
         val operations = arrayListOf(assertImport(candidate), assertVersion(keeper))
