@@ -316,7 +316,7 @@ public enum GmsService {
     TRUSTLET_PLACE(295),
     GROWTH_FEATUREDROPS(296),
     GEO_TIME_ZONE(297),
-    NEARBY_UWB(298),
+    NEARBY_UWB(298, "com.google.android.gms.nearby.uwb.service.START"),
     GMSCORE_LOGGER(299),
     APP_SET_ID(300, "com.google.android.gms.appset.service.START"),
     NNAPI_DRIVER_MANAGER(301),
