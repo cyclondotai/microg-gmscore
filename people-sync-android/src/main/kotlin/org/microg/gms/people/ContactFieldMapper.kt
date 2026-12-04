@@ -70,6 +70,7 @@ object ContactFieldMapper {
                 "work" to Website.TYPE_WORK, "ftp" to Website.TYPE_FTP, "other" to Website.TYPE_OTHER))
     )
     val managedMimes = specs.map { it.mime }.toSet() + Event.CONTENT_ITEM_TYPE
+    private val specsByField = specs.associateBy { it.field }
     private val primaryFields = setOf("phoneNumbers", "emailAddresses", "addresses", "organizations", "nicknames", "urls")
     fun supported(row: ContentValues): Boolean {
         val mime = row.getAsString(Data.MIMETYPE)
@@ -80,6 +81,22 @@ object ContactFieldMapper {
     /** A row with none of its item's values, such as an Organization holding only TYPE_OTHER: it is not contact data. */
     private fun contentEmpty(spec: Spec, row: ContentValues) = spec.columns.values.all { row.getAsString(it).isNullOrEmpty() } &&
         (spec.field != "names" || row.getAsString(StructuredName.DISPLAY_NAME).isNullOrEmpty())
+
+    /** A JSON item projected by an older mapper with no mapped values (e.g. an Organization holding only type/metadata). */
+    private fun contentEmpty(spec: Spec, json: JSONObject) = spec.columns.keys.all { json.isNull(it) || json.optString(it).isEmpty() } &&
+        (spec.field != "names" || json.isNull("unstructuredName") || json.optString("unstructuredName").isEmpty())
+
+    /** Drops content-empty items from a stored baseline so older SYNC2 snapshots match [fields]. */
+    fun stripEmptyItems(fields: Fields): Fields = fields.mapValues { (field, raw) ->
+        val spec = specsByField[field] ?: return@mapValues raw
+        if (raw == "[]") return@mapValues raw
+        val array = JSONArray(raw)
+        val kept = (0 until array.length()).mapNotNull { i ->
+            val item = array.get(i)
+            if (item is JSONObject && contentEmpty(spec, item)) null else canonical(item)
+        }
+        if (kept.size == array.length()) raw else "[" + kept.sorted().joinToString(",") + "]"
+    }
 
     /** Import ownership/deletion requires every populated native value to survive projection. */
     fun losslessImport(row: ContentValues, normalize: (String?, ContentValues) -> ContentValues? = { _, _ -> null },

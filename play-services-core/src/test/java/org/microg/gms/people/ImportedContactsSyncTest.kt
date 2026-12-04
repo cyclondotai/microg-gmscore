@@ -1097,6 +1097,57 @@ class ImportedContactsSyncTest {
         assertEquals(listOf(keeper, copied), provider.rawIds); assertNull(raw(copied, RawContacts.SYNC4))
         assertTrue(store.contacts().single().dirty)
     }
+    @Test fun googlesPhotoDoesNotWinWhenRemotePhotoWasRemoved() = fixture {
+        val keeper = keeperWithGooglePhoto()
+        // Google removes the cloud photo before PhotosSync clears the keeper's stale local copy.
+        api.remote["people/fsa_17"] = person(etag = "e2")
+        val copied = nativeImported(null, photo(99, 98, 97))
+        assertEquals(1, sync().unverifiedImports)
+        assertEquals(listOf(keeper, copied), provider.rawIds)
+        assertNull(raw(copied, RawContacts.SYNC4))
+    }
+    @Test fun googlesPhotoDoesNotWinWhenRemoteContactWasDeleted() {
+        // Absent from the full snapshot (pull deletes keeper right after reconciliation).
+        fixture {
+            keeperWithGooglePhoto()
+            api.remote.clear()
+            val copied = nativeImported(null, photo(99, 98, 97))
+            assertEquals(1, sync().unverifiedImports)
+            assertEquals(listOf(copied), provider.rawIds)
+            assertNull(raw(copied, RawContacts.SYNC4))
+        }
+        // Marked deleted via a tombstone.
+        fixture {
+            keeperWithGooglePhoto()
+            val gone = Person.parse(JSONObject(api.remote.getValue("people/fsa_17").json.toString()).apply {
+                getJSONObject("metadata").put("deleted", true)
+            })
+            api.remote.clear()
+            api.tombstones.add(gone)
+            val copied = nativeImported(null, photo(99, 98, 97))
+            assertEquals(1, sync().unverifiedImports)
+            assertEquals(listOf(copied), provider.rawIds)
+            assertNull(raw(copied, RawContacts.SYNC4))
+        }
+    }
+    @Test fun legacyBaselineWithEmptyOrganizationDoesNotClearUnmappedCloudFieldsOnUnrelatedEdit() = fixture {
+        val remote = Person.parse(JSONObject(person().json.toString()).put("organizations", JSONArray()
+            .put(JSONObject().put("location", "Floor 4").put("type", "other"))))
+        api.remote[remote.resource] = remote
+        sync()
+        val keeper = store.contacts().single().id
+        // Simulate a pre-fix SYNC2 baseline where the old mapper stored the content-empty organization item.
+        val legacySync2 = JSONObject(raw(keeper, RawContacts.SYNC2)!!).put("organizations", JSONArray()
+            .put(JSONObject().put("metadata", JSONObject().put("sourcePrimary", false)).put("type", "other")))
+        syncWrite(RawContacts.CONTENT_URI, ContentValues().apply { put(RawContacts.SYNC2, legacySync2.toString()) }, "_id=?", keeper.toString())
+        api.changes = emptyList()
+        editPhone(keeper, "777")
+        assertEquals(1, sync().uploaded)
+        assertEquals(1, api.updates)
+        val cloud = api.remote.getValue(remote.resource).json
+        assertEquals("777", cloud.getJSONArray("phoneNumbers").getJSONObject(0).getString("value"))
+        assertEquals("Floor 4", cloud.getJSONArray("organizations").getJSONObject(0).getString("location"))
+    }
     @Test fun aCopyWithAnEmptyOrganizationMatchesItsGoogleContact() {
         // Phone transfers write an Organization row with only TYPE_OTHER for a contact without a company.
         val empty = ContentValues().apply { put(Data.MIMETYPE, Organization.CONTENT_ITEM_TYPE); put(Organization.TYPE, Organization.TYPE_OTHER) }

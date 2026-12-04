@@ -91,12 +91,18 @@ class ContactsSyncActivity : ComponentActivity() {
     private var busy by mutableStateOf(false)
     private var failure: ActivationFailure? by mutableStateOf(null)
     private var revision by mutableStateOf(0)
+    private var resumeRevision by mutableStateOf(0)
     private val permissionRequest = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         waitingForPermission = false
         val choice = pending
         if (choice != null && arrayOf(Manifest.permission.READ_CONTACTS, Manifest.permission.WRITE_CONTACTS)
             .all { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }) authorize(choice.first, choice.second)
         else { failure = ActivationFailure.PERMISSION; busy = false; pending = null }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumeRevision++
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -160,7 +166,7 @@ class ContactsSyncActivity : ComponentActivity() {
                 if (autoSyncConfirmation) AutoSyncDialog()
                 deviceEntries?.let { entries -> syncTargets().takeIf { it.isNotEmpty() }?.let { MoveDeviceContactsDialog(entries, it) } }
                 if (deviceAutoConfirmation) syncTargets().takeIf { it.isNotEmpty() }?.let { DeviceAutoDialog(it) }
-                unlinkedDialog?.let { UnlinkedImportsDialog(it) }
+                unlinkedDialog?.let { UnlinkedImportsDialog(it.second) }
             }
         }
     }
@@ -516,7 +522,7 @@ class ContactsSyncActivity : ComponentActivity() {
                     }
                 }
             }
-            val unlinked = unlinkedImports(account, status)
+            val unlinked = unlinkedImports(account, status, prefs.lastSuccess)
             problemOf(status)?.let { problem ->
                 Box(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp)) { ProblemNotice(account, prefs, status, problem, unlinked) }
             }
@@ -627,7 +633,7 @@ class ContactsSyncActivity : ComponentActivity() {
     private fun ProblemNotice(account: Account, prefs: ContactSyncPreferences, status: String, problem: Int,
         unlinked: List<AndroidContactStore.UnlinkedImport>) {
         val action: (@Composable RowScope.() -> Unit)? = when (status) {
-            "import_review" -> if (unlinked.isEmpty()) null else ({ CyclonOutlinedButton(onClick = { unlinkedDialog = unlinked }) {
+            "import_review" -> if (unlinked.isEmpty()) null else ({ CyclonOutlinedButton(onClick = { unlinkedDialog = account to unlinked }) {
                 Text(pluralStringResource(R.plurals.contacts_sync_import_review_show, unlinked.size, unlinked.size))
             } })
             "permission" -> ({ CyclonOutlinedButton(onClick = { openAppPermissions() }) { Text(stringResource(R.string.contacts_sync_open_permissions)) } })
@@ -640,17 +646,19 @@ class ContactsSyncActivity : ComponentActivity() {
 
     /** The copies the last sync held for review ("import_review"), read off the main thread while that status shows. */
     @Composable
-    private fun unlinkedImports(account: Account, status: String): List<AndroidContactStore.UnlinkedImport> {
+    private fun unlinkedImports(account: Account, status: String, lastSync: Long): List<AndroidContactStore.UnlinkedImport> {
         var entries by remember(account.name) { mutableStateOf(emptyList<AndroidContactStore.UnlinkedImport>()) }
-        LaunchedEffect(account.name, status) {
-            entries = if (status != "import_review") emptyList() else withContext(Dispatchers.IO) {
+        LaunchedEffect(account.name, status, lastSync, resumeRevision) {
+            val loaded = if (status != "import_review") emptyList() else withContext(Dispatchers.IO) {
                 runCatching { withContactStore(account) { it.unlinkedImports() } }.getOrDefault(emptyList())
             }
+            entries = loaded
+            if (unlinkedDialog?.first == account) unlinkedDialog = loaded.takeIf { it.isNotEmpty() }?.let { account to it }
         }
         return entries
     }
 
-    private var unlinkedDialog by mutableStateOf<List<AndroidContactStore.UnlinkedImport>?>(null)
+    private var unlinkedDialog by mutableStateOf<Pair<Account, List<AndroidContactStore.UnlinkedImport>>?>(null)
 
     @Composable
     private fun UnlinkedImportsDialog(entries: List<AndroidContactStore.UnlinkedImport>) {

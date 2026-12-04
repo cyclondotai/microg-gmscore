@@ -120,7 +120,8 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
     private fun state(id: Long): JSONObject = provider.query(RawContacts.CONTENT_URI, arrayOf(RawContacts.SYNC2), rawScope(id), args, null)!!.use {
         check(it.moveToFirst()); it.getString(0)?.let(::JSONObject) ?: JSONObject()
     }
-    private fun baselineFields(json: JSONObject): Fields = ContactsSync.jsonFields(json).filterKeys { it in PeopleApi.EDITABLE_FIELDS }
+    private fun baselineFields(json: JSONObject): Fields =
+        ContactFieldMapper.stripEmptyItems(ContactsSync.jsonFields(json).filterKeys { it in PeopleApi.EDITABLE_FIELDS })
     private fun photoBaseline(json: JSONObject): PhotoBaseline? = json.optJSONObject("_photo")?.let {
         PhotoBaseline(it.getString("token"), if (it.isNull("remote")) null else it.getString("remote"),
             if (it.isNull("revision")) null else it.getString("revision"), if (it.isNull("hash")) null else it.getString("hash"))
@@ -338,10 +339,11 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
             if (live == null || live.deleted || ContactPhotos.reference(live) != null) copyPhoto = false
         }
         // Google re-encodes and resizes every uploaded photo, so a copy's photo bytes never match the photo Google serves
-        // back. With the same contact data, a clean Google-backed keeper's photo wins: the copy and its photo are dropped,
-        // its labels and favorite are kept. Image comparison could not tell a re-encode from a small edit either.
+        // back. With the same contact data, a clean Google-backed keeper's photo wins only while Google still has a live
+        // photo for that contact: the copy and its photo are dropped, its labels and favorite are kept. Image comparison
+        // could not tell a re-encode from a small edit either.
         val googlePhotoWins = sameFields && keeper.hasPhoto && !keeper.dirty && keeper.pending == null && keeper.resource != null &&
-            remote?.deleted != true
+            !keeper.unsupported && remote != null && !remote.deleted && ContactPhotos.reference(remote) != null
         if (signature !in signatures && (!sameFields || candidate.hasPhoto && !copyPhoto && !googlePhotoWins &&
                 signature.split(':')[1] != importSignature(keeper).split(':')[1])) return false
         val operations = arrayListOf(assertImport(candidate), assertVersion(keeper))
