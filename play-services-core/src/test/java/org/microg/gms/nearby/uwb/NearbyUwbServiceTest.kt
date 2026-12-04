@@ -7,6 +7,7 @@ package org.microg.gms.nearby.uwb
 
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.os.Binder
@@ -21,6 +22,7 @@ import com.google.android.gms.common.internal.IGmsCallbacks
 import com.google.android.gms.common.internal.IGmsServiceBroker
 import com.google.android.gms.common.internal.safeparcel.SafeParcelReader
 import com.google.android.gms.common.internal.safeparcel.SafeParcelWriter
+import com.google.android.gms.common.internal.safeparcel.SafeParcelable
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -31,12 +33,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.microg.gms.chimera.ServiceProvider
 import org.microg.gms.common.GmsService
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE, sdk = [35])
@@ -158,7 +162,6 @@ class NearbyUwbServiceTest {
                 "nearby_uwb_add_controlee" to 2L,
                 "nearby_uwb_remove_controlee" to 2L,
                 "nearby_uwb_get_chip_ids" to 1L,
-                "nearby_uwb_get_chip_infos" to 1L,
                 "nearby_uwb_add_controlee_with_session_params" to 1L,
                 "nearby_uwb_reconfigure_range_data_ntf" to 1L,
                 "nearby_uwb_reconfigure_ranging_interval" to 1L,
@@ -220,11 +223,12 @@ class NearbyUwbServiceTest {
     @Test
     fun isAvailableReturnsFalse() {
         val binder = NearbyUwbBinder(Binder.getCallingUid())
+        // Wire literal: tx 1001 -> IBooleanResultListener tx 1.
         transactWithCallback(
             binder = binder,
-            txCode = TX_IS_AVAILABLE,
-            expectedDescriptor = BOOLEAN_RESULT_LISTENER_DESCRIPTOR,
-            expectedCallbackCode = CB_TX_BOOLEAN_RESULT
+            txCode = 1001,
+            expectedDescriptor = "com.google.android.gms.nearby.uwb.internal.IBooleanResultListener",
+            expectedCallbackCode = 1
         ).useParcel {
             assertEquals(0, readInt())
             assertEquals(0, dataAvail())
@@ -370,32 +374,112 @@ class NearbyUwbServiceTest {
                 return true
             }
         }
-        val txs = listOf(
-            TX_CLIENT_DISCONNECTING,
-            TX_SUBSCRIBE_TO_UWB_AVAILABILITY,
-            TX_UNSUBSCRIBE_FROM_UWB_AVAILABILITY,
-            TX_START_PRECISION_FINDING,
-            TX_STOP_PRECISION_FINDING
-        )
+        // Wire literals from play-services-nearby:19.5.1 (all sent oneway).
+        val txs = listOf(1007, 1016, 1017, 1018, 1019)
         for (tx in txs) {
             val data = Parcel.obtain()
-            val reply = Parcel.obtain()
             try {
-                data.writeInterfaceToken(NEARBY_UWB_DESCRIPTOR)
+                data.writeInterfaceToken("com.google.android.gms.nearby.uwb.internal.INearbyUwbService")
                 data.writeInt(1)
                 data.writeSafeObject {
-                    if (tx == TX_SUBSCRIBE_TO_UWB_AVAILABILITY || tx == TX_UNSUBSCRIBE_FROM_UWB_AVAILABILITY) {
+                    if (tx == 1016 || tx == 1017) {
                         SafeParcelWriter.write(this, 1, observer, false)
                     }
                 }
-                assertTrue("Expected tx $tx to be handled", binder.transact(tx, data, reply, 0))
-                reply.readException()
+                assertTrue("Expected oneway tx $tx to be handled", binder.transact(tx, data, null, IBinder.FLAG_ONEWAY))
             } finally {
                 data.recycle()
-                reply.recycle()
             }
         }
         assertFalse("Availability observer must not fire when state has not changed", observerCalled)
+    }
+
+    @Test
+    fun chimeraServiceProviderResolvesNearbyUwbServiceFromManifest() {
+        val manifest = File("src/main/AndroidManifest.xml").readText()
+        assertTrue(
+            "AndroidManifest.xml must declare exported NearbyUwbService",
+            Regex("""<service\b[^>]*android:name="org\.microg\.gms\.nearby\.uwb\.NearbyUwbService"[^>]*android:exported="true"[^>]*>""").containsMatchIn(manifest)
+        )
+        assertTrue(
+            "AndroidManifest.xml must declare Nearby UWB START action",
+            manifest.contains("""<action android:name="com.google.android.gms.nearby.uwb.service.START" />""")
+        )
+
+        val component = android.content.ComponentName(context.packageName, NearbyUwbService::class.java.name)
+        shadowOf(context.packageManager).addServiceIfNotPresent(component)
+        shadowOf(context.packageManager).addIntentFilterForService(
+            component,
+            IntentFilter("com.google.android.gms.nearby.uwb.service.START")
+        )
+        val provider = Robolectric.setupContentProvider(ServiceProvider::class.java, "${context.packageName}.chimera")
+        val response = provider.call(
+            "serviceIntentCall",
+            null,
+            Bundle().apply { putString("serviceActionBundleKey", "com.google.android.gms.nearby.uwb.service.START") }
+        )
+        val resolvedIntent = response?.getParcelable<Intent>("serviceResponseIntentKey")
+        assertNotNull(resolvedIntent)
+        assertEquals(NearbyUwbService::class.java.name, resolvedIntent!!.component?.className)
+    }
+
+    @Test(timeout = 5000)
+    fun craftedMalformedFieldLengthsAndTruncatedTrailersDoNotSpinOrCrash() {
+        val binder = NearbyUwbBinder(Binder.getCallingUid())
+        var callbackInvoked = false
+        val callback = object : Binder() {
+            override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+                callbackInvoked = true
+                return true
+            }
+        }
+
+        // Case 1 (infinite-loop regression): object size 8, field id 2 with size 1, leaving <4 trailing bytes.
+        Parcel.obtain().useParcel {
+            writeInterfaceToken(NEARBY_UWB_DESCRIPTOR)
+            writeInt(1)
+            writeInt((8 shl 16) or SafeParcelable.SAFE_PARCEL_OBJECT_MAGIC)
+            writeInt((1 shl 16) or 2)
+            writeInt(0)
+            assertTrue(binder.transact(TX_IS_AVAILABLE, this, null, IBinder.FLAG_ONEWAY))
+        }
+
+        // Case 2: negative extended field sizes (Int.MIN_VALUE and -1) that would abort native Parcel::setDataPosition.
+        for (badSize in listOf(Int.MIN_VALUE, -1, Int.MAX_VALUE, 1024)) {
+            Parcel.obtain().useParcel {
+                writeInterfaceToken(NEARBY_UWB_DESCRIPTOR)
+                writeInt(1)
+                writeInt((12 shl 16) or SafeParcelable.SAFE_PARCEL_OBJECT_MAGIC)
+                writeInt(0xFFFF0002.toInt())
+                writeInt(badSize)
+                writeInt(0)
+                assertTrue(binder.transact(TX_IS_AVAILABLE, this, null, IBinder.FLAG_ONEWAY))
+            }
+        }
+
+        // Case 3: negative or past-end extended object size.
+        for (badObjSize in listOf(Int.MIN_VALUE, -4, Int.MAX_VALUE, 9999)) {
+            Parcel.obtain().useParcel {
+                writeInterfaceToken(NEARBY_UWB_DESCRIPTOR)
+                writeInt(1)
+                writeInt(0xFFFF0000.toInt() or SafeParcelable.SAFE_PARCEL_OBJECT_MAGIC)
+                writeInt(badObjSize)
+                writeStrongBinder(callback)
+                assertTrue(binder.transact(TX_IS_AVAILABLE, this, null, IBinder.FLAG_ONEWAY))
+            }
+        }
+
+        // Case 4: field 1 with extended negative size (must not call readStrongBinder or move cursor negatively).
+        Parcel.obtain().useParcel {
+            writeInterfaceToken(NEARBY_UWB_DESCRIPTOR)
+            writeInt(1)
+            writeInt((8 shl 16) or SafeParcelable.SAFE_PARCEL_OBJECT_MAGIC)
+            writeInt(0xFFFF0001.toInt())
+            writeInt(-1)
+            assertTrue(binder.transact(TX_IS_AVAILABLE, this, null, IBinder.FLAG_ONEWAY))
+        }
+
+        assertFalse("Malformed requests must never invoke a callback", callbackInvoked)
     }
 
     @Test

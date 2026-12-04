@@ -15,8 +15,8 @@ import com.google.android.gms.common.Feature
 import com.google.android.gms.common.internal.ConnectionInfo
 import com.google.android.gms.common.internal.GetServiceRequest
 import com.google.android.gms.common.internal.IGmsCallbacks
-import com.google.android.gms.common.internal.safeparcel.SafeParcelReader
 import com.google.android.gms.common.internal.safeparcel.SafeParcelWriter
+import com.google.android.gms.common.internal.safeparcel.SafeParcelable
 import org.microg.gms.BaseService
 import org.microg.gms.common.GmsService
 import org.microg.gms.common.PackageUtils
@@ -67,13 +67,15 @@ internal const val UWB_STATUS_OK = 0
 internal const val UWB_STATUS_SERVICE_NOT_AVAILABLE = 42000
 
 // Features declared in com.google.android.gms.nearby.zza (play-services-nearby:19.5.1).
+// Note: nearby_uwb_get_chip_ids and nearby_uwb_get_local_address_with_chip_id are requested at
+// connect time by play-services-nearby's GmsClient.getApiFeatures() even though public UwbClient
+// does not expose chip-query RPCs; real chip support is tracked in CYC-3948.
 internal val NEARBY_UWB_FEATURES: Array<Feature>
     get() = arrayOf(
         Feature("nearby_uwb", 3L),
         Feature("nearby_uwb_add_controlee", 2L),
         Feature("nearby_uwb_remove_controlee", 2L),
         Feature("nearby_uwb_get_chip_ids", 1L),
-        Feature("nearby_uwb_get_chip_infos", 1L),
         Feature("nearby_uwb_add_controlee_with_session_params", 1L),
         Feature("nearby_uwb_reconfigure_range_data_ntf", 1L),
         Feature("nearby_uwb_reconfigure_ranging_interval", 1L),
@@ -150,6 +152,8 @@ internal class NearbyUwbBinder(private val callerUid: Int) : Binder() {
                 sendStatusResult(listener, UWB_STATUS_SERVICE_NOT_AVAILABLE)
             }
             TX_STOP_RANGING -> {
+                // Return STATUS_OK so defensive teardown paths never crash with an unhandled
+                // ApiException when no session was started on non-UWB hardware.
                 val listener = readPrimaryBinderField(data)
                 sendStatusResult(listener, UWB_STATUS_OK)
             }
@@ -172,26 +176,61 @@ internal class NearbyUwbBinder(private val callerUid: Int) : Binder() {
     /**
      * Reads the single SafeParcelable parameter and extracts its field 1 IBinder (all callback-bearing
      * `INearbyUwbService` request SafeParcelables place their primary result listener at field 1).
+     *
+     * Header and field lengths are strictly bounds-checked before any `setDataPosition` or
+     * `readStrongBinder` call so a crafted parcel cannot spin a binder thread or abort libbinder.
      */
     private fun readPrimaryBinderField(data: Parcel): IBinder? {
-        if (data.dataAvail() < 4) return null
+        if (data.dataAvail() < 8) return null
         return try {
             if (data.readInt() == 0) return null
-            val end = SafeParcelReader.readObjectHeader(data)
+            val objHeader = data.readInt()
+            if ((objHeader and 0xFFFF) != SafeParcelable.SAFE_PARCEL_OBJECT_MAGIC) {
+                Log.w(TAG, "Invalid SafeParcelable magic in Nearby UWB request: 0x${Integer.toHexString(objHeader)}")
+                return null
+            }
+            val objRawSize = (objHeader ushr 16) and 0xFFFF
+            val objSize = if (objRawSize != 0xFFFF) {
+                objRawSize
+            } else {
+                if (data.dataAvail() < 4) return null
+                data.readInt()
+            }
+            val objStart = data.dataPosition()
+            if (objSize < 0 || objSize > data.dataSize() - objStart) {
+                Log.w(TAG, "Invalid SafeParcelable object size in Nearby UWB request: $objSize")
+                return null
+            }
+            val end = objStart + objSize
             var binder: IBinder? = null
             while (data.dataPosition() < end) {
-                val header = SafeParcelReader.readHeader(data)
-                if (SafeParcelReader.getFieldId(header) == 1) {
-                    binder = SafeParcelReader.readBinder(data, header)
-                    break
+                if (end - data.dataPosition() < 4) {
+                    Log.w(TAG, "Truncated SafeParcelable field header in Nearby UWB request")
+                    return null
+                }
+                val header = data.readInt()
+                val fieldId = header and 0xFFFF
+                val rawSize = (header ushr 16) and 0xFFFF
+                val size = if (rawSize != 0xFFFF) {
+                    rawSize
                 } else {
-                    val before = data.dataPosition()
-                    SafeParcelReader.skip(data, header)
-                    if (data.dataPosition() < before || data.dataPosition() > end) {
-                        Log.w(TAG, "Malformed SafeParcelable field while reading Nearby UWB request")
+                    if (end - data.dataPosition() < 4) {
+                        Log.w(TAG, "Truncated SafeParcelable extended field size in Nearby UWB request")
                         return null
                     }
+                    data.readInt()
                 }
+                val fieldStart = data.dataPosition()
+                if (size < 0 || size > end - fieldStart) {
+                    Log.w(TAG, "Invalid SafeParcelable field size in Nearby UWB request: $size")
+                    return null
+                }
+                val fieldEnd = fieldStart + size
+                if (fieldId == 1) {
+                    binder = if (size == 0) null else data.readStrongBinder()
+                    break
+                }
+                data.setDataPosition(fieldEnd)
             }
             data.setDataPosition(end)
             binder
@@ -238,6 +277,8 @@ internal class NearbyUwbBinder(private val callerUid: Int) : Binder() {
         }
     }
 
+    // IUwbAddressResultListener has no status code and dereferences the parcelable directly;
+    // return an empty address so callers that skip isAvailable() do not NPE or hang.
     private fun sendEmptyUwbAddress(listener: IBinder?) {
         sendCallback(listener, UWB_ADDRESS_RESULT_LISTENER_DESCRIPTOR, CB_TX_UWB_ADDRESS_RESULT) {
             writeInt(1)
@@ -248,6 +289,8 @@ internal class NearbyUwbBinder(private val callerUid: Int) : Binder() {
         }
     }
 
+    // IUwbComplexChannelResultListener has no status code and dereferences the parcelable directly;
+    // return a zeroed channel so callers that skip isAvailable() do not NPE or hang.
     private fun sendEmptyUwbComplexChannel(listener: IBinder?) {
         sendCallback(
             listener,
