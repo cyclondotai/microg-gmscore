@@ -1897,6 +1897,14 @@
         <service android:name="org.microg.gms.migration.nearby.NearbyDctService" android:exported="true">
             <intent-filter><action android:name="com.google.android.gms.nearby.connection.service.START" /></intent-filter>
         </service>
+        <!-- CYC-3947: Nearby UWB availability and unavailable-hardware service. -->
+        <service
+            android:name="org.microg.gms.nearby.uwb.NearbyUwbService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.gms.nearby.uwb.service.START" />
+            </intent-filter>
+        </service>
         <!-- CYC-700: optional Android Switch setup queries, authenticated in the broker. -->
         <service android:name="org.microg.gms.migration.SwitchSupportService" android:exported="true">
             <intent-filter>
