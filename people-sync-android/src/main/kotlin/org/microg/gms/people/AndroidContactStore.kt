@@ -428,11 +428,13 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
     }
     override fun isUpToDate(existing: LocalContact, remote: Person): Boolean {
         check(prefs.mode != SyncMode.OFF)
-        val (stored, starred, readOnly) = provider.query(RawContacts.CONTENT_URI, arrayOf(RawContacts.SYNC2, RawContacts.STARRED,
-            RawContacts.RAW_CONTACT_IS_READ_ONLY), "${rawScope(existing.id)} AND ${RawContacts.VERSION}=? AND ${RawContacts.SYNC4}=?",
+        // Android 17 ContactsProvider2 (enforce_strict_sql_checks) rejects RAW_CONTACT_IS_READ_ONLY in RawContacts
+        // query projections; configureMode() already maintains read-only mode in bulk before ContactsSync runs.
+        val (stored, starred) = provider.query(RawContacts.CONTENT_URI, arrayOf(RawContacts.SYNC2, RawContacts.STARRED),
+            "${rawScope(existing.id)} AND ${RawContacts.VERSION}=? AND ${RawContacts.SYNC4}=?",
             args + arrayOf(existing.version.toString(), backendOwner), null)!!.use {
             if (!it.moveToFirst() || it.isNull(0)) return false
-            Triple(JSONObject(it.getString(0)), it.getLong(1) != 0L, it.getLong(2) != 0L)
+            JSONObject(it.getString(0)) to (it.getLong(1) != 0L)
         }
         // The same values write() would store; a legacy baseline (e.g. without memberships) differs and is rewritten.
         val expectedStarred = when {
@@ -442,7 +444,7 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
         }
         val photoClean = try { photoToken(existing.id) == (photoBaseline(stored)?.token ?: ContactPhotos.NONE) }
             catch (error: UnreadableContact) { false }
-        return starred == expectedStarred && readOnly == (prefs.mode != SyncMode.TWO_WAY) && photoClean &&
+        return starred == expectedStarred && photoClean &&
             canonical(stored) == canonical(JSONObject(baseline(remote, stored)))
     }
     private fun write(person: Person, existing: LocalContact?, readOnly: Boolean, remoteBaseline: Person, dirty: Boolean) {

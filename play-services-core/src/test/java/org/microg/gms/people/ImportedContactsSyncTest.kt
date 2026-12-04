@@ -1162,6 +1162,9 @@ class ImportedContactsSyncTest {
         val id = store.contacts().single().id
         assertEquals("1", raw(id, RawContacts.RAW_CONTACT_IS_READ_ONLY))
         prefs.configure(SyncMode.TWO_WAY, 0, requestImmediate = false)
+        // ContactSyncService runs store.configureMode() before ContactsSync.sync(); Android 17 rejects querying
+        // RAW_CONTACT_IS_READ_ONLY in RawContacts projections, so configureMode() owns mode transitions.
+        store.configureMode()
         sync()
         assertEquals("0", raw(id, RawContacts.RAW_CONTACT_IS_READ_ONLY))
     }
