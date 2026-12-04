@@ -256,6 +256,11 @@
         android:multiArch="true"
         android:networkSecurityConfig="@xml/network_security_config"
         android:theme="@style/Theme.App">
+        <!-- CYC-3939 / CYC-3941: advertises non-rewriting incremental contact import support so Cyclon Core only routes
+             new contacts into com.google once this microG build is installed on the phone. -->
+        <meta-data
+            android:name="org.microg.gms.people.contacts_sync.incremental_imports"
+            android:value="true" />
         <activity android:name="org.microg.gms.migration.android.AndroidD2dBootstrapActivity"
             android:exported="true" android:permission="android.permission.NETWORK_SETUP_WIZARD"
             android:excludeFromRecents="true" />

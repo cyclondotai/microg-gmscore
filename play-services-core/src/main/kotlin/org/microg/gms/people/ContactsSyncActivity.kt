@@ -6,6 +6,7 @@ import android.Manifest
 import android.accounts.Account
 import android.accounts.AccountManager
 import android.accounts.OperationCanceledException
+import android.content.ContentUris
 import android.content.Intent
 import android.content.ContentResolver
 import android.text.format.DateUtils
@@ -77,6 +78,7 @@ import org.microg.gms.people.sync.ActivationFailure
 import org.microg.gms.people.sync.ActivationStage
 import org.microg.gms.people.sync.ActivationAccountRemoved
 import org.microg.gms.people.sync.ApiException
+import org.microg.gms.people.sync.PrivatePeopleApi
 import org.microg.gms.people.sync.activationFailure
 import org.microg.gms.people.sync.SyncMode
 import kotlin.coroutines.resume
@@ -89,12 +91,18 @@ class ContactsSyncActivity : ComponentActivity() {
     private var busy by mutableStateOf(false)
     private var failure: ActivationFailure? by mutableStateOf(null)
     private var revision by mutableStateOf(0)
+    private var resumeRevision by mutableStateOf(0)
     private val permissionRequest = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         waitingForPermission = false
         val choice = pending
         if (choice != null && arrayOf(Manifest.permission.READ_CONTACTS, Manifest.permission.WRITE_CONTACTS)
             .all { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }) authorize(choice.first, choice.second)
         else { failure = ActivationFailure.PERMISSION; busy = false; pending = null }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumeRevision++
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -158,6 +166,7 @@ class ContactsSyncActivity : ComponentActivity() {
                 if (autoSyncConfirmation) AutoSyncDialog()
                 deviceEntries?.let { entries -> syncTargets().takeIf { it.isNotEmpty() }?.let { MoveDeviceContactsDialog(entries, it) } }
                 if (deviceAutoConfirmation) syncTargets().takeIf { it.isNotEmpty() }?.let { DeviceAutoDialog(it) }
+                unlinkedDialog?.let { UnlinkedImportsDialog(it.second) }
             }
         }
     }
@@ -513,8 +522,9 @@ class ContactsSyncActivity : ComponentActivity() {
                     }
                 }
             }
+            val unlinked = unlinkedImports(account, status, prefs.lastSuccess)
             problemOf(status)?.let { problem ->
-                Box(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp)) { ProblemNotice(account, prefs, status, problem) }
+                Box(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp)) { ProblemNotice(account, prefs, status, problem, unlinked) }
             }
             HorizontalDivider()
             Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
@@ -620,14 +630,69 @@ class ContactsSyncActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun ProblemNotice(account: Account, prefs: ContactSyncPreferences, status: String, problem: Int) {
+    private fun ProblemNotice(account: Account, prefs: ContactSyncPreferences, status: String, problem: Int,
+        unlinked: List<AndroidContactStore.UnlinkedImport>) {
         val action: (@Composable RowScope.() -> Unit)? = when (status) {
+            "import_review" -> if (unlinked.isEmpty()) null else ({ CyclonOutlinedButton(onClick = { unlinkedDialog = account to unlinked }) {
+                Text(pluralStringResource(R.plurals.contacts_sync_import_review_show, unlinked.size, unlinked.size))
+            } })
             "permission" -> ({ CyclonOutlinedButton(onClick = { openAppPermissions() }) { Text(stringResource(R.string.contacts_sync_open_permissions)) } })
             "authorization" -> ({ CyclonOutlinedButton(onClick = { choose(account, prefs.mode) }, enabled = !busy) { Text(stringResource(R.string.contacts_sync_reconnect)) } })
             "needs_update" -> ({ CyclonOutlinedButton(onClick = { prefs.refresh(); revision++ }, enabled = !busy) { Text(stringResource(R.string.contacts_sync_retry)) } })
             else -> null
         }
         Notice(stringResource(problem), error = isWarning(status) || status == "permission", actions = action)
+    }
+
+    /** The copies the last sync held for review ("import_review"), read off the main thread while that status shows. */
+    @Composable
+    private fun unlinkedImports(account: Account, status: String, lastSync: Long): List<AndroidContactStore.UnlinkedImport> {
+        var entries by remember(account.name) { mutableStateOf(emptyList<AndroidContactStore.UnlinkedImport>()) }
+        LaunchedEffect(account.name, status, lastSync, resumeRevision) {
+            val loaded = if (status != "import_review") emptyList() else withContext(Dispatchers.IO) {
+                runCatching { withContactStore(account) { it.unlinkedImports() } }.getOrDefault(emptyList())
+            }
+            entries = loaded
+            if (unlinkedDialog?.first == account) unlinkedDialog = loaded.takeIf { it.isNotEmpty() }?.let { account to it }
+        }
+        return entries
+    }
+
+    private var unlinkedDialog by mutableStateOf<Pair<Account, List<AndroidContactStore.UnlinkedImport>>?>(null)
+
+    @Composable
+    private fun UnlinkedImportsDialog(entries: List<AndroidContactStore.UnlinkedImport>) {
+        AlertDialog(onDismissRequest = { unlinkedDialog = null }, containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            title = { Text(stringResource(R.string.contacts_sync_import_review_title)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(stringResource(R.string.contacts_sync_import_review_body), style = MaterialTheme.typography.bodyMedium)
+                    HorizontalDivider()
+                    // A plain scrolling column: lazy lists can't be measured inside a dialog's content.
+                    Column(Modifier.heightIn(max = 280.dp).verticalScroll(rememberScrollState())) {
+                        for (entry in entries) Row(Modifier.fillMaxWidth().clickable { openContact(entry) }.padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(entry.name ?: stringResource(R.string.contacts_sync_device_no_name), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(stringResource(if (entry.unsupported) R.string.contacts_sync_import_review_unsupported
+                                    else R.string.contacts_sync_import_review_unmatched),
+                                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            },
+            confirmButton = { CyclonTextButton(onClick = { unlinkedDialog = null }) { Text(stringResource(R.string.contacts_sync_close)) } },
+            dismissButton = { CyclonTextButton(onClick = {
+                runCatching { startActivity(Intent(Intent.ACTION_VIEW, ContactsContract.Contacts.CONTENT_URI)) }
+            }) { Text(stringResource(R.string.contacts_sync_open_contacts)) } })
+    }
+
+    /** The contact card in the Contacts app; the raw contact if it isn't part of a contact yet. */
+    private fun openContact(entry: AndroidContactStore.UnlinkedImport) = runCatching {
+        startActivity(Intent(Intent.ACTION_VIEW, entry.contactId?.let { ContentUris.withAppendedId(ContactsContract.Contacts.CONTENT_URI, it) }
+            ?: ContentUris.withAppendedId(RawContacts.CONTENT_URI, entry.id)))
     }
 
     @Composable
@@ -687,7 +752,14 @@ class ContactsSyncActivity : ComponentActivity() {
     private fun <T> withDeviceContacts(block: (DeviceContacts) -> T): T {
         val client = contentResolver.acquireContentProviderClient(ContactsContract.AUTHORITY_URI)
             ?: throw IllegalStateException("Contacts provider unavailable")
-        try { return block(DeviceContacts(client, this)) }
+        try { return block(DeviceContacts(client)) }
+        finally { @Suppress("DEPRECATION") client.release() }
+    }
+
+    private fun <T> withContactStore(account: Account, block: (AndroidContactStore) -> T): T {
+        val client = contentResolver.acquireContentProviderClient(ContactsContract.AUTHORITY_URI)
+            ?: throw IllegalStateException("Contacts provider unavailable")
+        try { return block(AndroidContactStore(client, account, ContactSyncPreferences(this, account), backendOwner = PrivatePeopleApi.OWNER)) }
         finally { @Suppress("DEPRECATION") client.release() }
     }
 

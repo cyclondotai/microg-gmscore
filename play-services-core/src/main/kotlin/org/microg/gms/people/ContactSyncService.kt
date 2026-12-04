@@ -13,6 +13,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.SyncResult
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Log
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -45,7 +46,7 @@ class ContactSyncService : Service() {
             /** Android's LOCAL upload sync runs the pass only with local changes to send, at most once per cooldown (CYC-2304). */
             private fun localUploadDue(account: Account, provider: ContentProviderClient, result: SyncResult, prefs: ContactSyncPreferences): Boolean {
                 val decision = LocalUploadSync(provider, account, prefs).decide(deviceContactsToMove = {
-                    autoMove(account, prefs) && DeviceContacts(provider, this@ContactSyncService).list().any { it.supported }
+                    autoMove(account, prefs) && DeviceContacts(provider).list().any { it.supported }
                 })
                 if (decision.holdUntilMillis > 0L) {
                     result.delayUntil = maxOf(result.delayUntil, (decision.holdUntilMillis + 999) / 1000)
@@ -56,6 +57,7 @@ class ContactSyncService : Service() {
             }
             private fun performLocked(account: Account, extras: Bundle, provider: ContentProviderClient, result: SyncResult, prefs: ContactSyncPreferences) {
                 if (prefs.blockedClientContext == privatePeopleContext.binding) { prefs.status = "needs_update"; return }
+                val started = SystemClock.elapsedRealtime()
                 var usedToken: String? = null
                 try {
                     if (LocalUploadSync.isLocalUpload(extras) && !localUploadDue(account, provider, result, prefs)) return
@@ -74,7 +76,7 @@ class ContactSyncService : Service() {
                     // A normal (not sync-adapter) write on purpose: the moved rows stay DIRTY until this pass uploads them.
                     val autoMove = { autoMove(account, prefs) }
                     if (mode == SyncMode.TWO_WAY && autoMove()) {
-                        val device = DeviceContacts(provider, this@ContactSyncService)
+                        val device = DeviceContacts(provider)
                         val result = device.moveTo(account, device.list().filter { it.supported }.map { it.id }, autoMove)
                         if (result.moved > 0) Log.i("GmsContactSync", "stage=device_contacts moved=${result.moved}")
                     }
@@ -89,16 +91,25 @@ class ContactSyncService : Service() {
                     val groupFloor = provider.query(android.provider.ContactsContract.Groups.CONTENT_URI,
                         arrayOf(android.provider.ContactsContract.Groups._ID), null, null, "_id DESC")!!.use { if (it.moveToFirst()) it.getLong(0) else 0L }
                     prefs.initializePrivateFloors(contactFloor, groupFloor)
+                    val groupsStarted = SystemClock.elapsedRealtime()
                     val groups = AndroidGroupStore(provider, account, prefs, PrivatePeopleApi.OWNER, privatePeopleContext.binding, deferCheckpoint = true)
                     groups.initialize()
                     val groupReport = GroupsSync(api, groups, currentMode).sync()
+                    val contactsStarted = SystemClock.elapsedRealtime()
                     val store = AndroidContactStore(provider, account, prefs, groups, api, PrivatePeopleApi.OWNER, privatePeopleContext.binding, deferCheckpoint = true)
                     store.configureMode()
                     store.clearUnchangedDirty().takeIf { it > 0 }?.let { Log.i("GmsContactSync", "stage=clear_unchanged_dirty cleared=$it") }
                     val contactReport = ContactsSync(api, store, currentMode).sync()
+                    val photosStarted = SystemClock.elapsedRealtime()
                     val photoReport = if (groupReport.skipped > 0 || contactReport.skipped > 0) SyncReport(0, 0, 0, 0)
                         else PhotosSync(api, api, store, mode = currentMode).sync()
                     val report = groupReport + contactReport + photoReport
+                    val finished = SystemClock.elapsedRealtime()
+                    // Counts and durations only, never contact data.
+                    Log.i(TAG, "stage=timings prepareMs=${groupsStarted - started} groupsMs=${contactsStarted - groupsStarted} " +
+                        "contactsMs=${photosStarted - contactsStarted} photosMs=${finished - photosStarted} totalMs=${finished - started} " +
+                        "downloaded=${report.downloaded} uploaded=${report.uploaded} conflicts=${report.conflicts} " +
+                        "uncertain=${report.uncertain} skipped=${report.skipped} unverifiedImports=${report.unverifiedImports}")
                     result.stats.numEntries += report.downloaded
                     result.stats.numUpdates += report.uploaded
                     result.stats.numParseExceptions += report.skipped

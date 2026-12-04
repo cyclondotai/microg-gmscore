@@ -54,6 +54,16 @@
     <string name="contacts_sync_uncertain">Checking whether your last change reached Google. It won\'t be uploaded twice.</string>
     <string name="contacts_sync_needs_review">Paused: Google contacts on this phone have unsynced changes from an older version of sync. They\'re kept as they are.</string>
     <string name="contacts_sync_import_review">Some copied contacts couldn\'t be linked to Google. They\'re kept on this phone. Other contacts can still sync.</string>
+    <plurals name="contacts_sync_import_review_show">
+        <item quantity="one">Show %d contact</item>
+        <item quantity="other">Show %d contacts</item>
+    </plurals>
+    <string name="contacts_sync_import_review_title">Not linked to Google</string>
+    <string name="contacts_sync_import_review_body">These copied contacts are kept only on this phone and don\'t sync. Tap one to open it in Contacts.</string>
+    <string name="contacts_sync_import_review_unmatched">No single matching Google contact</string>
+    <string name="contacts_sync_import_review_unsupported">Has details Google Contacts can\'t store</string>
+    <string name="contacts_sync_open_contacts">Open Contacts</string>
+    <string name="contacts_sync_close">Close</string>
     <string name="contacts_sync_needs_update">Google stopped accepting sync requests from this version. Update Cyclon Services, then tap Try again.</string>
     <string name="contacts_sync_two_way_unavailable">Uploading changes isn\'t available yet. Contacts are only downloaded.</string>
 

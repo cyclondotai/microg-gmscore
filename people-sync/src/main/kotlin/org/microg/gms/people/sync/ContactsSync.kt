@@ -15,6 +15,15 @@ interface ContactStore {
     fun checkpoint(): String?
     fun checkpoint(token: String)
     fun contacts(): List<LocalContact>
+    /** Owned contacts linked to any of [resources]; an incremental pull reads only these instead of every row. */
+    fun contacts(resources: Set<String>): List<LocalContact> = contacts().filter { it.resource in resources }
+    /** Owned contacts with a local edit or an open journal: the only rows an upload pass visits. */
+    fun dirtyOrPendingContacts(): List<LocalContact> = contacts().filter { it.dirty || it.pending != null }
+    /**
+     * True when [apply] of [remote] over the clean [existing] row would write back exactly what is stored (baseline,
+     * photo state and flags). The caller has already matched the etag and the projected fields.
+     */
+    fun isUpToDate(existing: LocalContact, remote: Person): Boolean = false
     // Imported rows have no trustworthy baseline. Reconcile against a complete,
     // account-scoped snapshot before a pull can insert a second raw contact.
     fun hasImportCandidates(): Boolean = false
@@ -47,6 +56,14 @@ class ContactsSync(private val api: ContactsApi, private val store: ContactStore
         // made after dispatch. Do not mistake that version for the sent one.
         store.acknowledge(if (unchanged) existing else existing.copy(version = Long.MIN_VALUE), person)
     }
+
+    /**
+     * A pull that matches the stored copy exactly is skipped: rewriting it would bump the row version (breaking
+     * compare-and-set and undo for other writers), drop IS_SUPER_PRIMARY defaults and replace every data row ID.
+     */
+    private fun unchanged(existing: LocalContact?, remote: Person): Boolean = existing != null && !existing.dirty &&
+        existing.pending == null && !existing.deleted && !existing.unsupported && existing.etag == remote.etag &&
+        existing.fields == store.project(remote) && store.isUpToDate(existing, remote)
 
     private fun download(token: String?): Snapshot {
         val people = linkedMapOf<String, Person>()
@@ -84,12 +101,14 @@ class ContactsSync(private val api: ContactsApi, private val store: ContactStore
         var uploaded = 0
         var conflicts = 0
         var uncertain = 0
-        val local = store.contacts()
+        val seen = snapshot.people.map { it.resource }.toSet()
+        // Only a full snapshot can prove a row absent, so only it needs every owned row; an incremental pull
+        // (usually empty when idle) reads just the rows it names.
+        val local = if (snapshot.full) store.contacts() else store.contacts(seen)
         val byResource = local.filter { it.resource != null }.associateBy { it.resource!! }
         check(byResource.size == local.count { it.resource != null }) { "Duplicate local remote identifier" }
-        val seen = snapshot.people.map { it.resource }.toSet()
         val removals = mutableListOf<LocalContact>()
-        val pendingCreates = local.filter { it.pending?.optString("kind") == "create" }
+        val pendingCreates = store.dirtyOrPendingContacts().filter { it.pending?.optString("kind") == "create" }
 
         for (remote in snapshot.people) try {
             if (remote.resource in snapshot.unreadable || remote.deleted && skipped > 0) continue
@@ -110,6 +129,7 @@ class ContactsSync(private val api: ContactsApi, private val store: ContactStore
             if (remote.deleted) {
                 if (existing != null) removals.add(existing)
             } else {
+                if (unchanged(existing, remote)) continue
                 val current = if (existing != null && existing.etag != remote.etag) api.get(remote.resource) else remote
                 if (current == null || current.deleted) {
                     if (existing != null) removals.add(existing)
@@ -123,14 +143,14 @@ class ContactsSync(private val api: ContactsApi, private val store: ContactStore
             // before removing a row after a full snapshot or token reset.
             val current = api.get(existing.resource)
             if (current == null || current.deleted) removals.add(existing)
-            else store.apply(current, existing, mode() != SyncMode.TWO_WAY)
+            else if (!unchanged(existing, current)) store.apply(current, existing, mode() != SyncMode.TWO_WAY)
         } catch (e: UnreadableContact) { skipped++ }
 
         // Validate all pull reads before deleting anything. A late unreadable
         // direct read must also preserve earlier deletion candidates.
         if (skipped == 0) for (existing in removals) store.remove(existing)
 
-        for (existing in store.contacts().filter { it.dirty || it.pending != null }) try {
+        for (existing in store.dirtyOrPendingContacts()) try {
             if (existing.resource in snapshot.unreadable || existing.deleted && skipped > 0) continue
             if (existing.pending?.optString("kind") == "photo") {
                 // Photo recovery does not apply metadata skipped above. Hold the

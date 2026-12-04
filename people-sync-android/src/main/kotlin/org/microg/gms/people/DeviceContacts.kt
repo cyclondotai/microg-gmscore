@@ -21,8 +21,8 @@ import android.provider.ContactsContract.RawContacts
  * duplicated. The copy is a new, unsynced contact of the account, so the next sync uploads it.
  * SIM contacts and other accounts (e.g. Exchange) are never touched.
  */
-class DeviceContacts(private val provider: ContentProviderClient, context: android.content.Context) {
-    private val normalization = ContactProviderNormalization(provider, context)
+class DeviceContacts(private val provider: ContentProviderClient) {
+    private val normalization = ContactProviderNormalization(provider)
     /** [supported] is false when the contact has details Google sync can't upload; such a contact stays on the phone. */
     data class Entry(val id: Long, val name: String?, val supported: Boolean)
     data class MoveResult(val moved: Int, val unsupported: Int)

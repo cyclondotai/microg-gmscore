@@ -55,6 +55,10 @@ data class PhotoContact(val contact: LocalContact, val token: String, val baseli
     /** The last metadata read recorded that Google has no photo for this contact. */
     val remoteKnownNone: Boolean = false)
 interface PhotoStore {
+    /**
+     * Every owned contact's photo state. A store may leave [LocalContact.fields] and [LocalContact.baseline] unread here
+     * (photo sync needs only identity, version, flags and journal) and must then reload the row in the write methods.
+     */
     fun photoContacts(): List<PhotoContact>
     fun photoBytes(existing: PhotoContact): ByteArray?
     fun beginPhoto(existing: PhotoContact, pending: JSONObject): PhotoContact
