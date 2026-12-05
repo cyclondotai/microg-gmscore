@@ -30,15 +30,22 @@ class GeofenceStateTest {
         assertTrue(step(GeofenceState(), 0f, 0, accuracy = Float.NaN).transitions.isEmpty())
         assertTrue(step(GeofenceState(), 0f, 0, accuracy = -1f).transitions.isEmpty())
     }
-    @Test fun samplingPlanUsesBalancedWhenFarOrComfortablyInsideAndHighAccuracyNearBoundary() {
+    @Test fun samplingPlanUsesBalancedWhenFarOrComfortablyInsideAndBoundsByTravelSpeed() {
         val unknown = geofenceSamplingPlan(60_000L, null, null)
         assertEquals(com.google.android.gms.location.Priority.PRIORITY_HIGH_ACCURACY, unknown.priority)
         assertEquals(60_000L, unknown.intervalMs)
 
-        val far = geofenceSamplingPlan(60_000L, 800f, 15f)
-        assertEquals(com.google.android.gms.location.Priority.PRIORITY_BALANCED_POWER_ACCURACY, far.priority)
-        assertEquals(120_000L, far.intervalMs)
+        // 5 km away: balanced at full 120s.
+        val veryFar = geofenceSamplingPlan(60_000L, 5_000f, 15f)
+        assertEquals(com.google.android.gms.location.Priority.PRIORITY_BALANCED_POWER_ACCURACY, veryFar.priority)
+        assertEquals(120_000L, veryFar.intervalMs)
 
+        // 550m away with 5s responsiveness: bounded by travel speed (~18s), never 120s!
+        val mediumFast = geofenceSamplingPlan(5_000L, 550f, 15f)
+        assertEquals(com.google.android.gms.location.Priority.PRIORITY_BALANCED_POWER_ACCURACY, mediumFast.priority)
+        assertTrue("expected <= 20s, got ${mediumFast.intervalMs}", mediumFast.intervalMs in 5_000L..20_000L)
+
+        // Comfortably inside/outside with 60s default responsiveness: balanced at 60s.
         val inside = geofenceSamplingPlan(60_000L, 180f, 15f)
         assertEquals(com.google.android.gms.location.Priority.PRIORITY_BALANCED_POWER_ACCURACY, inside.priority)
         assertEquals(60_000L, inside.intervalMs)
@@ -46,6 +53,12 @@ class GeofenceStateTest {
         val nearBoundary = geofenceSamplingPlan(60_000L, 40f, 15f)
         assertEquals(com.google.android.gms.location.Priority.PRIORITY_HIGH_ACCURACY, nearBoundary.priority)
         assertEquals(60_000L, nearBoundary.intervalMs)
+
+        // Hysteresis prevents flapping right at 105m.
+        val staysHigh = geofenceSamplingPlan(60_000L, 110f, 15f, previousPriority = com.google.android.gms.location.Priority.PRIORITY_HIGH_ACCURACY)
+        assertEquals(com.google.android.gms.location.Priority.PRIORITY_HIGH_ACCURACY, staysHigh.priority)
+        val staysBalanced = geofenceSamplingPlan(60_000L, 90f, 15f, previousPriority = com.google.android.gms.location.Priority.PRIORITY_BALANCED_POWER_ACCURACY)
+        assertEquals(com.google.android.gms.location.Priority.PRIORITY_BALANCED_POWER_ACCURACY, staysBalanced.priority)
 
         val fastFence = geofenceSamplingPlan(5_000L, 100f, 2f)
         assertEquals(com.google.android.gms.location.Priority.PRIORITY_HIGH_ACCURACY, fastFence.priority)

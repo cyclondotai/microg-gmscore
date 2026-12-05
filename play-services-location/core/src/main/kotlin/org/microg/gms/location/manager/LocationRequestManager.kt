@@ -54,8 +54,17 @@ class LocationRequestManager(private val context: Context, override val lifecycl
         private set
     var hasFastBinderRequest: Boolean = false
         private set
+    var hasOneShotRequest: Boolean = false
+        private set
+    var oneShotDurationMillis: Long = Long.MAX_VALUE
+        private set
     var workSource = WorkSource()
         private set
+    var gpsWorkSource = WorkSource()
+        private set
+    var networkWorkSource = WorkSource()
+        private set
+    private var nearestFiniteDeadlineMs: Long = Long.MAX_VALUE
     private var grantedPermissions: List<Int> = locationPermissions.map { ContextCompat.checkSelfPermission(context, it) }
     private var permissionChanged: Boolean = false
     private var requestDetailsUpdated = false
@@ -206,24 +215,48 @@ class LocationRequestManager(private val context: Context, override val lifecycl
                 it.effectiveGranularity == GRANULARITY_FINE &&
                 it.intervalMillis <= LocationPowerPolicy.CONTINUOUS_GPS_THRESHOLD_MS
         }
+        val oneShots = binderRequests.values.filter {
+            it.effectivePriority == PRIORITY_HIGH_ACCURACY &&
+                it.effectiveGranularity == GRANULARITY_FINE &&
+                it.isShortOneShot
+        }
+        val newHasOneShot = oneShots.isNotEmpty()
+        val newOneShotDuration = oneShots.minOfOrNull { it.timePendingMillis.coerceAtLeast(1_000L) } ?: Long.MAX_VALUE
         val newWorkSource = WorkSource()
+        val newGpsWorkSource = WorkSource()
+        val newNetworkWorkSource = WorkSource()
         for (holder in merged) {
             newWorkSource.add(holder.workSource)
+            if (holder.effectivePriority == PRIORITY_HIGH_ACCURACY && holder.effectiveGranularity == GRANULARITY_FINE) {
+                newGpsWorkSource.add(holder.workSource)
+            }
+            if (holder.effectivePriority < PRIORITY_PASSIVE) {
+                newNetworkWorkSource.add(holder.workSource)
+            }
         }
+        val newNearestDeadline = merged.filter { it.hasFiniteDuration }.minOfOrNull { it.deadlineElapsedMs } ?: Long.MAX_VALUE
+        val deadlineChanged = newNearestDeadline != nearestFiniteDeadlineMs
+        nearestFiniteDeadlineMs = newNearestDeadline
         val changed = newPriority != priority || newGranularity != granularity || newIntervalMillis != intervalMillis ||
-            newHasFastBinder != hasFastBinderRequest || newWorkSource != workSource || permissionChanged
-        val hasFinite = merged.any { it.hasFiniteDuration }
+            newHasFastBinder != hasFastBinderRequest || newHasOneShot != hasOneShotRequest ||
+            newOneShotDuration != oneShotDurationMillis ||
+            newWorkSource != workSource || newGpsWorkSource != gpsWorkSource || newNetworkWorkSource != networkWorkSource ||
+            permissionChanged
         if (changed) {
             priority = newPriority
             granularity = newGranularity
             intervalMillis = newIntervalMillis
             hasFastBinderRequest = newHasFastBinder
+            hasOneShotRequest = newHasOneShot
+            oneShotDurationMillis = newOneShotDuration
             workSource = newWorkSource
+            gpsWorkSource = newGpsWorkSource
+            networkWorkSource = newNetworkWorkSource
             requestDetailsUpdated = true
             permissionChanged = false
         }
         if (priority == PRIORITY_HIGH_ACCURACY) {
-            if (!fromPeriodicCheck && (highAccuracyCheckJob?.isActive != true || (changed && hasFinite))) {
+            if (!fromPeriodicCheck && (highAccuracyCheckJob?.isActive != true || deadlineChanged)) {
                 restartHighAccuracyCheck()
             }
         } else if (!fromPeriodicCheck) {
@@ -376,6 +409,7 @@ class LocationRequestManager(private val context: Context, override val lifecycl
         const val HIGH_ACCURACY_CHECK_SCREEN_ON_MS = 30_000L
         const val HIGH_ACCURACY_CHECK_SCREEN_OFF_MS = 300_000L
         const val HIGH_ACCURACY_CHECK_MIN_MS = 500L
+        const val ONE_SHOT_MAX_DURATION_MS = 60_000L
 
         internal fun highAccuracyCheckDelayMs(screenOn: Boolean, nearestFiniteRemainingMs: Long?): Long {
             val base = if (screenOn) HIGH_ACCURACY_CHECK_SCREEN_ON_MS else HIGH_ACCURACY_CHECK_SCREEN_OFF_MS
@@ -462,6 +496,10 @@ class LocationRequestManager(private val context: Context, override val lifecycl
                 get() = request.maxUpdates - updates
             val hasFiniteDuration: Boolean
                 get() = request.durationMillis != Long.MAX_VALUE
+            val isShortOneShot: Boolean
+                get() = hasFiniteDuration && request.durationMillis <= ONE_SHOT_MAX_DURATION_MS
+            val deadlineElapsedMs: Long
+                get() = if (request.durationMillis == Long.MAX_VALUE) Long.MAX_VALUE else start + request.durationMillis
             val timePendingMillis: Long
                 get() = if (request.durationMillis == Long.MAX_VALUE) Long.MAX_VALUE else request.durationMillis - (SystemClock.elapsedRealtime() - start)
             var workSource: WorkSource = WorkSource(request.workSource).also { if (!clientIdentity.isSelfUser()) WorkSourceUtil.add(it, clientIdentity.uid, clientIdentity.packageName) }

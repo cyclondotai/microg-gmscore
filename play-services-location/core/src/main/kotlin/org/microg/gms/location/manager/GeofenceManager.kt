@@ -37,6 +37,7 @@ internal class GeofenceManager(private val context: Context, private val locatio
     private var started = false
     private var holdingService = false
     private var ticker: Job? = null
+    private var tickerNextFireAtMs: Long = Long.MAX_VALUE
     private val lastLocations = mutableMapOf<String, Location>()
     fun start() {
         if (started) return
@@ -49,33 +50,49 @@ internal class GeofenceManager(private val context: Context, private val locatio
             if (entry.fence.expirationTime != -1L) deadlines += entry.fence.expirationTime
             if (entry.state.inside == true && !entry.state.dwelled && entry.state.dwellArmed &&
                 entry.fence.transitionTypes and 4 != 0) {
-                deadlines += entry.state.enteredAt + entry.fence.loiteringDelay.coerceAtLeast(0)
+                val loc = lastLocations[entry.owner.packageName]
+                val freshForDwell = loc != null && (now - loc.elapsedRealtimeNanos / 1_000_000) in 0..120_000L && loc.hasAccuracy()
+                if (freshForDwell) {
+                    val dwellAt = entry.state.enteredAt + entry.fence.loiteringDelay.coerceAtLeast(0)
+                    // Avoid 1 Hz spinning when an overdue dwell could not transition on an ambiguous fix.
+                    deadlines += if (dwellAt <= now) now + 10_000L else dwellAt
+                }
             }
         }
         return geofenceNextTickerDelayMs(now, deadlines)
     }
-    private fun startTicker() {
-        if (ticker?.isActive == true) return
+    private fun ensureTicker(fromTicker: Boolean = false) {
+        val now = SystemClock.elapsedRealtime()
+        val desiredDelay = nextTickerDelayMs(now)
+        val desiredFireAt = now + desiredDelay
+        if (ticker?.isActive == true && (fromTicker || desiredFireAt >= tickerNextFireAtMs - 500L)) return
+        ticker?.cancel()
+        tickerNextFireAtMs = desiredFireAt
         ticker = lifecycleScope.launchWhenStarted {
             while (isActive) {
-                val waitMs = lock.withLock { nextTickerDelayMs(SystemClock.elapsedRealtime()) }
+                val waitMs = lock.withLock {
+                    val t = SystemClock.elapsedRealtime()
+                    val d = nextTickerDelayMs(t)
+                    tickerNextFireAtMs = t + d
+                    d
+                }
                 delay(waitMs)
                 lock.withLock {
-                    val now = SystemClock.elapsedRealtime()
+                    val t = SystemClock.elapsedRealtime()
                     val blocked = entries.values.map { it.owner }.distinctBy { it.packageName }.filterNot { permitted(it) }.map { it.packageName }.toSet()
                     val ownAllowed = ownPermission()
                     val expired = entries.filter { !ownAllowed || it.value.owner.packageName in blocked ||
-                        (it.value.fence.expirationTime != -1L && it.value.fence.expirationTime <= now) }.keys
+                        (it.value.fence.expirationTime != -1L && it.value.fence.expirationTime <= t) }.keys
                     expired.toList().forEach { removeEntry(it) }
                     for ((owner, location) in lastLocations.toMap()) {
-                        if (now - location.elapsedRealtimeNanos/1_000_000 <= 120_000) evaluate(owner, location, now)
+                        if (t - location.elapsedRealtimeNanos / 1_000_000 <= 120_000) evaluate(owner, location, t)
                     }
-                    refreshBindings()
+                    refreshBindings(fromTicker = true)
                 }
             }
         }
     }
-    fun stop() { ticker?.cancel(); ticker = null; started = false }
+    fun stop() { ticker?.cancel(); ticker = null; tickerNextFireAtMs = Long.MAX_VALUE; started = false }
     private fun ownPermission() = listOf(Manifest.permission.ACCESS_FINE_LOCATION)
         .plus(if (Build.VERSION.SDK_INT >= 29) listOf(Manifest.permission.ACCESS_BACKGROUND_LOCATION) else emptyList())
         .all { ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED }
@@ -187,20 +204,22 @@ internal class GeofenceManager(private val context: Context, private val locatio
         val responsiveness = ownerEntries.minOf {
             if (it.fence.notificationResponsiveness <= 0) 60_000L else it.fence.notificationResponsiveness.toLong()
         }
+        val prevPlan = bindingPlans[ownerPackage]
+        val maxLocationAgeMs = maxOf(300_000L, (prevPlan?.intervalMs ?: 60_000L) * 3L)
         val location = lastLocations[ownerPackage]?.takeIf {
             val ageMs = SystemClock.elapsedRealtime() - it.elapsedRealtimeNanos / 1_000_000
-            ageMs in 0..300_000L && it.hasAccuracy()
+            ageMs in 0..maxLocationAgeMs && it.hasAccuracy()
         }
-        if (location == null) return geofenceSamplingPlan(responsiveness, null, null)
+        if (location == null) return geofenceSamplingPlan(responsiveness, null, null, prevPlan?.priority)
         val distances = FloatArray(1)
         val minEdge = ownerEntries.minOfOrNull { entry ->
             Location.distanceBetween(location.latitude, location.longitude, entry.fence.latitude, entry.fence.longitude, distances)
             kotlin.math.abs(distances[0] - entry.fence.radius)
         }
-        return geofenceSamplingPlan(responsiveness, minEdge, location.accuracy)
+        return geofenceSamplingPlan(responsiveness, minEdge, location.accuracy, prevPlan?.priority)
     }
-    private suspend fun refreshBindings() {
-        if (entries.isNotEmpty()) startTicker() else { ticker?.cancel(); ticker = null }
+    private suspend fun refreshBindings(fromTicker: Boolean = false) {
+        if (entries.isNotEmpty()) ensureTicker(fromTicker) else { ticker?.cancel(); ticker = null; tickerNextFireAtMs = Long.MAX_VALUE }
         val owners = entries.values.map { it.owner }.distinctBy { it.packageName }
         for (name in bindings.keys.filter { name -> owners.none { it.packageName == name } }.toList()) {
             locations.removeBinderRequest(bindings.remove(name)!!); lastLocations.remove(name); bindingPlans.remove(name)
