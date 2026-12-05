@@ -318,4 +318,54 @@ class IntegritySessionRobolectricTest {
         }
         assertEquals("live-token", delivered)
     }
+
+    @Test
+    fun standardIntegrityIsolatesOverlappingRotatedAnonymousWarmUpsAndOrdersBeforeUnauth() = runBlocking {
+        val pkg = "com.anthropic.claude"
+        val cloudProject = 90637372055L
+        val anonA = anonymousIntegrityAccountName("anona@gmail.com")
+        val anonB = anonymousIntegrityAccountName("anonb@gmail.com")
+
+        // Zero user Google accounts: preferred order MUST put anonymous ahead of RESULT_UN_AUTH.
+        val zeroAccountReq = ExpressIntegritySession(pkg, cloudProject, 0L, null, 0L, null, webViewRequestMode = 0)
+        assertEquals(
+            listOf(anonB, RESULT_AURORA_ANON, RESULT_UN_AUTH),
+            preferredIntegrityAccountNamesForRequest(context, zeroAccountReq, activeAnonymousAccountName = anonB),
+        )
+
+        // Two overlapping warm-ups under rotated anonymous accounts keep distinct wrappers.
+        writeWrapper(pkg, cloudProject, anonA, "token-anon-A")
+        recordExpressWarmUpSession(
+            context,
+            ExpressIntegritySession(pkg, cloudProject, 424201L, null, 0L, null, webViewRequestMode = 0),
+            anonA,
+        )
+        writeWrapper(pkg, cloudProject, anonB, "token-anon-B")
+        recordExpressWarmUpSession(
+            context,
+            ExpressIntegritySession(pkg, cloudProject, 424202L, null, 0L, null, webViewRequestMode = 0),
+            anonB,
+        )
+
+        val resolvedA = resolveIntegrityRequestWrapperForSession(
+            context,
+            ExpressIntegritySession(pkg, cloudProject, 0L, null, 424201L, null, webViewRequestMode = 0),
+        )
+        val resolvedB = resolveIntegrityRequestWrapperForSession(
+            context,
+            ExpressIntegritySession(pkg, cloudProject, 0L, null, 424202L, null, webViewRequestMode = 0),
+        )
+        assertEquals(anonA, resolvedA?.accountName)
+        assertEquals("token-anon-A", resolvedA?.deviceIntegrityWrapper?.deviceIntegrityToken?.utf8())
+        assertEquals(anonB, resolvedB?.accountName)
+        assertEquals("token-anon-B", resolvedB?.deviceIntegrityWrapper?.deviceIntegrityToken?.utf8())
+
+        // Once a user Google account is added, it ranks ahead of anonymous and RESULT_UN_AUTH.
+        val am = AccountManager.get(context)
+        shadowOf(am).addAccount(Account("personal@gmail.com", DEFAULT_ACCOUNT_TYPE))
+        assertEquals(
+            listOf("personal@gmail.com", anonB, RESULT_AURORA_ANON, RESULT_UN_AUTH),
+            preferredIntegrityAccountNamesForRequest(context, zeroAccountReq, activeAnonymousAccountName = anonB),
+        )
+    }
 }

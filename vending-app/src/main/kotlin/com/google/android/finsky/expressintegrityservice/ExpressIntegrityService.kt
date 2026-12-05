@@ -49,11 +49,14 @@ import com.google.android.finsky.buildInstallSourceMetaData
 import com.google.android.finsky.callerAppToIntegrityData
 import com.google.android.finsky.encodeBase64
 import com.google.android.finsky.ensureContainsLockBootloader
-import com.google.android.finsky.getAuthToken
+import com.google.android.finsky.getAuthTokenWithAccount
 import com.google.android.finsky.getExpirationTime
 import com.google.android.finsky.getPackageInfoCompat
 import com.google.android.finsky.getPlayCoreVersion
+import com.google.android.finsky.DefaultAuroraAnonymousAuth
+import com.google.android.finsky.isAnonymousIntegrityAccount
 import com.google.android.finsky.isNetworkConnected
+import io.ktor.client.plugins.ClientRequestException
 import com.google.android.finsky.md5
 import com.google.android.finsky.model.IntegrityErrorCode
 import com.google.android.finsky.model.StandardIntegrityException
@@ -148,17 +151,29 @@ private class ExpressIntegrityServiceImpl(private val context: Context, override
                     versionCode = packageInfo.versionCode,
                     webViewRequestMode = expressIntegritySession.webViewRequestMode,
                 )
-                val authToken = if (expressIntegritySession.webViewRequestMode != 0) {
-                    getAuthToken(context, AUTH_TOKEN_SCOPE)
+                val (deviceTokenAuthIdentity, authToken) = if (expressIntegritySession.webViewRequestMode != 0) {
+                    getAuthTokenWithAccount(context, AUTH_TOKEN_SCOPE)
                 } else {
-                    authResult.authToken
+                    authResult.accountName to authResult.authToken
                 }
                 if (TextUtils.isEmpty(authToken)) {
                     Log.w(TAG, "warmUpIntegrityToken: Got null auth token for type: $AUTH_TOKEN_SCOPE")
                 }
                 Log.d(TAG, "Standard integrity authentication available: ${authToken.isNotEmpty()}, licensed: ${authResult.licensed}")
 
-                val expressFilePB = updateExpressAuthTokenWrapper(context, expressIntegritySession, authToken, clientKey)
+                val defaultAccountName: String = if (expressIntegritySession.webViewRequestMode != 0) {
+                    RESULT_UN_AUTH
+                } else {
+                    authResult.accountName
+                }
+
+                val expressFilePB = updateExpressAuthTokenWrapper(
+                    context = context,
+                    expressIntegritySession = expressIntegritySession,
+                    authToken = authToken,
+                    clientKey = clientKey,
+                    authIdentity = deviceTokenAuthIdentity,
+                )
 
                 val tokenWrapper = expressFilePB.tokenWrapper ?: AuthTokenWrapper()
                 val tokenClientKey = tokenWrapper.clientKey ?: ClientKey()
@@ -211,8 +226,15 @@ private class ExpressIntegrityServiceImpl(private val context: Context, override
 
                 Log.d(TAG, "Sending intermediate integrity request")
 
-                val intermediateIntegrityResponse = requestIntermediateIntegrity(context, authToken, intermediateIntegrityRequest).intermediateIntegrityResponseWrapper?.intermediateIntegrityResponse
-                    ?: IntermediateIntegrityResponse()
+                val intermediateIntegrityResponse = try {
+                    requestIntermediateIntegrity(context, authToken, intermediateIntegrityRequest).intermediateIntegrityResponseWrapper?.intermediateIntegrityResponse
+                        ?: IntermediateIntegrityResponse()
+                } catch (e: ClientRequestException) {
+                    if (e.response.status.value == 401 && isAnonymousIntegrityAccount(defaultAccountName)) {
+                        DefaultAuroraAnonymousAuth.invalidateToken(context, authToken)
+                    }
+                    throw e
+                }
 
                 Log.d(TAG, "Received intermediate integrity response")
 
@@ -224,12 +246,6 @@ private class ExpressIntegrityServiceImpl(private val context: Context, override
                     } else if (error.testErrorType == TestErrorType.WARMUP) {
                         throw StandardIntegrityException(error.errorCode, "Server-specified exception")
                     } else null
-                }
-
-                val defaultAccountName: String = if (expressIntegritySession.webViewRequestMode != 0) {
-                    RESULT_UN_AUTH
-                } else {
-                    authResult.accountName
                 }
 
                 val callerKeyMd5 = clientKey.encode().md5() ?: throw StandardIntegrityException("Null callerKeyMd5")
