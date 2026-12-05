@@ -1,3 +1,4 @@
+// Modified by Cyclon in 2026: Fast-binder classification and deadline-driven high-accuracy checks.
 /*
  * SPDX-FileCopyrightText: 2023 microG Project Team
  * SPDX-License-Identifier: Apache-2.0
@@ -17,6 +18,7 @@ import android.os.Build.VERSION.SDK_INT
 import android.util.Log
 import androidx.annotation.GuardedBy
 import androidx.core.content.ContextCompat
+import androidx.core.content.getSystemService
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.lifecycleScope
@@ -24,7 +26,9 @@ import com.google.android.gms.location.*
 import com.google.android.gms.location.Granularity.*
 import com.google.android.gms.location.Priority.*
 import com.google.android.gms.location.internal.ClientIdentity
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.microg.gms.location.GranularityUtil
@@ -35,6 +39,7 @@ import org.microg.gms.utils.IntentCacheManager
 import org.microg.gms.utils.WorkSourceUtil
 import java.io.PrintWriter
 import kotlin.math.max
+import kotlin.math.min
 
 class LocationRequestManager(private val context: Context, override val lifecycle: Lifecycle, private val postProcessor: LocationPostProcessor, private val database: LocationAppsDatabase = LocationAppsDatabase(context), private val requestDetailsUpdatedCallback: () -> Unit) :
     IBinder.DeathRecipient, LifecycleOwner {
@@ -47,12 +52,14 @@ class LocationRequestManager(private val context: Context, override val lifecycl
         private set
     var intervalMillis: Long = Long.MAX_VALUE
         private set
+    var hasFastBinderRequest: Boolean = false
+        private set
     var workSource = WorkSource()
         private set
     private var grantedPermissions: List<Int> = locationPermissions.map { ContextCompat.checkSelfPermission(context, it) }
     private var permissionChanged: Boolean = false
     private var requestDetailsUpdated = false
-    private var checkingWhileHighAccuracy = false
+    private var highAccuracyCheckJob: Job? = null
 
     private val appOpsLock = Any()
     @GuardedBy("appOpsLock")
@@ -189,23 +196,39 @@ class LocationRequestManager(private val context: Context, override val lifecycl
         notifyRequestDetailsUpdated()
     }
 
-    private fun recalculateRequests() {
+    private fun recalculateRequests(fromPeriodicCheck: Boolean = false) {
         val merged = binderRequests.values + pendingIntentRequests.values
         val newGranularity = merged.maxOfOrNull { it.effectiveGranularity } ?: GRANULARITY_PERMISSION_LEVEL
         val newPriority = merged.minOfOrNull { it.effectivePriority } ?: PRIORITY_PASSIVE
         val newIntervalMillis = merged.minOfOrNull { it.intervalMillis } ?: Long.MAX_VALUE
+        val newHasFastBinder = binderRequests.values.any {
+            it.effectivePriority == PRIORITY_HIGH_ACCURACY &&
+                it.effectiveGranularity == GRANULARITY_FINE &&
+                it.intervalMillis <= LocationPowerPolicy.CONTINUOUS_GPS_THRESHOLD_MS
+        }
         val newWorkSource = WorkSource()
         for (holder in merged) {
             newWorkSource.add(holder.workSource)
         }
-        if (newPriority == PRIORITY_HIGH_ACCURACY && priority != PRIORITY_HIGH_ACCURACY) lifecycleScope.launchWhenStarted { checkWhileHighAccuracy() }
-        if (newPriority != priority || newGranularity != granularity || newIntervalMillis != intervalMillis || newWorkSource != workSource || permissionChanged) {
+        val changed = newPriority != priority || newGranularity != granularity || newIntervalMillis != intervalMillis ||
+            newHasFastBinder != hasFastBinderRequest || newWorkSource != workSource || permissionChanged
+        val hasFinite = merged.any { it.hasFiniteDuration }
+        if (changed) {
             priority = newPriority
             granularity = newGranularity
             intervalMillis = newIntervalMillis
+            hasFastBinderRequest = newHasFastBinder
             workSource = newWorkSource
             requestDetailsUpdated = true
             permissionChanged = false
+        }
+        if (priority == PRIORITY_HIGH_ACCURACY) {
+            if (!fromPeriodicCheck && (highAccuracyCheckJob?.isActive != true || (changed && hasFinite))) {
+                restartHighAccuracyCheck()
+            }
+        } else if (!fromPeriodicCheck) {
+            highAccuracyCheckJob?.cancel()
+            highAccuracyCheckJob = null
         }
     }
 
@@ -279,20 +302,28 @@ class LocationRequestManager(private val context: Context, override val lifecycl
                 }
             }
             if (pendingIntentsToRemove.isNotEmpty() || bindersToRemove.isNotEmpty() || permissionChanged) {
-                recalculateRequests()
+                recalculateRequests(fromPeriodicCheck = true)
             }
         }
         notifyRequestDetailsUpdated()
     }
 
-    private suspend fun checkWhileHighAccuracy() {
-        if (checkingWhileHighAccuracy) return
-        checkingWhileHighAccuracy = true
-        while (priority == PRIORITY_HIGH_ACCURACY) {
-            check()
-            delay(1000)
+    private suspend fun nextCheckDelayMillis(): Long = lock.withLock {
+        val merged = binderRequests.values + pendingIntentRequests.values
+        val nearestFinite = merged.filter { it.hasFiniteDuration }.minOfOrNull { it.timePendingMillis }
+        val screenOn = runCatching { context.getSystemService<PowerManager>()?.isInteractive }.getOrNull() ?: true
+        highAccuracyCheckDelayMs(screenOn, nearestFinite)
+    }
+
+    private fun restartHighAccuracyCheck() {
+        highAccuracyCheckJob?.cancel()
+        highAccuracyCheckJob = lifecycleScope.launchWhenStarted {
+            while (isActive && priority == PRIORITY_HIGH_ACCURACY) {
+                check()
+                if (priority != PRIORITY_HIGH_ACCURACY) break
+                delay(nextCheckDelayMillis())
+            }
         }
-        checkingWhileHighAccuracy = false
     }
 
     private fun notifyRequestDetailsUpdated() {
@@ -303,6 +334,8 @@ class LocationRequestManager(private val context: Context, override val lifecycl
     }
 
     fun stop() {
+        highAccuracyCheckJob?.cancel()
+        highAccuracyCheckJob = null
         binderRequests.clear()
         pendingIntentRequests.clear()
         recalculateRequests()
@@ -340,6 +373,15 @@ class LocationRequestManager(private val context: Context, override val lifecycl
             if (SDK_INT >= 29) Manifest.permission.ACCESS_BACKGROUND_LOCATION else null
         )
         const val CACHE_TYPE = 1
+        const val HIGH_ACCURACY_CHECK_SCREEN_ON_MS = 30_000L
+        const val HIGH_ACCURACY_CHECK_SCREEN_OFF_MS = 300_000L
+        const val HIGH_ACCURACY_CHECK_MIN_MS = 500L
+
+        internal fun highAccuracyCheckDelayMs(screenOn: Boolean, nearestFiniteRemainingMs: Long?): Long {
+            val base = if (screenOn) HIGH_ACCURACY_CHECK_SCREEN_ON_MS else HIGH_ACCURACY_CHECK_SCREEN_OFF_MS
+            if (nearestFiniteRemainingMs == null) return base
+            return min(base, nearestFiniteRemainingMs.coerceAtLeast(HIGH_ACCURACY_CHECK_MIN_MS))
+        }
 
         private class LocationRequestHolderParcelable(
             val clientIdentity: ClientIdentity,
@@ -418,8 +460,10 @@ class LocationRequestManager(private val context: Context, override val lifecycl
                 get() = request.intervalMillis
             val updatesPending: Int
                 get() = request.maxUpdates - updates
+            val hasFiniteDuration: Boolean
+                get() = request.durationMillis != Long.MAX_VALUE
             val timePendingMillis: Long
-                get() = request.durationMillis - (SystemClock.elapsedRealtime() - start)
+                get() = if (request.durationMillis == Long.MAX_VALUE) Long.MAX_VALUE else request.durationMillis - (SystemClock.elapsedRealtime() - start)
             var workSource: WorkSource = WorkSource(request.workSource).also { if (!clientIdentity.isSelfUser()) WorkSourceUtil.add(it, clientIdentity.uid, clientIdentity.packageName) }
                 private set
             val effectiveHighPower: Boolean

@@ -30,4 +30,30 @@ class GeofenceStateTest {
         assertTrue(step(GeofenceState(), 0f, 0, accuracy = Float.NaN).transitions.isEmpty())
         assertTrue(step(GeofenceState(), 0f, 0, accuracy = -1f).transitions.isEmpty())
     }
+    @Test fun samplingPlanUsesBalancedWhenFarOrComfortablyInsideAndHighAccuracyNearBoundary() {
+        val unknown = geofenceSamplingPlan(60_000L, null, null)
+        assertEquals(com.google.android.gms.location.Priority.PRIORITY_HIGH_ACCURACY, unknown.priority)
+        assertEquals(60_000L, unknown.intervalMs)
+
+        val far = geofenceSamplingPlan(60_000L, 800f, 15f)
+        assertEquals(com.google.android.gms.location.Priority.PRIORITY_BALANCED_POWER_ACCURACY, far.priority)
+        assertEquals(120_000L, far.intervalMs)
+
+        val inside = geofenceSamplingPlan(60_000L, 180f, 15f)
+        assertEquals(com.google.android.gms.location.Priority.PRIORITY_BALANCED_POWER_ACCURACY, inside.priority)
+        assertEquals(60_000L, inside.intervalMs)
+
+        val nearBoundary = geofenceSamplingPlan(60_000L, 40f, 15f)
+        assertEquals(com.google.android.gms.location.Priority.PRIORITY_HIGH_ACCURACY, nearBoundary.priority)
+        assertEquals(60_000L, nearBoundary.intervalMs)
+
+        val fastFence = geofenceSamplingPlan(5_000L, 100f, 2f)
+        assertEquals(com.google.android.gms.location.Priority.PRIORITY_HIGH_ACCURACY, fastFence.priority)
+        assertEquals(5_000L, fastFence.intervalMs)
+    }
+    @Test fun tickerDelaySleepsUntilNearestDeadlineOrIdleCap() {
+        assertEquals(60_000L, geofenceNextTickerDelayMs(10_000L, emptyList()))
+        assertEquals(15_000L, geofenceNextTickerDelayMs(10_000L, listOf(25_000L, 90_000L)))
+        assertEquals(1_000L, geofenceNextTickerDelayMs(10_000L, listOf(10_200L)))
+    }
 }

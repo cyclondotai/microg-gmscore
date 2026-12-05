@@ -30,7 +30,7 @@ internal class GeofenceManager(private val context: Context, private val locatio
         val initial: Int, var state: GeofenceState = GeofenceState())
     private val entries = mutableMapOf<Pair<String, String>, Entry>()
     private val bindings = mutableMapOf<String, IBinder>()
-    private val bindingIntervals = mutableMapOf<String, Long>()
+    private val bindingPlans = mutableMapOf<String, GeofenceSamplingPlan>()
     private val cache by lazy { IntentCacheManager.create<LocationManagerService, Bundle>(context, CACHE_TYPE) }
     private val ready = CompletableDeferred<Unit>()
     private val lock = Mutex()
@@ -43,11 +43,23 @@ internal class GeofenceManager(private val context: Context, private val locatio
         started = true
         cache
     }
+    private fun nextTickerDelayMs(now: Long): Long {
+        val deadlines = mutableListOf<Long>()
+        for (entry in entries.values) {
+            if (entry.fence.expirationTime != -1L) deadlines += entry.fence.expirationTime
+            if (entry.state.inside == true && !entry.state.dwelled && entry.state.dwellArmed &&
+                entry.fence.transitionTypes and 4 != 0) {
+                deadlines += entry.state.enteredAt + entry.fence.loiteringDelay.coerceAtLeast(0)
+            }
+        }
+        return geofenceNextTickerDelayMs(now, deadlines)
+    }
     private fun startTicker() {
         if (ticker?.isActive == true) return
         ticker = lifecycleScope.launchWhenStarted {
             while (isActive) {
-                delay(10_000)
+                val waitMs = lock.withLock { nextTickerDelayMs(SystemClock.elapsedRealtime()) }
+                delay(waitMs)
                 lock.withLock {
                     val now = SystemClock.elapsedRealtime()
                     val blocked = entries.values.map { it.owner }.distinctBy { it.packageName }.filterNot { permitted(it) }.map { it.packageName }.toSet()
@@ -171,17 +183,32 @@ internal class GeofenceManager(private val context: Context, private val locatio
             }
         }
     }
+    private fun samplingPlanFor(ownerPackage: String, ownerEntries: List<Entry>): GeofenceSamplingPlan {
+        val responsiveness = ownerEntries.minOf {
+            if (it.fence.notificationResponsiveness <= 0) 60_000L else it.fence.notificationResponsiveness.toLong()
+        }
+        val location = lastLocations[ownerPackage]?.takeIf {
+            val ageMs = SystemClock.elapsedRealtime() - it.elapsedRealtimeNanos / 1_000_000
+            ageMs in 0..300_000L && it.hasAccuracy()
+        }
+        if (location == null) return geofenceSamplingPlan(responsiveness, null, null)
+        val distances = FloatArray(1)
+        val minEdge = ownerEntries.minOfOrNull { entry ->
+            Location.distanceBetween(location.latitude, location.longitude, entry.fence.latitude, entry.fence.longitude, distances)
+            kotlin.math.abs(distances[0] - entry.fence.radius)
+        }
+        return geofenceSamplingPlan(responsiveness, minEdge, location.accuracy)
+    }
     private suspend fun refreshBindings() {
         if (entries.isNotEmpty()) startTicker() else { ticker?.cancel(); ticker = null }
         val owners = entries.values.map { it.owner }.distinctBy { it.packageName }
         for (name in bindings.keys.filter { name -> owners.none { it.packageName == name } }.toList()) {
-            locations.removeBinderRequest(bindings.remove(name)!!); lastLocations.remove(name); bindingIntervals.remove(name)
+            locations.removeBinderRequest(bindings.remove(name)!!); lastLocations.remove(name); bindingPlans.remove(name)
         }
         for (owner in owners) {
-            val interval = entries.values.filter { it.owner.packageName == owner.packageName }.minOf {
-                if (it.fence.notificationResponsiveness <= 0) 60_000L else it.fence.notificationResponsiveness.toLong().coerceIn(5_000, 300_000)
-            }
-            if (bindings.containsKey(owner.packageName) && bindingIntervals[owner.packageName] == interval) continue
+            val ownerEntries = entries.values.filter { it.owner.packageName == owner.packageName }
+            val plan = samplingPlanFor(owner.packageName, ownerEntries)
+            if (bindings.containsKey(owner.packageName) && bindingPlans[owner.packageName] == plan) continue
             bindings.remove(owner.packageName)?.let { locations.removeBinderRequest(it) }
             val binder = Binder()
             val callback = object : ILocationCallback.Stub() {
@@ -190,6 +217,7 @@ internal class GeofenceManager(private val context: Context, private val locatio
                     lifecycleScope.launchWhenStarted { lock.withLock {
                         lastLocations[owner.packageName] = location
                         evaluate(owner.packageName, location, SystemClock.elapsedRealtime())
+                        refreshBindings()
                     } }
                 }
                 override fun onLocationAvailability(availability: LocationAvailability?) = Unit
@@ -202,10 +230,10 @@ internal class GeofenceManager(private val context: Context, private val locatio
                 } } }
             }
             try {
-                locations.addBinderRequest(owner, binder, callback, LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, interval)
+                locations.addBinderRequest(owner, binder, callback, LocationRequest.Builder(plan.priority, plan.intervalMs)
                     .setGranularity(Granularity.GRANULARITY_FINE).setMaxUpdateAgeMillis(0).build())
                 bindings[owner.packageName] = binder
-                bindingIntervals[owner.packageName] = interval
+                bindingPlans[owner.packageName] = plan
             } catch (e: Exception) { locations.removeBinderRequest(binder); throw e }
         }
         // Registrations outlive the registering client's Binder connection. Starting the existing
