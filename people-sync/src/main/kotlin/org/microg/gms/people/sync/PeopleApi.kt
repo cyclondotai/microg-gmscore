@@ -26,6 +26,10 @@ data class Person(val resource: String, val json: JSONObject) {
         (0 until sources.length()).map { sources.getJSONObject(it) }.firstOrNull { it.optString("type") == "CONTACT" }
     }
     val etag: String get() = source?.optString("etag").orEmpty()
+    fun incompleteFields(): Set<String> = json.optJSONArray("_privateIncomplete")?.let { values ->
+        (0 until values.length()).mapNotNull { values.optString(it).takeIf(String::isNotEmpty) }.toSet()
+    } ?: emptySet()
+    fun photoUnreadable(): Boolean = json.optBoolean("_privatePhotoUnreadable", false)
     fun creationId(): String? = json.optJSONArray("clientData")?.let { values ->
         (0 until values.length()).map { values.getJSONObject(it) }
             .firstOrNull { it.optString("key") == CREATE_KEY }?.optString("value")
@@ -46,7 +50,7 @@ data class Person(val resource: String, val json: JSONObject) {
 }
 
 data class Page(val people: List<Person>, val nextPage: String?, val nextSync: String?,
-    val skipped: Int = 0, val unreadableResources: Set<String> = emptySet())
+    val skipped: Int = 0, val unreadableResources: Set<String> = emptySet(), val partialFailure: Boolean = false)
 data class HttpReply(val status: Int, val body: String, val retryAfterSeconds: Long = 0)
 fun interface HttpTransport {
     fun request(method: String, url: String, body: String?): HttpReply
@@ -57,7 +61,7 @@ class ApiException(val status: Int, val expired: Boolean = false, val retryAfter
     val definitelyRejected get() = status in listOf(400, 401, 403, 404, 409, 412, 429)
 }
 class UploadDisabled : IllegalStateException("Contact uploads are disabled")
-class UnreadableContact : IOException("Contact entry could not be read")
+class UnreadableContact(val reason: String? = null) : IOException("Contact entry could not be read")
 class UnsupportedContactEdit : Exception("Contact field contains unmapped values")
 
 interface ContactsApi {

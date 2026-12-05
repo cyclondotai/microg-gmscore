@@ -211,13 +211,14 @@ object ContactFieldMapper {
         if (spec.field in primaryFields) put("metadata", JSONObject().put("sourcePrimary", values.getAsInteger(Data.IS_PRIMARY) == 1))
     }
 
-    fun rows(person: Person): List<ContentValues> {
+    fun rows(person: Person, excludeFields: Set<String> = emptySet()): List<ContentValues> {
         val result = mutableListOf<ContentValues>()
         for (spec in specs) {
+            if (spec.field in excludeFields) continue
             val array = person.json.optJSONArray(spec.field) ?: continue
             for (i in 0 until array.length()) result.add(fromJson(spec, array.getJSONObject(i)))
         }
-        for (field in listOf("birthdays", "events")) person.json.optJSONArray(field)?.let { array ->
+        for (field in listOf("birthdays", "events")) if (field !in excludeFields) person.json.optJSONArray(field)?.let { array ->
             for (i in 0 until array.length()) array.getJSONObject(i).let { event ->
                 val date = event.optJSONObject("date") ?: return@let
                 val value = ContactDates.format(date) ?: return@let

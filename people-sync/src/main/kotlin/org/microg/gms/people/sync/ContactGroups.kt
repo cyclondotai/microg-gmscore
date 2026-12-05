@@ -66,6 +66,7 @@ data class GroupPage(val groups: List<ContactGroup>, val nextPage: String?, val 
 interface GroupsApi {
     fun listGroups(syncToken: String?, pageToken: String?): GroupPage
     fun getGroup(resource: String): ContactGroup?
+    fun isIgnoredGroup(resource: String): Boolean = false
     fun createGroup(name: String, creationId: String): ContactGroup
     fun updateGroup(group: ContactGroup, name: String): ContactGroup
     fun deleteGroup(resource: String)
@@ -88,7 +89,9 @@ interface GroupStore {
     fun acknowledgeGroup(existing: LocalGroup, remote: ContactGroup?)
 }
 
-class GroupsSync(private val api: GroupsApi, private val store: GroupStore, private val mode: () -> SyncMode) {
+class GroupsSync(private val api: GroupsApi, private val store: GroupStore,
+    private val diagnostics: SyncDiagnostics?, private val mode: () -> SyncMode) {
+    constructor(api: GroupsApi, store: GroupStore, mode: () -> SyncMode) : this(api, store, null, mode)
     private data class Snapshot(val groups: List<ContactGroup>, val token: String, val full: Boolean,
         val skipped: Int, val unreadable: Set<String>)
     private fun read(token: String?): Snapshot {
@@ -99,7 +102,17 @@ class GroupsSync(private val api: GroupsApi, private val store: GroupStore, priv
             val result = api.listGroups(token, page)
             skipped += result.skipped; unreadable.addAll(result.unreadable)
             for (group in result.groups) {
-                check(groups.put(group.resource, group) == null) { "Duplicate group identifier" }
+                if (group.resource in unreadable) continue
+                val existing = groups[group.resource]
+                if (existing != null) {
+                    if (canonical(existing.json) == canonical(group.json)) continue
+                    groups.remove(group.resource)
+                    unreadable.add(group.resource)
+                    skipped++
+                    diagnostics?.recordSkip("group_duplicate_conflict")
+                    continue
+                }
+                groups[group.resource] = group
                 check(groups.size <= 100_000) { "Too many groups" }
             }
             page = result.nextPage
@@ -135,12 +148,12 @@ class GroupsSync(private val api: GroupsApi, private val store: GroupStore, priv
                 if (current == null || current.deleted) { if (existing != null) removals.add(existing) }
                 else { store.applyGroup(current, existing); downloaded++ }
             }
-        } catch (error: UnreadableContact) { skipped++ }
+        } catch (error: UnreadableContact) { skipped++; diagnostics?.recordSkip(error.reason ?: "group_pull_unreadable") }
         if (snapshot.full && skipped == 0) for (existing in local) try {
             if (existing.resource == null || snapshot.groups.any { it.resource == existing.resource } || existing.dirty || existing.pending != null) continue
             val current = api.getGroup(existing.resource)
             if (current == null || current.deleted) removals.add(existing) else store.applyGroup(current, existing)
-        } catch (error: UnreadableContact) { skipped++ }
+        } catch (error: UnreadableContact) { skipped++; diagnostics?.recordSkip(error.reason ?: "group_absence_unreadable") }
         if (skipped == 0) for (existing in removals) try { store.removeGroup(existing) }
         catch (error: GroupInUse) { conflicts++ }
         for (existing in store.groups().filter { it.dirty || it.pending != null }) try {
@@ -198,7 +211,7 @@ class GroupsSync(private val api: GroupsApi, private val store: GroupStore, priv
                 if (error.status in listOf(400, 409, 412)) { conflicts++; continue }
                 throw error
             }
-        } catch (error: UnreadableContact) { skipped++ }
+        } catch (error: UnreadableContact) { skipped++; diagnostics?.recordSkip(error.reason ?: "group_upload_unreadable") }
         catch (error: GroupInUse) { conflicts++ }
         if (skipped == 0 && conflicts == 0 && uncertain == 0 && mode() != SyncMode.OFF) store.groupCheckpoint(snapshot.token)
         return SyncReport(downloaded, uploaded, conflicts, uncertain, skipped)

@@ -25,9 +25,50 @@ object ContactDates {
             else String.format(Locale.ROOT, "%04d-%02d-%02d", year, month, day)
     }
     fun parse(text: String): JSONObject? {
-        if (!text.matches(Regex("(?:[0-9]{4}|-)-[0-9]{2}-[0-9]{2}"))) return null
-        val parts = if (text.startsWith("--")) listOf("0") + text.drop(2).split('-') else text.split('-')
+        val normalized = when {
+            text.matches(Regex("(?:[0-9]{4}|-)-[0-9]{2}-[0-9]{2}")) -> text
+            text.matches(Regex("[0-9]{2}/[0-9]{2}")) -> "--${text.replace('/', '-')}"
+            else -> return null
+        }
+        val parts = if (normalized.startsWith("--")) listOf("0") + normalized.drop(2).split('-') else normalized.split('-')
         val date = JSONObject().put("year", parts[0].toInt()).put("month", parts[1].toInt()).put("day", parts[2].toInt())
         return date.takeIf { format(it) != null }
+    }
+    /** Converts a Google People API UTC epoch-millisecond date (yearless = proleptic year 0 / BC 1, 0 = unset). */
+    fun fromEpochMillis(millis: Long): JSONObject? {
+        if (millis == 0L) return null
+        val calendar = GregorianCalendar(TimeZone.getTimeZone("UTC"), Locale.ROOT).apply {
+            gregorianChange = Date(Long.MIN_VALUE)
+            timeInMillis = millis
+        }
+        val year = if (calendar.get(GregorianCalendar.ERA) == GregorianCalendar.BC) 0
+        else calendar.get(GregorianCalendar.YEAR)
+        val date = JSONObject().apply {
+            if (year > 0) put("year", year)
+            put("month", calendar.get(GregorianCalendar.MONTH) + 1)
+            put("day", calendar.get(GregorianCalendar.DAY_OF_MONTH))
+        }
+        return date.takeIf { format(it) != null }
+    }
+    /** Converts a validated date to Google People API UTC epoch-millisecond format (yearless = BC 1, 1970-01-01 = 1L). */
+    fun toEpochMillis(date: JSONObject): Long? {
+        if (format(date) == null) return null
+        val year = date.optInt("year")
+        val month = date.optInt("month")
+        val day = date.optInt("day")
+        val calendar = GregorianCalendar(TimeZone.getTimeZone("UTC"), Locale.ROOT).apply {
+            gregorianChange = Date(Long.MIN_VALUE)
+            isLenient = false
+            clear()
+            if (year == 0) {
+                set(GregorianCalendar.ERA, GregorianCalendar.BC)
+                set(1, month - 1, day, 0, 0, 0)
+            } else {
+                set(year, month - 1, day, 0, 0, 0)
+            }
+            set(GregorianCalendar.MILLISECOND, 0)
+        }
+        val millis = calendar.timeInMillis
+        return if (millis == 0L) 1L else millis
     }
 }

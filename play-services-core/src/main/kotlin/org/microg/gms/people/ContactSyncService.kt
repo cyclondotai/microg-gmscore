@@ -59,6 +59,8 @@ class ContactSyncService : Service() {
                 if (prefs.blockedClientContext == privatePeopleContext.binding) { prefs.status = "needs_update"; return }
                 val started = SystemClock.elapsedRealtime()
                 var usedToken: String? = null
+                var stage = "prepare"
+                val diagnostics = SyncDiagnostics()
                 try {
                     if (LocalUploadSync.isLocalUpload(extras) && !localUploadDue(account, provider, result, prefs)) return
                     val mode = prefs.mode
@@ -81,7 +83,7 @@ class ContactSyncService : Service() {
                         if (result.moved > 0) Log.i("GmsContactSync", "stage=device_contacts moved=${result.moved}")
                     }
                     // Uploads pause after a phone transfer until the owner resumes them (Android Switch).
-                    val api = privateContactsApi(token, canCreate = { prefs.uploadNewContacts }) {
+                    val api = privateContactsApi(token, canCreate = { prefs.uploadNewContacts }, diagnostics = diagnostics) {
                         currentMode() == SyncMode.TWO_WAY && !ContactMigrationPrivacy(this@ContactSyncService).held
                     }
                     // Establish private ownership floors before adopting any new
@@ -91,41 +93,52 @@ class ContactSyncService : Service() {
                     val groupFloor = provider.query(android.provider.ContactsContract.Groups.CONTENT_URI,
                         arrayOf(android.provider.ContactsContract.Groups._ID), null, null, "_id DESC")!!.use { if (it.moveToFirst()) it.getLong(0) else 0L }
                     prefs.initializePrivateFloors(contactFloor, groupFloor)
+                    stage = "groups"
                     val groupsStarted = SystemClock.elapsedRealtime()
                     val groups = AndroidGroupStore(provider, account, prefs, PrivatePeopleApi.OWNER, privatePeopleContext.binding, deferCheckpoint = true)
                     groups.initialize()
-                    val groupReport = GroupsSync(api, groups, currentMode).sync()
+                    val groupReport = GroupsSync(api, groups, diagnostics, currentMode).sync()
+                    stage = "contacts"
                     val contactsStarted = SystemClock.elapsedRealtime()
                     val store = AndroidContactStore(provider, account, prefs, groups, api, PrivatePeopleApi.OWNER, privatePeopleContext.binding, deferCheckpoint = true)
                     store.configureMode()
                     store.clearUnchangedDirty().takeIf { it > 0 }?.let { Log.i("GmsContactSync", "stage=clear_unchanged_dirty cleared=$it") }
-                    val contactReport = ContactsSync(api, store, currentMode).sync()
+                    val contactReport = ContactsSync(api, store, diagnostics, currentMode).sync()
+                    stage = "photos"
                     val photosStarted = SystemClock.elapsedRealtime()
                     val photoReport = if (groupReport.skipped > 0 || contactReport.skipped > 0) SyncReport(0, 0, 0, 0)
-                        else PhotosSync(api, api, store, mode = currentMode).sync()
+                        else PhotosSync(api, api, store, diagnostics = diagnostics, mode = currentMode).sync()
                     val report = groupReport + contactReport + photoReport
                     val finished = SystemClock.elapsedRealtime()
                     // Counts and durations only, never contact data.
                     Log.i(TAG, "stage=timings prepareMs=${groupsStarted - started} groupsMs=${contactsStarted - groupsStarted} " +
                         "contactsMs=${photosStarted - contactsStarted} photosMs=${finished - photosStarted} totalMs=${finished - started} " +
                         "downloaded=${report.downloaded} uploaded=${report.uploaded} conflicts=${report.conflicts} " +
-                        "uncertain=${report.uncertain} skipped=${report.skipped} unverifiedImports=${report.unverifiedImports}")
+                        "uncertain=${report.uncertain} skipped=${report.skipped} unverifiedImports=${report.unverifiedImports}" +
+                        if (report.partialFailure) " partialFailure=true" else "")
+                    if (diagnostics.hasFindings()) Log.w(TAG, "stage=diagnostics ${diagnostics.format()}")
                     result.stats.numEntries += report.downloaded
                     result.stats.numUpdates += report.uploaded
                     result.stats.numParseExceptions += report.skipped
                     result.stats.numConflictDetectedExceptions += report.conflicts + report.uncertain
+                    if (report.partialFailure && report.skipped == 0 && report.conflicts == 0 && report.uncertain == 0) {
+                        result.stats.numIoExceptions++
+                    }
                     prefs.status = when {
-                        report.skipped > 0 -> "partial"
+                        report.skipped > 0 || report.partialFailure -> "partial"
                         report.uncertain > 0 -> "uncertain"
                         report.conflicts > 0 -> "conflict"
                         report.unverifiedImports > 0 -> "import_review"
                         else -> "success"
                     }
-                    if (report.conflicts == 0 && report.uncertain == 0 && report.skipped == 0 && currentMode() != SyncMode.OFF) {
+                    if (report.skipped > 0 || report.partialFailure) prefs.diagnostic = diagnostics.summary("partial")
+                    stage = "commit"
+                    if (report.conflicts == 0 && report.uncertain == 0 && report.skipped == 0 && !report.partialFailure && currentMode() != SyncMode.OFF) {
                         // The metadata/group cursors must not pass pending photos
                         // or any write/reconciliation failure in this pass.
                         store.commitCheckpoint(); groups.commitCheckpoint()
                         prefs.lastSuccess = System.currentTimeMillis()
+                        prefs.diagnostic = ""
                     }
                     // CYC-2304: Android drops a LOCAL upload request that arrives while this LOCAL pass is still
                     // active (SyncManager duplicate active-job deduplication). Re-check once before returning so an
@@ -161,8 +174,9 @@ class ContactSyncService : Service() {
                     Log.w(TAG, "Contacts transport interrupted")
                 } catch (e: Exception) {
                     prefs.status = "local"
+                    prefs.diagnostic = "stage=$stage failure=${e.javaClass.simpleName}"
                     result.stats.numParseExceptions++
-                    Log.w(TAG, "Contacts sync stopped (${e.javaClass.simpleName})")
+                    Log.w(TAG, "Contacts sync stopped stage=$stage (${e.javaClass.simpleName})")
                 }
             }
         }
@@ -225,14 +239,15 @@ class ContactSyncService : Service() {
                 }
             }
         }
-        fun privateContactsApi(token: String, canCreate: () -> Boolean = { true }, canUpload: () -> Boolean = { false }): PrivatePeopleApi = http().let {
+        fun privateContactsApi(token: String, canCreate: () -> Boolean = { true },
+            diagnostics: SyncDiagnostics? = null, canUpload: () -> Boolean = { false }): PrivatePeopleApi = http().let {
             val base = transport(it, token, PrivatePeopleApi.ORIGIN)
             // New/imported contacts upload only with the account's upload choice (developer fixture control).
             val gated = HttpTransport { method, url, body ->
                 if (method == "POST" && url.substringBefore('?').endsWith("people/bulkInsertContacts") && !canCreate()) throw UploadDisabled()
                 base.request(method, url, body)
             }
-            PrivatePeopleApi(gated, privatePeopleContext, canUpload, "${android.os.Build.MANUFACTURER} - ${android.os.Build.MODEL}")
+            PrivatePeopleApi(gated, privatePeopleContext, canUpload, "${android.os.Build.MANUFACTURER} - ${android.os.Build.MODEL}", diagnostics)
         }
         // Retained for an eventual separately registered public OAuth client.
         // Production account sync and activation never call this factory.
