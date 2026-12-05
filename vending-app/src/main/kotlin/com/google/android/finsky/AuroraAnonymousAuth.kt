@@ -436,27 +436,33 @@ internal object DefaultAuroraAnonymousAuth {
                 }
 
                 override fun onResponse(call: Call, response: Response) {
-                    val result = response.use { resp ->
-                        when {
-                            resp.code == 429 ->
-                                DispenserFetchResult.RateLimited(parseRetryAfterMs(resp.header("Retry-After")))
-                            !resp.isSuccessful -> {
-                                Log.w(TAG, "Direct anonymous dispenser returned HTTP ${resp.code}")
-                                DispenserFetchResult.Failure
-                            }
-                            else -> {
-                                val body = resp.body?.string().orEmpty()
-                                val authData = parseDispenserAuthJson(body)
-                                if (authData != null) {
-                                    DispenserFetchResult.Success(authData)
-                                } else {
-                                    Log.w(TAG, "Direct anonymous dispenser returned unusable payload")
+                    try {
+                        val result = response.use { resp ->
+                            when {
+                                resp.code == 429 ->
+                                    DispenserFetchResult.RateLimited(parseRetryAfterMs(resp.header("Retry-After")))
+                                !resp.isSuccessful -> {
+                                    Log.w(TAG, "Direct anonymous dispenser returned HTTP ${resp.code}")
                                     DispenserFetchResult.Failure
+                                }
+                                else -> {
+                                    val body = resp.body?.string().orEmpty()
+                                    val authData = parseDispenserAuthJson(body)
+                                    if (authData != null) {
+                                        DispenserFetchResult.Success(authData)
+                                    } else {
+                                        Log.w(TAG, "Direct anonymous dispenser returned unusable payload")
+                                        DispenserFetchResult.Failure
+                                    }
                                 }
                             }
                         }
+                        if (cont.isActive) cont.resume(result)
+                    } catch (e: IOException) {
+                        if (cont.isActive) cont.resumeWithException(e)
+                    } catch (e: Throwable) {
+                        if (cont.isActive) cont.resume(DispenserFetchResult.Failure)
                     }
-                    if (cont.isActive) cont.resume(result)
                 }
             })
         }

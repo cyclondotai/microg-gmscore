@@ -468,9 +468,10 @@ suspend fun updateExpressAuthTokenWrapper(
     clientKey: ClientKey,
     authIdentity: String = "",
 ) = withContext(Dispatchers.IO) {
-    val current = expressFileMutex.withLock { getExpressFilePB(context) }
     val prefs = context.getSharedPreferences(PLAY_INTEGRITY_LICENSE_CACHE_PREFS, Context.MODE_PRIVATE)
-    val lastMintedIdentity = prefs.getString(PLAY_INTEGRITY_DEVICE_TOKEN_IDENTITY_KEY, null)
+    val (current, lastMintedIdentity) = expressFileMutex.withLock {
+        getExpressFilePB(context) to prefs.getString(PLAY_INTEGRITY_DEVICE_TOKEN_IDENTITY_KEY, null)
+    }
 
     val createTimeSeconds = current.tokenWrapper?.deviceIntegrityWrapper?.creationTime?.seconds ?: 0
     val lastManualSoftRefreshTime = current.tokenWrapper?.lastManualSoftRefreshTime?.seconds ?: 0
@@ -484,20 +485,16 @@ suspend fun updateExpressAuthTokenWrapper(
         checkPeriodSeconds = DEVICE_INTEGRITY_SOFT_EXPIRATION_CHECK_PERIOD,
         hasToken = (current.tokenWrapper?.deviceIntegrityWrapper?.deviceIntegrityToken?.size ?: 0) > 0,
     )
-    val refreshedTokenWrapper = if (needsRefresh) {
-        regenerateToken(context, authToken, expressIntegritySession.packageName, clientKey)
-    } else {
-        null
+    if (!needsRefresh) {
+        return@withContext current
     }
+    val refreshedTokenWrapper = regenerateToken(context, authToken, expressIntegritySession.packageName, clientKey)
 
     expressFileMutex.withLock {
-        var expressFilePB = getExpressFilePB(context)
-        if (refreshedTokenWrapper != null) {
-            expressFilePB = expressFilePB.newBuilder().tokenWrapper(refreshedTokenWrapper).build()
-            if ((refreshedTokenWrapper.deviceIntegrityWrapper?.deviceIntegrityToken?.size ?: 0) > 0) {
-                prefs.edit {
-                    putString(PLAY_INTEGRITY_DEVICE_TOKEN_IDENTITY_KEY, authIdentity)
-                }
+        val expressFilePB = getExpressFilePB(context).newBuilder().tokenWrapper(refreshedTokenWrapper).build()
+        if ((refreshedTokenWrapper.deviceIntegrityWrapper?.deviceIntegrityToken?.size ?: 0) > 0) {
+            prefs.edit {
+                putString(PLAY_INTEGRITY_DEVICE_TOKEN_IDENTITY_KEY, authIdentity)
             }
         }
         FileOutputStream(context.getProtoFile()).use { output -> ExpressFilePB.ADAPTER.encode(output, expressFilePB) }
