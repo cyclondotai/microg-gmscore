@@ -419,7 +419,7 @@ class LocationManager(private val context: Context, override val lifecycle: Life
                     networkRequestedIntervalMs = requestedNetworkInterval,
                     hasFastBinderRequest = requestManager.hasFastBinderRequest,
                     hasOneShotRequest = requestManager.hasOneShotRequest,
-                    oneShotDurationMs = requestManager.oneShotDurationMillis,
+                    oneShotDeadlineElapsedMs = requestManager.oneShotDeadlineElapsedMs,
                     oneShotMaxUpdateAgeMs = requestManager.oneShotMaxUpdateAgeMillis,
                     deviceOrientationActive = deviceOrientationManager.isActive,
                     screenOn = screenOn,
@@ -453,10 +453,10 @@ class LocationManager(private val context: Context, override val lifecycle: Life
                     currentGpsDurationDeadlineMs!! <= now -> true
                     // Tighten promptly if policy switched to a shorter bounded window.
                     desiredDeadlineMs < currentGpsDurationDeadlineMs!! - 2_000L -> true
-                    // Extend a rolling continuous watchdog only when the registered deadline is
-                    // approaching (<15s left) rather than churning on every 1 Hz GPS fix.
+                    // Extend a rolling continuous watchdog when the registered deadline is
+                    // approaching (<15s + interval left) rather than churning on every 1 Hz fix.
                     desiredDeadlineMs > currentGpsDurationDeadlineMs!! + 5_000L &&
-                        currentGpsDurationDeadlineMs!! - now <= 15_000L -> true
+                        currentGpsDurationDeadlineMs!! - now <= 15_000L + gpsInterval -> true
                     else -> false
                 }
                 val gpsChanged = gpsInterval != currentGpsInterval ||

@@ -277,14 +277,14 @@ class LocationPowerPolicyTest {
         policy.evaluate(160_000L, bg)
         assertEquals(GpsMode.STATIONARY_PAUSED, policy.evaluate(180_000L, bg).mode)
 
-        // Default getCurrentLocation (durationMillis=Long.MAX_VALUE, maxUpdateAgeMs=0) arrives while
+        // Default getCurrentLocation (oneShotDeadlineElapsedMs=Long.MAX_VALUE, maxUpdateAgeMs=0) arrives while
         // stationary with a 10s-old Wi-Fi fix: must NOT be suppressed by cached Wi-Fi and must acquire GPS!
         val defaultOneShot = Demand(
             gpsRequestedIntervalMs = 1_000L,
             networkRequestedIntervalMs = 10_000L,
             hasFastBinderRequest = false,
             hasOneShotRequest = true,
-            oneShotDurationMs = Long.MAX_VALUE,
+            oneShotDeadlineElapsedMs = Long.MAX_VALUE,
             oneShotMaxUpdateAgeMs = 0L,
             deviceOrientationActive = false,
             screenOn = false,
@@ -296,7 +296,7 @@ class LocationPowerPolicyTest {
 
         // Fresh policy: a short 5s one-shot expiring must NOT increment indoorFailures or disrupt coexisting nav!
         val policy2 = LocationPowerPolicy()
-        val shortOneShot = defaultOneShot.copy(oneShotDurationMs = 5_000L)
+        val shortOneShot = defaultOneShot.copy(oneShotDeadlineElapsedMs = 15_000L)
         assertEquals(GpsMode.DUTY_ACQUIRE, policy2.evaluate(10_000L, shortOneShot).mode)
         policy2.evaluate(15_000L, shortOneShot)
         assertEquals(0, policy2.indoorFailures)
@@ -305,6 +305,99 @@ class LocationPowerPolicyTest {
         // Coexisting screen-off navigation + one-shot keeps navigation in CONTINUOUS.
         val navPlusOneShot = shortOneShot.copy(hasFastBinderRequest = true)
         assertEquals(GpsMode.CONTINUOUS, policy2.evaluate(20_000L, navPlusOneShot).mode)
+
+        // Screen-on standalone one-shot stays bounded in DUTY_ACQUIRE, not unbounded CONTINUOUS.
+        val policy3 = LocationPowerPolicy()
+        val screenOnOneShot = defaultOneShot.copy(screenOn = true, oneShotDeadlineElapsedMs = 40_000L)
+        val fgPlan = policy3.evaluate(10_000L, screenOnOneShot)
+        assertEquals(GpsMode.DUTY_ACQUIRE, fgPlan.mode)
+        assertEquals(30_000L, fgPlan.gpsDurationLimitMs)
+    }
+
+    @Test
+    fun serialCancelledShortOneShotsCannotDefeatIndoorBackoffAndAbsoluteDeadlineDoesNotDoubleShrink() {
+        val policy = LocationPowerPolicy()
+        val none = Demand(Long.MAX_VALUE, Long.MAX_VALUE, hasFastBinderRequest = false, deviceOrientationActive = false, screenOn = false, deviceIdle = false)
+
+        // 10 serial 5s one-shots cancelled right before expiry with 1s gaps -> must hit 45s cumulative indoor cap!
+        var t = 10_000L
+        var tripped = false
+        for (i in 0 until 12) {
+            val shot = Demand(
+                gpsRequestedIntervalMs = 1_000L,
+                networkRequestedIntervalMs = 10_000L,
+                hasFastBinderRequest = false,
+                hasOneShotRequest = true,
+                oneShotDeadlineElapsedMs = t + 5_000L,
+                oneShotMaxUpdateAgeMs = 0L,
+                deviceOrientationActive = false,
+                screenOn = false,
+                deviceIdle = false,
+            )
+            val startPlan = policy.evaluate(t, shot)
+            if (startPlan.mode != GpsMode.DUTY_ACQUIRE) {
+                tripped = true
+                break
+            }
+            t += 4_500L
+            val midPlan = policy.evaluate(t, shot)
+            if (midPlan.mode != GpsMode.DUTY_ACQUIRE) {
+                tripped = true
+                break
+            }
+            t += 500L
+            policy.evaluate(t, none)
+            t += 1_000L
+        }
+        assertTrue("serial cancelled 5s one-shots must trip indoor backoff", tripped)
+        assertTrue(policy.indoorFailures >= 1)
+
+        // Absolute deadline: mid-window re-evaluation at t=12s on a 30s one-shot keeps full 18s remaining (not shrunk twice).
+        val policy2 = LocationPowerPolicy()
+        val thirtySecShot = Demand(
+            gpsRequestedIntervalMs = 1_000L,
+            networkRequestedIntervalMs = 10_000L,
+            hasFastBinderRequest = false,
+            hasOneShotRequest = true,
+            oneShotDeadlineElapsedMs = 40_000L,
+            oneShotMaxUpdateAgeMs = 0L,
+            deviceOrientationActive = false,
+            screenOn = false,
+            deviceIdle = false,
+        )
+        assertEquals(30_000L, policy2.evaluate(10_000L, thirtySecShot).gpsDurationLimitMs)
+        assertEquals(18_000L, policy2.evaluate(22_000L, thirtySecShot).gpsDurationLimitMs)
+        assertEquals(1_000L, policy2.evaluate(39_000L, thirtySecShot).gpsDurationLimitMs)
+    }
+
+    @Test
+    fun slowIndoorRequestRespectsIntervalUnderMotionAndWatchdogTripsAt45sNot90s() {
+        // 600s indoor request with frequent hardware motion must not retry every 120s.
+        val policy = LocationPowerPolicy()
+        val slow10m = Demand(600_000L, 600_000L, hasFastBinderRequest = false, deviceOrientationActive = false, screenOn = false, deviceIdle = false)
+        assertEquals(GpsMode.DUTY_ACQUIRE, policy.evaluate(10_000L, slow10m).mode)
+        assertEquals(GpsMode.DUTY_SLEEP, policy.evaluate(40_000L, slow10m).mode)
+        policy.onSignificantMotion(170_000L)
+        val afterMotion = policy.evaluate(170_000L, slow10m)
+        assertEquals(GpsMode.DUTY_SLEEP, afterMotion.mode)
+        assertEquals(Long.MAX_VALUE, afterMotion.gpsIntervalMs)
+        // Must wait until lastFailed (40s) + 600s = 640s -> remaining 470s.
+        assertEquals(470_000L, afterMotion.nextEvaluationDelayMs)
+
+        // Screen-off continuous watchdog trips at 45s after last good fix (not 90s), and a trailing >50m fix
+        // does not erase lastGoodGpsFix.
+        val policy2 = LocationPowerPolicy()
+        val nav = Demand(1_000L, 10_000L, hasFastBinderRequest = true, deviceOrientationActive = false, screenOn = false, deviceIdle = false)
+        assertEquals(GpsMode.CONTINUOUS, policy2.evaluate(10_000L, nav).mode)
+        policy2.onGpsFix(FixSample(20_000L, 6f, sfHome.first, sfHome.second), 20_000L, 1_000L, screenOn = false)
+        assertEquals(GpsMode.CONTINUOUS, policy2.evaluate(20_000L, nav).mode)
+        // Trailing 120m fix at t=30s must not erase the good fix at t=20s.
+        policy2.onGpsFix(FixSample(30_000L, 120f, sfHome.first, sfHome.second), 30_000L, 1_000L, screenOn = false)
+        assertEquals(GpsMode.CONTINUOUS, policy2.evaluate(30_000L, nav).mode)
+        // Exactly 45s after the last good fix (t=65s): must trip immediately, not wait until t=110s!
+        val tripped = policy2.evaluate(65_000L, nav)
+        assertEquals(GpsMode.DUTY_SLEEP, tripped.mode)
+        assertEquals(1, policy2.indoorFailures)
     }
 
     @Test

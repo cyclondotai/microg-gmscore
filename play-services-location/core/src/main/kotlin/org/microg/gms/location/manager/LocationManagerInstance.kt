@@ -182,16 +182,19 @@ class LocationManagerInstance(
                         scope.cancel()
                     }
                 }
+                // Cap unbounded CurrentLocationRequest durations at Google Play Services' ~30s internal limit
+                // so a caller with default durationMillis=Long.MAX_VALUE never holds GPS or hangs indefinitely.
+                val effectiveDurationMs = minOf(request.durationMillis, LocationPowerPolicy.ONE_SHOT_MAX_WINDOW_MS)
                 val currentLocationRequest = LocationRequest.Builder(request.priority, 1000)
                     .setGranularity(request.granularity)
                     .setMaxUpdateAgeMillis(request.maxUpdateAgeMillis)
-                    .setDurationMillis(request.durationMillis)
+                    .setDurationMillis(effectiveDurationMs)
                     .setMaxUpdates(1)
                     .setPriority(request.priority)
                     .setWorkSource(request.workSource)
                     .setThrottleBehavior(request.throttleBehavior)
                     .build()
-                awaitCurrentLocationDeadline(request.durationMillis, { complete(Status.SUCCESS, null) }) {
+                awaitCurrentLocationDeadline(effectiveDurationMs, { complete(Status.SUCCESS, null) }) {
                     locationManager.addBinderRequest(
                         clientIdentity,
                         binderIdentity,

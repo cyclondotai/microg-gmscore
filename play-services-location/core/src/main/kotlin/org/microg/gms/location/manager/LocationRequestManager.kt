@@ -56,7 +56,7 @@ class LocationRequestManager(private val context: Context, override val lifecycl
         private set
     var hasOneShotRequest: Boolean = false
         private set
-    var oneShotDurationMillis: Long = Long.MAX_VALUE
+    var oneShotDeadlineElapsedMs: Long = Long.MAX_VALUE
         private set
     var oneShotMaxUpdateAgeMillis: Long = Long.MAX_VALUE
         private set
@@ -230,6 +230,7 @@ class LocationRequestManager(private val context: Context, override val lifecycl
         val newIntervalMillis = merged.minOfOrNull { it.intervalMillis } ?: Long.MAX_VALUE
         val newHasFastBinder = binderRequests.values.any {
             !it.isOneShot &&
+                !it.clientIdentity.isSelfProcess() &&
                 it.effectivePriority == PRIORITY_HIGH_ACCURACY &&
                 it.effectiveGranularity == GRANULARITY_FINE &&
                 it.intervalMillis <= LocationPowerPolicy.CONTINUOUS_GPS_THRESHOLD_MS
@@ -240,20 +241,18 @@ class LocationRequestManager(private val context: Context, override val lifecycl
                 it.isOneShot
         }
         val newHasOneShot = oneShots.isNotEmpty()
-        val newOneShotDuration = oneShots.minOfOrNull {
-            if (it.hasFiniteDuration) it.timePendingMillis.coerceAtLeast(1_000L) else Long.MAX_VALUE
-        } ?: Long.MAX_VALUE
+        val newOneShotDeadline = oneShots.minOfOrNull { it.deadlineElapsedMs } ?: Long.MAX_VALUE
         val newOneShotMaxUpdateAge = oneShots.minOfOrNull { it.maxUpdateAgeMillis } ?: Long.MAX_VALUE
         val newWorkSource = WorkSource()
         val newGpsWorkSource = WorkSource()
         val newNetworkWorkSource = WorkSource()
         for (holder in merged) {
-            newWorkSource.add(holder.workSource)
+            safeAddWorkSource(newWorkSource, holder.workSource, holder.clientIdentity)
             if (holder.effectivePriority == PRIORITY_HIGH_ACCURACY && holder.effectiveGranularity == GRANULARITY_FINE) {
-                newGpsWorkSource.add(holder.workSource)
+                safeAddWorkSource(newGpsWorkSource, holder.workSource, holder.clientIdentity)
             }
             if (holder.effectivePriority < PRIORITY_PASSIVE) {
-                newNetworkWorkSource.add(holder.workSource)
+                safeAddWorkSource(newNetworkWorkSource, holder.workSource, holder.clientIdentity)
             }
         }
         val newNearestDeadline = merged.filter { it.hasFiniteDuration }.minOfOrNull { it.deadlineElapsedMs } ?: Long.MAX_VALUE
@@ -261,7 +260,7 @@ class LocationRequestManager(private val context: Context, override val lifecycl
         nearestFiniteDeadlineMs = newNearestDeadline
         val changed = newPriority != priority || newGranularity != granularity || newIntervalMillis != intervalMillis ||
             newHasFastBinder != hasFastBinderRequest || newHasOneShot != hasOneShotRequest ||
-            newOneShotDuration != oneShotDurationMillis || newOneShotMaxUpdateAge != oneShotMaxUpdateAgeMillis ||
+            newOneShotDeadline != oneShotDeadlineElapsedMs || newOneShotMaxUpdateAge != oneShotMaxUpdateAgeMillis ||
             newWorkSource != workSource || newGpsWorkSource != gpsWorkSource || newNetworkWorkSource != networkWorkSource ||
             permissionChanged
         if (changed) {
@@ -270,7 +269,7 @@ class LocationRequestManager(private val context: Context, override val lifecycl
             intervalMillis = newIntervalMillis
             hasFastBinderRequest = newHasFastBinder
             hasOneShotRequest = newHasOneShot
-            oneShotDurationMillis = newOneShotDuration
+            oneShotDeadlineElapsedMs = newOneShotDeadline
             oneShotMaxUpdateAgeMillis = newOneShotMaxUpdateAge
             workSource = newWorkSource
             gpsWorkSource = newGpsWorkSource
@@ -448,6 +447,15 @@ class LocationRequestManager(private val context: Context, override val lifecycl
                 WorkSourceUtil.add(ws, clientIdentity.uid, clientIdentity.packageName)
             }
             return ws
+        }
+
+        private fun safeAddWorkSource(target: WorkSource, source: WorkSource, clientIdentity: ClientIdentity) {
+            // Android throws IllegalArgumentException when merging UID-only and named WorkSource entries.
+            runCatching { target.add(source) }.onFailure {
+                if (!clientIdentity.isSelfUser()) {
+                    runCatching { WorkSourceUtil.add(target, clientIdentity.uid, clientIdentity.packageName) }
+                }
+            }
         }
 
         internal fun highAccuracyCheckDelayMs(screenOn: Boolean, nearestFiniteRemainingMs: Long?): Long {
