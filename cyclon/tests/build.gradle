@@ -10,12 +10,12 @@ apply from: file('../version.gradle')
 tasks.register('testVersionAllocation') {
     doLast {
         def release = new JsonSlurper().parse(file('../version.json'))
-        def allocated = cyclonValidateVersion(release, 40226)
+        def allocated = cyclonValidateVersion(release, 52225)
         // The immutable published pair must never be reused, even while the
         // phone still runs the older installed pair. Source checks do not
         // establish signing, installation or device acceptance.
         def baselines = [
-            published: [gmsVersionCode: 254132112, vendingVersionCode: 84022712],
+            published: [gmsVersionCode: 264531138, vendingVersionCode: 84022738],
             installed: [gmsVersionCode: 254132096, vendingVersionCode: 84022699]
         ]
         def assertUpgradeFrom = { Map candidate, Map baseline, String label ->
@@ -44,8 +44,10 @@ tasks.register('testVersionAllocation') {
         // Chrome 158 ships the Play services client library 26.43.80 (264380000) and asks for a Play services
         // update below it (CYC-3296). Cloud Messaging service 457 (26.12+) is served by CloudMessagingService.
         assert allocated.gmsCode >= 264380
-        // First delivery after the exhausted FakeStore block is valid; neither
-        // its compatibility version nor the reported GMS API version must rise.
+        // Play Age Signals SDK 0.0.4 checks com.android.vending versionCode >= 85222500 (52.2.25) before binding
+        // AgeSignalsService; below it, apps such as Chase Mobile fail with PLAY_STORE_VERSION_OUTDATED (-6) (CYC-4005).
+        assert allocated.vendingVersionCode >= 85222500
+        // Legacy 40.2.26 exhausted-block width remains valid if validated against 40226.
         assert cyclonValidateVersion(release + [vendingVersionCode: 84022700], 40226).vendingVersionCode == 84022700
         [
             [format: 1],
@@ -53,19 +55,20 @@ tasks.register('testVersionAllocation') {
             [reportedGmsVersion: '25.20.32'],
             [gmsVersionCode: 252432076],
             [gmsVersionCode: (allocated.gmsCode * 1000 + 1000)],
-            [vendingVersionCode: 84022634],
-            [vendingVersionCode: 84022800],
+            [vendingVersionCode: 84022738],
+            [vendingVersionCode: 85222536],
+            [vendingVersionCode: 85222600],
             [gmsVersionCode: "${allocated.gmsVersionCode}"],
             [upstreamTag: 'v0.3.17']
         ].each { change ->
             try {
-                cyclonValidateVersion(release + change, 40226)
+                cyclonValidateVersion(release + change, 52225)
                 throw new AssertionError("An invalid APK version allocation was accepted: $change")
             } catch (GradleException expected) {
                 assert expected.message.contains('allocation')
             }
         }
-        println('Verified upgrade from the published and installed APK versions, the Chrome 158 floor and rejection of invalid allocations.')
+        println('Verified upgrade from the published and installed APK versions, the Chrome 158 and Age Signals 52.2.25 floors, and rejection of invalid allocations.')
     }
 }
 
