@@ -155,6 +155,7 @@ internal suspend fun <A> resolveLicenseAcrossAccounts(
     acquireFreeApp: suspend (A) -> Boolean,
 ): LicenseResponse {
     var lastResponse: LicenseResponse = ErrorResponse(ERROR_CONTACTING_SERVER)
+    var licensedOldKeyResponse: LicenseResponse? = null
     for (account in accounts) {
         lastResponse = try {
             checkAccount(account)
@@ -168,6 +169,13 @@ internal suspend fun <A> resolveLicenseAcrossAccounts(
         if (lastResponse.result == LICENSED) {
             return lastResponse
         }
+        if (lastResponse.result == LICENSED_OLD_KEY && licensedOldKeyResponse == null) {
+            licensedOldKeyResponse = lastResponse
+        }
+    }
+
+    if (licensedOldKeyResponse != null) {
+        return licensedOldKeyResponse
     }
 
     if (purchaseFreeApps) {
@@ -189,7 +197,10 @@ internal suspend fun <A> resolveLicenseAcrossAccounts(
                     Log.w(TAG, "License re-check failed after free license acquisition", e)
                     ErrorResponse(ERROR_CONTACTING_SERVER)
                 }
-                if (lastResponse.result == LICENSED) {
+                if (lastResponse.result == LICENSED ||
+                    lastResponse.result == LICENSED_OLD_KEY ||
+                    lastResponse.result == ERROR_NOT_MARKET_MANAGED
+                ) {
                     return lastResponse
                 }
             }

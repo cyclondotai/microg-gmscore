@@ -3,15 +3,8 @@ package com.google.android.finsky
 
 import com.google.android.finsky.model.IntegrityErrorCode
 import com.google.android.finsky.model.StandardIntegrityException
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withTimeout
 import java.io.IOException
-import java.util.concurrent.atomic.AtomicBoolean
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -406,36 +399,10 @@ class IntegrityPolicyTest {
         assertEquals("wrapper-B-expired", boundExpired?.tag)
     }
 
-    @Test fun cancelledAuthWaitReleasesPackageMutexForNextCaller() = runBlocking {
-        val mutex = Mutex()
-        val enteredLock = CompletableDeferred<Unit>()
-        val futureCancelled = AtomicBoolean(false)
-
-        val firstCaller = launch {
-            mutex.withLock {
-                enteredLock.complete(Unit)
-                suspendCancellableCoroutine<String?> { continuation ->
-                    continuation.invokeOnCancellation { futureCancelled.set(true) }
-                }
-            }
-        }
-
-        enteredLock.await()
-        assertTrue(mutex.isLocked)
-
-        val secondEntered = CompletableDeferred<Unit>()
-        val secondCaller = launch {
-            mutex.withLock {
-                secondEntered.complete(Unit)
-            }
-        }
-
-        firstCaller.cancel()
-        withTimeout(2_000L) {
-            secondEntered.await()
-        }
-        secondCaller.join()
-        assertTrue(futureCancelled.get())
-        assertFalse(mutex.isLocked)
+    @Test fun licensingSwitchGatesAutoPurchasePreference() {
+        assertEquals(false to false, resolveLicensingFlags(licensingEnabled = false, purchaseFreeApps = true))
+        assertEquals(false to false, resolveLicensingFlags(licensingEnabled = false, purchaseFreeApps = false))
+        assertEquals(true to false, resolveLicensingFlags(licensingEnabled = true, purchaseFreeApps = false))
+        assertEquals(true to true, resolveLicensingFlags(licensingEnabled = true, purchaseFreeApps = true))
     }
 }

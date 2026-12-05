@@ -76,7 +76,7 @@ class LicensingService : Service() {
              */
             if (response?.result == LICENSED && response is V2Response) {
                 val bundle = Bundle()
-                Log.e(TAG, "checkLicenseV2 jwt: ${response.jwt}")
+                Log.d(TAG, "checkLicenseV2: delivering LICENSED JWT (${response.jwt?.length ?: 0} chars)")
                 bundle.putString(KEY_V2_RESULT_JWT, response.jwt)
 
                 try {

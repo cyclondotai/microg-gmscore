@@ -3,11 +3,16 @@ package com.google.android.finsky
 
 import android.accounts.Account
 import android.accounts.AccountManager
+import android.accounts.AccountManagerFuture
 import android.content.Context
+import android.os.Bundle
 import com.android.vending.licensing.ERROR_CONTACTING_SERVER
+import com.android.vending.licensing.ERROR_NOT_MARKET_MANAGED
 import com.android.vending.licensing.ErrorResponse
 import com.android.vending.licensing.LICENSED
+import com.android.vending.licensing.LICENSED_OLD_KEY
 import com.android.vending.licensing.NOT_LICENSED
+import com.android.vending.licensing.V1Response
 import com.android.vending.licensing.V2Response
 import com.android.vending.licensing.resolveLicenseAcrossAccounts
 import com.android.vending.makeTimestamp
@@ -17,8 +22,15 @@ import com.google.android.finsky.expressintegrityservice.ExpressIntegritySession
 import com.google.android.finsky.expressintegrityservice.IntermediateIntegrity
 import com.google.android.finsky.expressintegrityservice.IntermediateIntegrityResponseData
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import okio.ByteString.Companion.encodeUtf8
 import org.junit.Assert.*
 import org.junit.Before
@@ -97,35 +109,31 @@ class IntegritySessionRobolectricTest {
 
         // Token request referencing warm-up 2 MUST pick B's wrapper even though A is fresh and ordered first.
         val req2 = ExpressIntegritySession(pkg, cloudProject, sessionId = 303L, requestHash = "h", originatingWarmUpSessionId = 202L, verdictOptOut = null, webViewRequestMode = 0)
-        val wrapper2 = getIntegrityRequestWrapper(
-            context = context,
-            expressIntegritySession = req2,
-            preferredAccountNames = preferredIntegrityAccountNamesForRequest(context, req2),
-            boundAccountName = lookupExpressWarmUpAccount(req2),
-        )
+        val wrapper2 = resolveIntegrityRequestWrapperForSession(context, req2)
         assertEquals(accountB, wrapper2?.accountName)
         assertEquals("token-B", wrapper2?.deviceIntegrityWrapper?.deviceIntegrityToken?.utf8())
 
         // Token request referencing warm-up 1 still picks A's wrapper.
         val req1 = ExpressIntegritySession(pkg, cloudProject, sessionId = 304L, requestHash = "h", originatingWarmUpSessionId = 101L, verdictOptOut = null, webViewRequestMode = 0)
-        val wrapper1 = getIntegrityRequestWrapper(
-            context = context,
-            expressIntegritySession = req1,
-            preferredAccountNames = preferredIntegrityAccountNamesForRequest(context, req1),
-            boundAccountName = lookupExpressWarmUpAccount(req1),
-        )
+        val wrapper1 = resolveIntegrityRequestWrapperForSession(context, req1)
         assertEquals(accountA, wrapper1?.accountName)
         assertEquals("token-A", wrapper1?.deviceIntegrityWrapper?.deviceIntegrityToken?.utf8())
 
-        // After process restart (in-memory session map cleared), persisted last-warmed account still prefers B.
+        // After process restart (in-memory session map cleared), persisted per-session bindings keep BOTH A and B distinct.
         expressWarmUpSessionStore.clear()
-        val afterRestart = getIntegrityRequestWrapper(
-            context = context,
-            expressIntegritySession = req2,
-            preferredAccountNames = preferredIntegrityAccountNamesForRequest(context, req2),
-            boundAccountName = lookupExpressWarmUpAccount(req2),
-        )
-        assertEquals(accountB, afterRestart?.accountName)
+        val aAfterRestart = resolveIntegrityRequestWrapperForSession(context, req1)
+        val bAfterRestart = resolveIntegrityRequestWrapperForSession(context, req2)
+        assertEquals(accountA, aAfterRestart?.accountName)
+        assertEquals(accountB, bAfterRestart?.accountName)
+
+        // Unknown / evicted warm-up session ID must invalidate instead of switching accounts.
+        val unknownReq = ExpressIntegritySession(pkg, cloudProject, sessionId = 305L, requestHash = "h", originatingWarmUpSessionId = 999L, verdictOptOut = null, webViewRequestMode = 0)
+        assertNull(resolveIntegrityRequestWrapperForSession(context, unknownReq))
+
+        // Removing the bound Google account must invalidate its provider even while its wrapper is unexpired.
+        am.removeAccountExplicitly(Account(accountA, DEFAULT_ACCOUNT_TYPE))
+        assertNull(resolveIntegrityRequestWrapperForSession(context, req1))
+        assertEquals(accountB, resolveIntegrityRequestWrapperForSession(context, req2)?.accountName)
     }
 
     @Test
@@ -202,5 +210,112 @@ class IntegritySessionRobolectricTest {
             acquireFreeApp = { false },
         )
         assertEquals(ERROR_CONTACTING_SERVER, allError.result)
+
+        // Signed LICENSED_OLD_KEY must survive a later account's error and skip free-app acquisition.
+        var acquireCallsForOldKey = 0
+        val oldKeyResult = resolveLicenseAcrossAccounts(
+            accounts = listOf("consumer@gmail.com", "work@corp.com"),
+            purchaseFreeApps = true,
+            checkAccount = { account ->
+                if (account == "consumer@gmail.com") {
+                    V1Response(LICENSED_OLD_KEY, "signed-data", "sig")
+                } else {
+                    ErrorResponse(ERROR_CONTACTING_SERVER)
+                }
+            },
+            acquireFreeApp = { acquireCallsForOldKey++; true },
+        )
+        assertEquals(LICENSED_OLD_KEY, oldKeyResult.result)
+        assertEquals(0, acquireCallsForOldKey)
+
+        // Acquisition returning a definitive server code stops acquiring on remaining accounts.
+        var acquireAttempts = 0
+        val notManaged = resolveLicenseAcrossAccounts(
+            accounts = listOf("first@gmail.com", "second@gmail.com"),
+            purchaseFreeApps = true,
+            checkAccount = {
+                if (acquireAttempts > 0) ErrorResponse(ERROR_NOT_MARKET_MANAGED) else ErrorResponse(NOT_LICENSED)
+            },
+            acquireFreeApp = { acquireAttempts++; true },
+        )
+        assertEquals(ERROR_NOT_MARKET_MANAGED, notManaged.result)
+        assertEquals(1, acquireAttempts)
+    }
+
+    @Test
+    fun awaitAuthTokenFutureCancelsPendingFutureOnTimeoutAndCallerCancellation() {
+        class PendingFuture : AccountManagerFuture<Bundle> {
+            val cancelled = AtomicBoolean(false)
+            override fun cancel(mayInterruptIfRunning: Boolean): Boolean {
+                cancelled.set(true)
+                return true
+            }
+            override fun isCancelled(): Boolean = cancelled.get()
+            override fun isDone(): Boolean = cancelled.get()
+            override fun getResult(): Bundle = error("pending")
+            override fun getResult(timeout: Long, unit: TimeUnit?): Bundle = error("pending")
+        }
+
+        // 1. Timeout returns null and cancels the pending AccountManagerFuture.
+        val timeoutFuture = PendingFuture()
+        val timedOutResult = runBlocking {
+            awaitAuthTokenFuture(timeoutMs = 50L) { timeoutFuture }
+        }
+        assertNull(timedOutResult)
+        assertTrue(timeoutFuture.cancelled.get())
+
+        // 2. Caller cancellation inside the package mutex cancels the future and releases the lock for the next caller.
+        val mutex = Mutex()
+        val cancelFuture = PendingFuture()
+        val enteredLock = CountDownLatch(1)
+        val firstJob = AtomicReference<Job>()
+        val firstFinished = CountDownLatch(1)
+
+        val caller1 = Thread {
+            try {
+                runBlocking {
+                    firstJob.set(coroutineContext[Job])
+                    mutex.withLock {
+                        enteredLock.countDown()
+                        awaitAuthTokenFuture(timeoutMs = 15_000L) { cancelFuture }
+                    }
+                }
+            } catch (_: CancellationException) {
+                // expected
+            } finally {
+                firstFinished.countDown()
+            }
+        }
+        caller1.start()
+        assertTrue(enteredLock.await(2, TimeUnit.SECONDS))
+        assertTrue(mutex.isLocked)
+
+        firstJob.get().cancel()
+        assertTrue(firstFinished.await(2, TimeUnit.SECONDS))
+        assertTrue(cancelFuture.cancelled.get())
+        assertFalse(mutex.isLocked)
+
+        val secondAcquired = runBlocking {
+            mutex.withLock { true }
+        }
+        assertTrue(secondAcquired)
+
+        // 3. Successful callback delivers the auth token string.
+        val delivered = runBlocking {
+            awaitAuthTokenFuture(timeoutMs = 2_000L) { callback ->
+                val doneFuture = object : AccountManagerFuture<Bundle> {
+                    override fun cancel(mayInterruptIfRunning: Boolean): Boolean = false
+                    override fun isCancelled(): Boolean = false
+                    override fun isDone(): Boolean = true
+                    override fun getResult(): Bundle = Bundle().apply {
+                        putString(AccountManager.KEY_AUTHTOKEN, "live-token")
+                    }
+                    override fun getResult(timeout: Long, unit: TimeUnit?): Bundle = getResult()
+                }
+                callback.run(doneFuture)
+                doneFuture
+            }
+        }
+        assertEquals("live-token", delivered)
     }
 }

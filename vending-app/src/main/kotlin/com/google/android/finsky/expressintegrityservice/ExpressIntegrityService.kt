@@ -51,18 +51,16 @@ import com.google.android.finsky.encodeBase64
 import com.google.android.finsky.ensureContainsLockBootloader
 import com.google.android.finsky.getAuthToken
 import com.google.android.finsky.getExpirationTime
-import com.google.android.finsky.getIntegrityRequestWrapper
 import com.google.android.finsky.getPackageInfoCompat
 import com.google.android.finsky.getPlayCoreVersion
 import com.google.android.finsky.isNetworkConnected
-import com.google.android.finsky.lookupExpressWarmUpAccount
 import com.google.android.finsky.md5
 import com.google.android.finsky.model.IntegrityErrorCode
 import com.google.android.finsky.model.StandardIntegrityException
-import com.google.android.finsky.preferredIntegrityAccountNamesForRequest
 import com.google.android.finsky.readAes128GcmBuilderFromClientKey
 import com.google.android.finsky.recordExpressWarmUpSession
 import com.google.android.finsky.requestIntermediateIntegrity
+import com.google.android.finsky.resolveIntegrityRequestWrapperForSession
 import com.google.android.finsky.resolvePlayIntegrityAuth
 import com.google.android.finsky.sha256
 import com.google.android.finsky.signaturesCompat
@@ -325,15 +323,7 @@ private class ExpressIntegrityServiceImpl(private val context: Context, override
 
                 updateExpressSessionTime(context, expressIntegritySession, refreshWarmUpMethodTime = false, refreshRequestMethodTime = true)
 
-                val boundAccountName = lookupExpressWarmUpAccount(expressIntegritySession)
-                val preferredAccountNames = preferredIntegrityAccountNamesForRequest(context, expressIntegritySession)
-
-                val integrityRequestWrapper = getIntegrityRequestWrapper(
-                    context = context,
-                    expressIntegritySession = expressIntegritySession,
-                    preferredAccountNames = preferredAccountNames,
-                    boundAccountName = boundAccountName,
-                )
+                val integrityRequestWrapper = resolveIntegrityRequestWrapperForSession(context, expressIntegritySession)
                 if (integrityRequestWrapper == null) {
                     Log.w(TAG, "integrityRequestWrapper is null")
                     callback?.onRequestResult(bundleOf(KEY_ERROR to IntegrityErrorCode.INTEGRITY_TOKEN_PROVIDER_INVALID))

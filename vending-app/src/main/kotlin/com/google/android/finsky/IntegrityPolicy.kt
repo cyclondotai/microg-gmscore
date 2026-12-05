@@ -58,6 +58,11 @@ internal fun orderPlayIntegrityAccountNames(
     )
 }
 
+internal fun resolveLicensingFlags(
+    licensingEnabled: Boolean,
+    purchaseFreeApps: Boolean,
+): Pair<Boolean, Boolean> = licensingEnabled to (licensingEnabled && purchaseFreeApps)
+
 internal fun normalizeWebViewRequestMode(webViewRequestMode: Int): Int =
     webViewRequestMode.takeIf { it in 0..2 } ?: 0
 
@@ -66,7 +71,9 @@ internal data class WarmUpSessionKey(
     val cloudProjectNumber: Long,
     val webViewRequestMode: Int,
     val sessionId: Long,
-)
+) {
+    fun encodeKey(): String = "$packageName|$cloudProjectNumber|${normalizeWebViewRequestMode(webViewRequestMode)}|$sessionId"
+}
 
 internal class WarmUpSessionStore(private val maxEntries: Int = 256) {
     private val sessions = object : LinkedHashMap<WarmUpSessionKey, String>(32, 0.75f, true) {
@@ -90,6 +97,33 @@ internal class WarmUpSessionStore(private val maxEntries: Int = 256) {
     fun clear() {
         sessions.clear()
     }
+}
+
+internal fun parsePersistedWarmUpSessions(serialized: String?): LinkedHashMap<String, String> {
+    val map = LinkedHashMap<String, String>()
+    if (serialized.isNullOrBlank()) return map
+    for (line in serialized.lineSequence()) {
+        val sep = line.indexOf('=')
+        if (sep <= 0 || sep == line.lastIndex) continue
+        val key = line.substring(0, sep)
+        val value = line.substring(sep + 1)
+        if (key.isNotBlank() && value.isNotBlank()) {
+            map.remove(key)
+            map[key] = value
+        }
+    }
+    return map
+}
+
+internal fun serializePersistedWarmUpSessions(
+    entries: LinkedHashMap<String, String>,
+    maxEntries: Int = 64,
+): String {
+    while (entries.size > maxEntries) {
+        val oldest = entries.entries.iterator().next().key
+        entries.remove(oldest)
+    }
+    return entries.entries.joinToString("\n") { (k, v) -> "$k=$v" }
 }
 
 internal fun isCacheEntryFresh(cachedAtMs: Long, nowMs: Long, ttlMs: Long): Boolean =
