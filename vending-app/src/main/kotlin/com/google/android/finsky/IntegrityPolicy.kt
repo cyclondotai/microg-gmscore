@@ -58,6 +58,26 @@ internal fun orderPlayIntegrityAccountNames(
     )
 }
 
+internal fun isCacheEntryFresh(cachedAtMs: Long, nowMs: Long, ttlMs: Long): Boolean =
+    cachedAtMs > 0L && nowMs >= cachedAtMs && nowMs - cachedAtMs < ttlMs
+
+internal fun <T> selectIntegrityRequestWrapper(
+    candidates: List<T>,
+    preferredAccountNames: List<String>,
+    accountNameOf: (T) -> String?,
+    isExpired: (T) -> Boolean,
+): T? {
+    for (accountName in preferredAccountNames) {
+        val hit = candidates.firstOrNull { accountNameOf(it) == accountName && !isExpired(it) }
+        if (hit != null) return hit
+    }
+    for (accountName in preferredAccountNames) {
+        val hit = candidates.firstOrNull { accountNameOf(it) == accountName }
+        if (hit != null) return hit
+    }
+    return null
+}
+
 internal data class PlayIntegrityAccountResolution(
     val accountName: String,
     val authToken: String,

@@ -192,4 +192,31 @@ class IntegrityPolicyTest {
         assertEquals("", result.authToken)
         assertFalse(result.licensed)
     }
+
+    @Test fun cacheFreshnessChecksTtlAndClockRollback() {
+        val ttl = 1000L
+        assertFalse(isCacheEntryFresh(cachedAtMs = 0L, nowMs = 500L, ttlMs = ttl))
+        assertTrue(isCacheEntryFresh(cachedAtMs = 100L, nowMs = 1099L, ttlMs = ttl))
+        assertFalse(isCacheEntryFresh(cachedAtMs = 100L, nowMs = 1100L, ttlMs = ttl))
+        assertFalse(isCacheEntryFresh(cachedAtMs = 2000L, nowMs = 1000L, ttlMs = ttl))
+    }
+
+    @Test fun wrapperSelectionSkipsExpiredWrapperWhenFreshFallbackExists() {
+        data class Wrapper(val account: String, val expired: Boolean)
+        val selected = selectIntegrityRequestWrapper(
+            candidates = listOf(Wrapper("old@gmail.com", expired = true), Wrapper("fresh@gmail.com", expired = false)),
+            preferredAccountNames = listOf("old@gmail.com", "fresh@gmail.com"),
+            accountNameOf = { it.account },
+            isExpired = { it.expired },
+        )
+        assertEquals("fresh@gmail.com", selected?.account)
+
+        val allExpired = selectIntegrityRequestWrapper(
+            candidates = listOf(Wrapper("old@gmail.com", expired = true)),
+            preferredAccountNames = listOf("old@gmail.com"),
+            accountNameOf = { it.account },
+            isExpired = { it.expired },
+        )
+        assertEquals("old@gmail.com", allExpired?.account)
+    }
 }

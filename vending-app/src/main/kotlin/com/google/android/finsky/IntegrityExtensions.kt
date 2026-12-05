@@ -264,11 +264,12 @@ suspend fun getIntegrityRequestWrapper(
             item.webViewRequestMode ?: 0
         )
     }
-    for (accountName in preferredAccountNames) {
-        val hit = matchingSession.firstOrNull { item -> TextUtils.equals(item.accountName, accountName) }
-        if (hit != null) return@withContext hit
-    }
-    null
+    selectIntegrityRequestWrapper(
+        candidates = matchingSession,
+        preferredAccountNames = preferredAccountNames,
+        accountNameOf = { it.accountName },
+        isExpired = { it.getExpirationTime() > INTERMEDIATE_INTEGRITY_HARD_EXPIRATION * 1000 },
+    )
 }
 
 fun fetchCertificateChain(context: Context, attestationChallenge: ByteArray?): List<ByteString> {
@@ -537,8 +538,9 @@ private suspend fun requestDeviceIntegrityToken(
 }
 
 private const val PLAY_INTEGRITY_LICENSE_CACHE_PREFS = "play_integrity_license_cache"
-private const val PLAY_INTEGRITY_LICENSED_PREFIX = "licensed:"
+private const val PLAY_INTEGRITY_LICENSED_AT_PREFIX = "licensed_at:"
 private const val PLAY_INTEGRITY_SKIP_PREFIX = "skip:"
+private const val PLAY_INTEGRITY_LICENSED_TTL_MS = 7L * 24L * 60L * 60L * 1000L
 private const val PLAY_INTEGRITY_SKIP_TTL_MS = 15L * 60L * 1000L
 private val playIntegrityLicenseLocks = ConcurrentHashMap<String, Mutex>()
 
@@ -564,8 +566,13 @@ internal fun orderedIntegrityAccountNames(context: Context, packageName: String)
     }.getOrDefault(emptyList())
     if (accountNames.isEmpty()) return listOf(RESULT_UN_AUTH)
     val prefs = context.getSharedPreferences(PLAY_INTEGRITY_LICENSE_CACHE_PREFS, Context.MODE_PRIVATE)
+    val nowMs = System.currentTimeMillis()
     val cachedLicensed = accountNames.filter {
-        prefs.getBoolean("$PLAY_INTEGRITY_LICENSED_PREFIX$it|$packageName", false)
+        isCacheEntryFresh(
+            cachedAtMs = prefs.getLong("$PLAY_INTEGRITY_LICENSED_AT_PREFIX$it|$packageName", 0L),
+            nowMs = nowMs,
+            ttlMs = PLAY_INTEGRITY_LICENSED_TTL_MS,
+        )
     }.toSet()
     return orderPlayIntegrityAccountNames(accountNames, cachedLicensed)
 }
@@ -589,23 +596,30 @@ internal suspend fun resolvePlayIntegrityAuth(
     val mutex = playIntegrityLicenseLocks.computeIfAbsent(packageName) { Mutex() }
     return mutex.withLock {
         val prefs = context.getSharedPreferences(PLAY_INTEGRITY_LICENSE_CACHE_PREFS, Context.MODE_PRIVATE)
+        val nowMs = System.currentTimeMillis()
         val cachedLicensed = accountsByName.keys.filter {
-            prefs.getBoolean("$PLAY_INTEGRITY_LICENSED_PREFIX$it|$packageName", false)
+            isCacheEntryFresh(
+                cachedAtMs = prefs.getLong("$PLAY_INTEGRITY_LICENSED_AT_PREFIX$it|$packageName", 0L),
+                nowMs = nowMs,
+                ttlMs = PLAY_INTEGRITY_LICENSED_TTL_MS,
+            )
         }.toSet()
         val ensureLicense = runCatching {
             VendingPreferences.isLicensingPurchaseFreeAppsEnabled(context)
         }.getOrDefault(false)
         val androidId = GServices.getString(context.contentResolver, "android_id", "1")?.toLongOrNull() ?: 1L
         val httpClient = HttpClient()
-        val nowMs = System.currentTimeMillis()
 
         resolvePlayIntegrityAccount(
             accountNames = accounts.map { it.name },
             cachedLicensedAccounts = cachedLicensed,
             ensureLicense = ensureLicense,
             isSkipCached = { accountName ->
-                val skippedAt = prefs.getLong("$PLAY_INTEGRITY_SKIP_PREFIX$accountName|$packageName", 0L)
-                skippedAt > 0L && nowMs >= skippedAt && nowMs - skippedAt < PLAY_INTEGRITY_SKIP_TTL_MS
+                isCacheEntryFresh(
+                    cachedAtMs = prefs.getLong("$PLAY_INTEGRITY_SKIP_PREFIX$accountName|$packageName", 0L),
+                    nowMs = nowMs,
+                    ttlMs = PLAY_INTEGRITY_SKIP_TTL_MS,
+                )
             },
             fetchAuthToken = { accountName ->
                 val account = accountsByName[accountName] ?: return@resolvePlayIntegrityAccount null
@@ -633,7 +647,7 @@ internal suspend fun resolvePlayIntegrityAuth(
             },
             onLicensed = { accountName ->
                 prefs.edit {
-                    putBoolean("$PLAY_INTEGRITY_LICENSED_PREFIX$accountName|$packageName", true)
+                    putLong("$PLAY_INTEGRITY_LICENSED_AT_PREFIX$accountName|$packageName", System.currentTimeMillis())
                     remove("$PLAY_INTEGRITY_SKIP_PREFIX$accountName|$packageName")
                 }
                 Log.d(TAG, "Play license confirmed for $packageName")
