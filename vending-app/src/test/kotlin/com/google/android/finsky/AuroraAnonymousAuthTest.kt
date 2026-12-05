@@ -326,10 +326,13 @@ class AuroraAnonymousAuthTest {
 
     @Test
     fun deviceIntegrityIdentityChangeForcesRegeneration() {
-        assertFalse(shouldRegenerateDeviceIntegrityForIdentity("user@gmail.com", "user@gmail.com"))
-        assertTrue(shouldRegenerateDeviceIntegrityForIdentity(null, "user@gmail.com"))
-        assertTrue(shouldRegenerateDeviceIntegrityForIdentity("<AURORA_ANON>:a@gmail.com", "user@gmail.com"))
-        assertTrue(shouldRegenerateDeviceIntegrityForIdentity("<AURORA_ANON>:a@gmail.com", "<AURORA_ANON>:b@gmail.com"))
+        val markerA = deviceIntegrityIdentityMarker("user@gmail.com", "digest-1")
+        assertFalse(shouldRegenerateDeviceIntegrityForIdentity(markerA, "user@gmail.com", "digest-1"))
+        // Mismatched token digest (e.g., partial write across crash) forces regeneration
+        assertTrue(shouldRegenerateDeviceIntegrityForIdentity(markerA, "user@gmail.com", "digest-2"))
+        assertTrue(shouldRegenerateDeviceIntegrityForIdentity(null, "user@gmail.com", "digest-1"))
+        assertTrue(shouldRegenerateDeviceIntegrityForIdentity(deviceIntegrityIdentityMarker("<AURORA_ANON>:a@gmail.com", "digest-1"), "user@gmail.com", "digest-1"))
+        assertTrue(shouldRegenerateDeviceIntegrityForIdentity(deviceIntegrityIdentityMarker("<AURORA_ANON>:a@gmail.com", "digest-1"), "<AURORA_ANON>:b@gmail.com", "digest-1"))
     }
 
     @Test

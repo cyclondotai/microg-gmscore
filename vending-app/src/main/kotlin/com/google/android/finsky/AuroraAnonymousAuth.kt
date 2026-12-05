@@ -45,8 +45,9 @@ internal const val ANONYMOUS_TOKEN_TTL_MS = 45L * 60L * 1000L
 internal const val DISPENSER_DEFAULT_RETRY_AFTER_MS = 60_000L
 internal const val DISPENSER_MIN_RETRY_AFTER_MS = 1_000L
 internal const val DISPENSER_MAX_RETRY_AFTER_MS = 5L * 60L * 1000L
-private const val AURORA_PROVIDER_TIMEOUT_MS = 12_000L
-private const val DISPENSER_CALL_TIMEOUT_MS = 15_000L
+private const val AURORA_PROVIDER_TIMEOUT_MS = 13_000L
+private const val DISPENSER_CALL_TIMEOUT_MS = 12_000L
+private const val CALLER_OVERALL_TIMEOUT_MS = 22_000L
 private const val DISPENSER_USER_AGENT = "com.aurora.store-4.6.2-65"
 
 internal data class AuroraAnonymousSession(
@@ -142,11 +143,12 @@ internal class AuroraAnonymousAuthClient(
     private val fetchFromAuroraProvider: suspend (forceRefresh: Boolean) -> AuroraProviderFetchResult,
     private val fetchFromDispenser: suspend () -> DispenserFetchResult,
     private val tokenTtlMs: Long = ANONYMOUS_TOKEN_TTL_MS,
-    private val callerTimeoutMs: Long = DISPENSER_CALL_TIMEOUT_MS,
+    private val callerTimeoutMs: Long = CALLER_OVERALL_TIMEOUT_MS,
     private val backgroundExecutor: Executor = DEFAULT_BACKGROUND_EXECUTOR,
 ) {
     private val mutex = Mutex()
     private var cachedSession: AuroraAnonymousSession? = null
+    private var cacheGeneration: Long = 0L
     private var dispenserBlockedUntilMs: Long = 0L
     private var inFlight: Pair<Boolean, CompletableDeferred<AuroraAnonymousSession?>>? = null
 
@@ -172,13 +174,14 @@ internal class AuroraAnonymousAuthClient(
                     return@withLock existing
                 }
             }
+            val generation = ++cacheGeneration
             val created = CompletableDeferred<AuroraAnonymousSession?>()
             inFlight = forceRefresh to created
             backgroundExecutor.execute {
                 val result = try {
                     runBlocking(Dispatchers.IO) {
                         try {
-                            fetchFreshSession(forceRefresh)
+                            fetchFreshSession(forceRefresh, generation)
                         } finally {
                             mutex.withLock {
                                 if (inFlight?.second === created) {
@@ -197,7 +200,7 @@ internal class AuroraAnonymousAuthClient(
         return withTimeoutOrNull(callerTimeoutMs) { deferred.await() }
     }
 
-    private suspend fun fetchFreshSession(forceRefresh: Boolean): AuroraAnonymousSession? {
+    private suspend fun fetchFreshSession(forceRefresh: Boolean, generation: Long): AuroraAnonymousSession? {
         val fromAurora = try {
             fetchFromAuroraProvider(forceRefresh)
         } catch (e: CancellationException) {
@@ -214,7 +217,11 @@ internal class AuroraAnonymousAuthClient(
                     val normalized = raw.copy(
                         fetchedAtMs = raw.fetchedAtMs.takeIf { it in 1L..nowMs } ?: nowMs
                     )
-                    mutex.withLock { cachedSession = normalized }
+                    mutex.withLock {
+                        if (cacheGeneration == generation) {
+                            cachedSession = normalized
+                        }
+                    }
                     return normalized
                 }
             }
@@ -247,7 +254,11 @@ internal class AuroraAnonymousAuthClient(
                     fetchedAtMs = clock(),
                     fromAuroraCache = false,
                 )
-                mutex.withLock { cachedSession = session }
+                mutex.withLock {
+                    if (cacheGeneration == generation) {
+                        cachedSession = session
+                    }
+                }
                 session
             }
             is DispenserFetchResult.RateLimited -> {
@@ -267,6 +278,7 @@ internal class AuroraAnonymousAuthClient(
     suspend fun invalidateToken(authToken: String) = mutex.withLock {
         if (authToken.isNotEmpty() && cachedSession?.authData?.authToken == authToken) {
             cachedSession = null
+            cacheGeneration++
         }
     }
 
@@ -337,17 +349,22 @@ internal object DefaultAuroraAnonymousAuth {
         if (providerInfo == null || providerInfo.packageName != AURORA_STORE_PACKAGE) {
             return AuroraProviderFetchResult.Unavailable
         }
-        // Run blocking Binder IPC on an isolated thread so withTimeoutOrNull genuinely bounds the caller.
+        // Run blocking unstable Binder IPC on an isolated thread so withTimeoutOrNull genuinely bounds
+        // the caller and an Aurora process restart/update never kills com.android.vending.
         val bundle = withTimeoutOrNull(AURORA_PROVIDER_TIMEOUT_MS) {
             suspendCancellableCoroutine<Bundle?> { cont ->
                 val future = ipcExecutor.submit {
                     val result = try {
-                        context.contentResolver.call(
-                            AURORA_AUTH_URI,
-                            AURORA_AUTH_METHOD,
-                            null,
-                            bundleOf(AURORA_AUTH_EXTRA_FORCE_REFRESH to forceRefresh),
-                        )
+                        context.contentResolver.acquireUnstableContentProviderClient(AURORA_AUTH_URI)?.use { client ->
+                            client.call(
+                                AURORA_AUTH_METHOD,
+                                null,
+                                bundleOf(AURORA_AUTH_EXTRA_FORCE_REFRESH to forceRefresh),
+                            )
+                        }
+                    } catch (e: SecurityException) {
+                        Log.w(TAG, "Aurora provider rejected caller with SecurityException")
+                        null
                     } catch (e: Exception) {
                         Log.d(TAG, "Aurora provider call failed (${e.javaClass.simpleName})")
                         null

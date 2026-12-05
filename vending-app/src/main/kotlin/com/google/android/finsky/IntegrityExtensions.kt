@@ -456,10 +456,22 @@ suspend fun updateExpressClientKey(context: Context) = withContext(Dispatchers.I
     }
 }
 
+internal fun deviceIntegrityIdentityMarker(identity: String, tokenDigestHex: String): String =
+    "$identity|$tokenDigestHex"
+
 internal fun shouldRegenerateDeviceIntegrityForIdentity(
     lastMintedIdentity: String?,
     currentIdentity: String,
-): Boolean = currentIdentity.isNotBlank() && lastMintedIdentity != currentIdentity
+    currentTokenDigestHex: String? = null,
+): Boolean {
+    if (currentIdentity.isBlank()) return false
+    val expected = if (!currentTokenDigestHex.isNullOrEmpty()) {
+        deviceIntegrityIdentityMarker(currentIdentity, currentTokenDigestHex)
+    } else {
+        currentIdentity
+    }
+    return lastMintedIdentity != expected
+}
 
 suspend fun updateExpressAuthTokenWrapper(
     context: Context,
@@ -473,9 +485,11 @@ suspend fun updateExpressAuthTokenWrapper(
         getExpressFilePB(context) to prefs.getString(PLAY_INTEGRITY_DEVICE_TOKEN_IDENTITY_KEY, null)
     }
 
+    val currentTokenBytes = current.tokenWrapper?.deviceIntegrityWrapper?.deviceIntegrityToken
+    val currentTokenDigest = currentTokenBytes?.takeIf { it.size > 0 }?.toByteArray()?.sha256()?.encodeBase64(noPadding = true, noWrap = true, urlSafe = true)
     val createTimeSeconds = current.tokenWrapper?.deviceIntegrityWrapper?.creationTime?.seconds ?: 0
     val lastManualSoftRefreshTime = current.tokenWrapper?.lastManualSoftRefreshTime?.seconds ?: 0
-    val identityChanged = shouldRegenerateDeviceIntegrityForIdentity(lastMintedIdentity, authIdentity)
+    val identityChanged = shouldRegenerateDeviceIntegrityForIdentity(lastMintedIdentity, authIdentity, currentTokenDigest)
     val needsRefresh = identityChanged || shouldRefreshDeviceIntegrity(
         nowSeconds = System.currentTimeMillis() / 1000,
         createdSeconds = createTimeSeconds,
@@ -483,7 +497,7 @@ suspend fun updateExpressAuthTokenWrapper(
         hardExpirationSeconds = DEVICE_INTEGRITY_HARD_EXPIRATION,
         softExpirationSeconds = DEVICE_INTEGRITY_SOFT_EXPIRATION,
         checkPeriodSeconds = DEVICE_INTEGRITY_SOFT_EXPIRATION_CHECK_PERIOD,
-        hasToken = (current.tokenWrapper?.deviceIntegrityWrapper?.deviceIntegrityToken?.size ?: 0) > 0,
+        hasToken = (currentTokenBytes?.size ?: 0) > 0,
     )
     if (!needsRefresh) {
         return@withContext current
@@ -492,12 +506,16 @@ suspend fun updateExpressAuthTokenWrapper(
 
     expressFileMutex.withLock {
         val expressFilePB = getExpressFilePB(context).newBuilder().tokenWrapper(refreshedTokenWrapper).build()
-        if ((refreshedTokenWrapper.deviceIntegrityWrapper?.deviceIntegrityToken?.size ?: 0) > 0) {
+        // Write protobuf first, then bind SharedPreferences marker to both identity and token digest so
+        // a partial write/process death between the two files cannot pair one account's token with another.
+        FileOutputStream(context.getProtoFile()).use { output -> ExpressFilePB.ADAPTER.encode(output, expressFilePB) }
+        val newTokenBytes = refreshedTokenWrapper.deviceIntegrityWrapper?.deviceIntegrityToken
+        if (newTokenBytes != null && newTokenBytes.size > 0 && authIdentity.isNotBlank()) {
+            val digest = newTokenBytes.toByteArray().sha256().encodeBase64(noPadding = true, noWrap = true, urlSafe = true)
             prefs.edit {
-                putString(PLAY_INTEGRITY_DEVICE_TOKEN_IDENTITY_KEY, authIdentity)
+                putString(PLAY_INTEGRITY_DEVICE_TOKEN_IDENTITY_KEY, deviceIntegrityIdentityMarker(authIdentity, digest))
             }
         }
-        FileOutputStream(context.getProtoFile()).use { output -> ExpressFilePB.ADAPTER.encode(output, expressFilePB) }
         expressFilePB
     }
 }
@@ -521,7 +539,8 @@ private suspend fun regenerateToken(
             }
             sessionId.also { prefs.edit { putString(packageName, it) } }
         } catch (e: Exception) {
-            Log.d(TAG, "regenerateToken: error ", e)
+            val detail = if (e is ClientRequestException) "HTTP ${e.response.status.value}" else e.javaClass.simpleName
+            Log.d(TAG, "regenerateToken: session token error ($detail)")
             prefs.getString(packageName, null)
         }
 
@@ -554,7 +573,8 @@ private suspend fun regenerateToken(
             this.lastManualSoftRefreshTime = makeTimestamp(System.currentTimeMillis())
         }.build()
     } catch (e: Exception) {
-        Log.d(TAG, "regenerateToken: error ", e)
+        val detail = if (e is ClientRequestException) "HTTP ${e.response.status.value}" else e.javaClass.simpleName
+        Log.d(TAG, "regenerateToken: error ($detail)")
         return AuthTokenWrapper()
     }
 }
@@ -932,21 +952,24 @@ internal suspend fun resolvePlayIntegrityAuth(
 }
 
 // TODO: deduplicate with vending/extensions.kt
-suspend fun getAuthToken(context: Context, authTokenType: String): String {
+internal suspend fun getAuthTokenWithAccount(context: Context, authTokenType: String): Pair<String, String> {
     val accountManager = AccountManager.get(context)
     val accounts = accountManager.getAccountsByType(DEFAULT_ACCOUNT_TYPE)
-    var oauthToken = ""
     if (accounts.isEmpty()) {
         Log.w(TAG, "getAuthToken: No Google account found")
-    } else for (account in accounts) {
+        return RESULT_UN_AUTH to ""
+    }
+    for (account in accounts) {
         val result = getAuthTokenForAccount(accountManager, account, authTokenType)
         if (result != null) {
-            oauthToken = result
-            break
+            return account.name to result
         }
     }
-    return oauthToken
+    return RESULT_UN_AUTH to ""
 }
+
+suspend fun getAuthToken(context: Context, authTokenType: String): String =
+    getAuthTokenWithAccount(context, authTokenType).second
 
 suspend fun requestIntegritySyncData(context: Context, authToken: String, request: IntegrityRequest): IntegrityResponse {
     val androidId = GServices.getString(context.contentResolver, "android_id", "1")?.toLong() ?: 1

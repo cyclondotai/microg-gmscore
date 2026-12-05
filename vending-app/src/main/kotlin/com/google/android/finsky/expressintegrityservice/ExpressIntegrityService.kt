@@ -49,7 +49,7 @@ import com.google.android.finsky.buildInstallSourceMetaData
 import com.google.android.finsky.callerAppToIntegrityData
 import com.google.android.finsky.encodeBase64
 import com.google.android.finsky.ensureContainsLockBootloader
-import com.google.android.finsky.getAuthToken
+import com.google.android.finsky.getAuthTokenWithAccount
 import com.google.android.finsky.getExpirationTime
 import com.google.android.finsky.getPackageInfoCompat
 import com.google.android.finsky.getPlayCoreVersion
@@ -151,10 +151,10 @@ private class ExpressIntegrityServiceImpl(private val context: Context, override
                     versionCode = packageInfo.versionCode,
                     webViewRequestMode = expressIntegritySession.webViewRequestMode,
                 )
-                val authToken = if (expressIntegritySession.webViewRequestMode != 0) {
-                    getAuthToken(context, AUTH_TOKEN_SCOPE)
+                val (deviceTokenAuthIdentity, authToken) = if (expressIntegritySession.webViewRequestMode != 0) {
+                    getAuthTokenWithAccount(context, AUTH_TOKEN_SCOPE)
                 } else {
-                    authResult.authToken
+                    authResult.accountName to authResult.authToken
                 }
                 if (TextUtils.isEmpty(authToken)) {
                     Log.w(TAG, "warmUpIntegrityToken: Got null auth token for type: $AUTH_TOKEN_SCOPE")
@@ -172,7 +172,7 @@ private class ExpressIntegrityServiceImpl(private val context: Context, override
                     expressIntegritySession = expressIntegritySession,
                     authToken = authToken,
                     clientKey = clientKey,
-                    authIdentity = defaultAccountName,
+                    authIdentity = deviceTokenAuthIdentity,
                 )
 
                 val tokenWrapper = expressFilePB.tokenWrapper ?: AuthTokenWrapper()
