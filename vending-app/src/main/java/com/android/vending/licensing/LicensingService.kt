@@ -16,6 +16,7 @@ import android.os.RemoteException
 import android.util.Log
 import com.android.vending.VendingPreferences.isLicensingEnabled
 import com.android.vending.VendingPreferences.isLicensingPurchaseFreeAppsEnabled
+import com.google.android.finsky.orderPlayIntegrityAccountNames
 import kotlinx.coroutines.runBlocking
 import org.microg.gms.auth.AuthConstants
 import org.microg.gms.profile.ProfileManager.ensureInitialized
@@ -131,30 +132,38 @@ class LicensingService : Service() {
             if (accounts.isEmpty()) {
                 handleNoAccounts(packageName, packageManager)
                 return null
-            } else for (account: Account in accounts) {
+            }
+            val accountsByName = accounts.associateBy { it.name }
+            val orderedAccounts = orderPlayIntegrityAccountNames(accounts.map { it.name })
+                .mapNotNull { accountsByName[it] }
 
+            for (account: Account in orderedAccounts) {
                 lastResponse = httpClient.checkLicense(
                     account, accountManager, androidId, packageInfo, packageName, request
                 )
 
                 if (lastResponse.result == LICENSED) {
-                    return lastResponse;
+                    return lastResponse
                 }
             }
 
             // Attempt to acquire license if app is free ("auto-purchase")
             if (isLicensingPurchaseFreeAppsEnabled(this@LicensingService)) {
                 Log.d(TAG, "Attempting to acquire license for free app $packageName")
-                val firstAccount = accounts[0]
-                if (httpClient.acquireFreeAppLicense(
-                        this@LicensingService,
-                        firstAccount,
-                        packageName
-                    )
-                ) {
-                    lastResponse = httpClient.checkLicense(
-                        firstAccount, accountManager, androidId, packageInfo, packageName, request
-                    )
+                for (account: Account in orderedAccounts) {
+                    if (httpClient.acquireFreeAppLicense(
+                            this@LicensingService,
+                            account,
+                            packageName
+                        )
+                    ) {
+                        lastResponse = httpClient.checkLicense(
+                            account, accountManager, androidId, packageInfo, packageName, request
+                        )
+                        if (lastResponse.result == LICENSED) {
+                            return lastResponse
+                        }
+                    }
                 }
             } else {
                 Log.d(TAG, "Not auto-purchasing $packageName as it is disabled by the user")

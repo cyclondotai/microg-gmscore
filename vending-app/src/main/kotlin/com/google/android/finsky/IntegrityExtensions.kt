@@ -5,6 +5,7 @@
 
 package com.google.android.finsky
 
+import android.accounts.Account
 import android.accounts.AccountManager
 import android.accounts.AccountManagerFuture
 import android.content.Context
@@ -20,8 +21,11 @@ import android.text.TextUtils
 import android.util.Base64
 import android.util.Log
 import androidx.core.content.edit
+import com.android.vending.AUTH_TOKEN_SCOPE
 import com.android.vending.VendingPreferences
 import com.android.vending.buildRequestHeaders
+import com.android.vending.licensing.LICENSED
+import com.android.vending.licensing.makeLicenseV2Request
 import com.android.vending.makeTimestamp
 import com.google.android.finsky.expressintegrityservice.ExpressIntegritySession
 import com.google.android.finsky.expressintegrityservice.IntermediateIntegrityResponseData
@@ -38,6 +42,8 @@ import com.google.crypto.tink.CleartextKeysetHandle
 import com.google.crypto.tink.KeysetHandle
 import com.google.crypto.tink.aead.AesGcmKeyManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okio.ByteString
 import okio.ByteString.Companion.decodeBase64
@@ -50,6 +56,7 @@ import org.microg.gms.utils.getFirstSignatureDigest
 import org.microg.gms.vending.PlayIntegrityData
 import org.microg.vending.billing.DEFAULT_ACCOUNT_TYPE
 import org.microg.vending.billing.GServices
+import org.microg.vending.billing.acquireFreeAppLicense
 import org.microg.vending.billing.core.HttpClient
 import org.microg.vending.proto.Timestamp
 import java.io.ByteArrayOutputStream
@@ -64,6 +71,7 @@ import java.security.MessageDigest
 import java.security.NoSuchAlgorithmException
 import java.security.ProviderException
 import java.security.spec.ECGenParameterSpec
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
 import kotlin.coroutines.suspendCoroutine
 
@@ -237,7 +245,11 @@ fun readAes128GcmBuilderFromClientKey(clientKey: ClientKey?): Aead? {
     }
 }
 
-suspend fun getIntegrityRequestWrapper(context: Context, expressIntegritySession: ExpressIntegritySession, accountName: String) = withContext(Dispatchers.IO) {
+suspend fun getIntegrityRequestWrapper(
+    context: Context,
+    expressIntegritySession: ExpressIntegritySession,
+    preferredAccountNames: List<String>,
+) = withContext(Dispatchers.IO) {
     fun getUpdatedWebViewRequestMode(webViewRequestMode: Int): Int {
         return when (webViewRequestMode) {
             in 0..2 -> webViewRequestMode + 1
@@ -245,15 +257,18 @@ suspend fun getIntegrityRequestWrapper(context: Context, expressIntegritySession
         }
     }
     val expressFilePB = getExpressFilePB(context)
-    expressFilePB.integrityRequestWrapper.filter { item ->
+    val matchingSession = expressFilePB.integrityRequestWrapper.filter { item ->
         TextUtils.equals(item.packageName, expressIntegritySession.packageName) && item.cloudProjectNumber == expressIntegritySession.cloudProjectNumber && getUpdatedWebViewRequestMode(
             expressIntegritySession.webViewRequestMode
         ) == getUpdatedWebViewRequestMode(
             item.webViewRequestMode ?: 0
         )
-    }.firstOrNull { item ->
-        TextUtils.equals(item.accountName, accountName)
     }
+    for (accountName in preferredAccountNames) {
+        val hit = matchingSession.firstOrNull { item -> TextUtils.equals(item.accountName, accountName) }
+        if (hit != null) return@withContext hit
+    }
+    null
 }
 
 fun fetchCertificateChain(context: Context, attestationChallenge: ByteArray?): List<ByteString> {
@@ -521,6 +536,117 @@ private suspend fun requestDeviceIntegrityToken(
     return requestExpressSyncData(context, authToken, tokenWrapper)
 }
 
+private const val PLAY_INTEGRITY_LICENSE_CACHE_PREFS = "play_integrity_license_cache"
+private const val PLAY_INTEGRITY_LICENSED_PREFIX = "licensed:"
+private const val PLAY_INTEGRITY_SKIP_PREFIX = "skip:"
+private const val PLAY_INTEGRITY_SKIP_TTL_MS = 15L * 60L * 1000L
+private val playIntegrityLicenseLocks = ConcurrentHashMap<String, Mutex>()
+
+private suspend fun getAuthTokenForAccount(
+    accountManager: AccountManager,
+    account: Account,
+    authTokenType: String,
+): String? = suspendCoroutine { continuation ->
+    accountManager.getAuthToken(account, authTokenType, false, { future: AccountManagerFuture<Bundle> ->
+        try {
+            val result = future.result.getString(AccountManager.KEY_AUTHTOKEN)
+            continuation.resume(result)
+        } catch (e: Exception) {
+            Log.w(TAG, "getAuthToken: ", e)
+            continuation.resume(null)
+        }
+    }, null)
+}
+
+internal fun orderedIntegrityAccountNames(context: Context, packageName: String): List<String> {
+    val accountNames = runCatching {
+        AccountManager.get(context).getAccountsByType(DEFAULT_ACCOUNT_TYPE).map { it.name }
+    }.getOrDefault(emptyList())
+    if (accountNames.isEmpty()) return listOf(RESULT_UN_AUTH)
+    val prefs = context.getSharedPreferences(PLAY_INTEGRITY_LICENSE_CACHE_PREFS, Context.MODE_PRIVATE)
+    val cachedLicensed = accountNames.filter {
+        prefs.getBoolean("$PLAY_INTEGRITY_LICENSED_PREFIX$it|$packageName", false)
+    }.toSet()
+    return orderPlayIntegrityAccountNames(accountNames, cachedLicensed)
+}
+
+internal suspend fun resolvePlayIntegrityAuth(
+    context: Context,
+    packageName: String,
+    versionCode: Int,
+    webViewRequestMode: Int = 0,
+): PlayIntegrityAccountResolution {
+    if (webViewRequestMode != 0) {
+        return PlayIntegrityAccountResolution(RESULT_UN_AUTH, "", licensed = false)
+    }
+    val accountManager = AccountManager.get(context)
+    val accounts = accountManager.getAccountsByType(DEFAULT_ACCOUNT_TYPE)
+    if (accounts.isEmpty()) {
+        Log.w(TAG, "resolvePlayIntegrityAuth: No Google account found")
+        return PlayIntegrityAccountResolution(RESULT_UN_AUTH, "", licensed = false)
+    }
+    val accountsByName = accounts.associateBy { it.name }
+    val mutex = playIntegrityLicenseLocks.computeIfAbsent(packageName) { Mutex() }
+    return mutex.withLock {
+        val prefs = context.getSharedPreferences(PLAY_INTEGRITY_LICENSE_CACHE_PREFS, Context.MODE_PRIVATE)
+        val cachedLicensed = accountsByName.keys.filter {
+            prefs.getBoolean("$PLAY_INTEGRITY_LICENSED_PREFIX$it|$packageName", false)
+        }.toSet()
+        val ensureLicense = runCatching {
+            VendingPreferences.isLicensingPurchaseFreeAppsEnabled(context)
+        }.getOrDefault(false)
+        val androidId = GServices.getString(context.contentResolver, "android_id", "1")?.toLongOrNull() ?: 1L
+        val httpClient = HttpClient()
+        val nowMs = System.currentTimeMillis()
+
+        resolvePlayIntegrityAccount(
+            accountNames = accounts.map { it.name },
+            cachedLicensedAccounts = cachedLicensed,
+            ensureLicense = ensureLicense,
+            isSkipCached = { accountName ->
+                val skippedAt = prefs.getLong("$PLAY_INTEGRITY_SKIP_PREFIX$accountName|$packageName", 0L)
+                skippedAt > 0L && nowMs >= skippedAt && nowMs - skippedAt < PLAY_INTEGRITY_SKIP_TTL_MS
+            },
+            fetchAuthToken = { accountName ->
+                val account = accountsByName[accountName] ?: return@resolvePlayIntegrityAccount null
+                getAuthTokenForAccount(accountManager, account, AUTH_TOKEN_SCOPE)
+            },
+            checkLicensed = { _, authToken ->
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        httpClient.makeLicenseV2Request(packageName, authToken, versionCode, androidId)?.result == LICENSED
+                    }.onFailure {
+                        Log.d(TAG, "Play license check failed for $packageName", it)
+                    }.getOrDefault(false)
+                }
+            },
+            acquireFreeLicense = { accountName ->
+                val account = accountsByName[accountName] ?: return@resolvePlayIntegrityAccount false
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        Log.d(TAG, "Acquiring free Play license for $packageName before Play Integrity")
+                        httpClient.acquireFreeAppLicense(context, account, packageName)
+                    }.onFailure {
+                        Log.w(TAG, "Free Play license acquisition failed for $packageName", it)
+                    }.getOrDefault(false)
+                }
+            },
+            onLicensed = { accountName ->
+                prefs.edit {
+                    putBoolean("$PLAY_INTEGRITY_LICENSED_PREFIX$accountName|$packageName", true)
+                    remove("$PLAY_INTEGRITY_SKIP_PREFIX$accountName|$packageName")
+                }
+                Log.d(TAG, "Play license confirmed for $packageName")
+            },
+            onAcquireFailed = { accountName ->
+                prefs.edit {
+                    putLong("$PLAY_INTEGRITY_SKIP_PREFIX$accountName|$packageName", System.currentTimeMillis())
+                }
+            },
+        )
+    }
+}
+
 // TODO: deduplicate with vending/extensions.kt
 suspend fun getAuthToken(context: Context, authTokenType: String): String {
     val accountManager = AccountManager.get(context)
@@ -529,17 +655,7 @@ suspend fun getAuthToken(context: Context, authTokenType: String): String {
     if (accounts.isEmpty()) {
         Log.w(TAG, "getAuthToken: No Google account found")
     } else for (account in accounts) {
-        val result = suspendCoroutine { continuation ->
-            accountManager.getAuthToken(account, authTokenType, false, { future: AccountManagerFuture<Bundle> ->
-                try {
-                    val result = future.result.getString(AccountManager.KEY_AUTHTOKEN)
-                    continuation.resume(result)
-                } catch (e: Exception) {
-                    Log.w(TAG, "getAuthToken: ", e)
-                    continuation.resume(null)
-                }
-            }, null)
-        }
+        val result = getAuthTokenForAccount(accountManager, account, authTokenType)
         if (result != null) {
             oauthToken = result
             break

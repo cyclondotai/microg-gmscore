@@ -36,7 +36,7 @@ suspend fun HttpClient.acquireFreeAppLicense(context: Context, account: Account,
             params = mapOf("doc" to packageName),
             adapter = GoogleApiResponse.ADAPTER
         ).payload?.detailsResponse
-    } catch (e: IOException) {
+    } catch (e: Exception) {
         Log.e(TAG, "Unable to auto-purchase $packageName because of a network error or unexpected response when gathering app data", e)
         return false
     }
