@@ -5,7 +5,6 @@
 
 package com.google.android.finsky.expressintegrityservice
 
-import android.accounts.AccountManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -56,11 +55,13 @@ import com.google.android.finsky.getIntegrityRequestWrapper
 import com.google.android.finsky.getPackageInfoCompat
 import com.google.android.finsky.getPlayCoreVersion
 import com.google.android.finsky.isNetworkConnected
+import com.google.android.finsky.lookupExpressWarmUpAccount
 import com.google.android.finsky.md5
 import com.google.android.finsky.model.IntegrityErrorCode
 import com.google.android.finsky.model.StandardIntegrityException
-import com.google.android.finsky.orderedIntegrityAccountNames
+import com.google.android.finsky.preferredIntegrityAccountNamesForRequest
 import com.google.android.finsky.readAes128GcmBuilderFromClientKey
+import com.google.android.finsky.recordExpressWarmUpSession
 import com.google.android.finsky.requestIntermediateIntegrity
 import com.google.android.finsky.resolvePlayIntegrityAuth
 import com.google.android.finsky.sha256
@@ -79,7 +80,6 @@ import okio.ByteString.Companion.toByteString
 import org.microg.gms.common.PackageUtils
 import org.microg.gms.profile.ProfileManager
 import org.microg.gms.vending.PlayIntegrityData
-import org.microg.vending.billing.DEFAULT_ACCOUNT_TYPE
 import org.microg.vending.proto.Timestamp
 import kotlin.random.Random
 
@@ -262,6 +262,7 @@ private class ExpressIntegrityServiceImpl(private val context: Context, override
                 validateIntermediateIntegrityResponse(intermediateIntegrityResponseData)
 
                 updateLocalExpressFilePB(context, intermediateIntegrityResponseData)
+                recordExpressWarmUpSession(context, expressIntegritySession, defaultAccountName)
 
                 visitData?.updateAppIntegrityContent(context, System.currentTimeMillis(), "$TAG visited success.", true)
                 callback?.onWarmResult(bundleOf(KEY_WARM_UP_SID to expressIntegritySession.sessionId))
@@ -324,13 +325,15 @@ private class ExpressIntegrityServiceImpl(private val context: Context, override
 
                 updateExpressSessionTime(context, expressIntegritySession, refreshWarmUpMethodTime = false, refreshRequestMethodTime = true)
 
-                val preferredAccountNames: List<String> = if (expressIntegritySession.webViewRequestMode != 0) {
-                    listOf(RESULT_UN_AUTH)
-                } else {
-                    orderedIntegrityAccountNames(context, callingPackageName) + RESULT_UN_AUTH
-                }
+                val boundAccountName = lookupExpressWarmUpAccount(expressIntegritySession)
+                val preferredAccountNames = preferredIntegrityAccountNamesForRequest(context, expressIntegritySession)
 
-                val integrityRequestWrapper = getIntegrityRequestWrapper(context, expressIntegritySession, preferredAccountNames)
+                val integrityRequestWrapper = getIntegrityRequestWrapper(
+                    context = context,
+                    expressIntegritySession = expressIntegritySession,
+                    preferredAccountNames = preferredAccountNames,
+                    boundAccountName = boundAccountName,
+                )
                 if (integrityRequestWrapper == null) {
                     Log.w(TAG, "integrityRequestWrapper is null")
                     callback?.onRequestResult(bundleOf(KEY_ERROR to IntegrityErrorCode.INTEGRITY_TOKEN_PROVIDER_INVALID))

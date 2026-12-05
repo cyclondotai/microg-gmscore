@@ -41,10 +41,13 @@ import com.google.crypto.tink.BinaryKeysetWriter
 import com.google.crypto.tink.CleartextKeysetHandle
 import com.google.crypto.tink.KeysetHandle
 import com.google.crypto.tink.aead.AesGcmKeyManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okio.ByteString
 import okio.ByteString.Companion.decodeBase64
 import okio.ByteString.Companion.encode
@@ -73,7 +76,6 @@ import java.security.ProviderException
 import java.security.spec.ECGenParameterSpec
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
-import kotlin.coroutines.suspendCoroutine
 
 const val INTEGRITY_PREFIX_ERROR = "ERROR :"
 const val INTEGRITY_FLOW_NAME = "pia_attest_e1"
@@ -249,6 +251,7 @@ suspend fun getIntegrityRequestWrapper(
     context: Context,
     expressIntegritySession: ExpressIntegritySession,
     preferredAccountNames: List<String>,
+    boundAccountName: String? = null,
 ) = withContext(Dispatchers.IO) {
     fun getUpdatedWebViewRequestMode(webViewRequestMode: Int): Int {
         return when (webViewRequestMode) {
@@ -269,6 +272,7 @@ suspend fun getIntegrityRequestWrapper(
         preferredAccountNames = preferredAccountNames,
         accountNameOf = { it.accountName },
         isExpired = { it.getExpirationTime() > INTERMEDIATE_INTEGRITY_HARD_EXPIRATION * 1000 },
+        boundAccountName = boundAccountName,
     )
 }
 
@@ -537,27 +541,92 @@ private suspend fun requestDeviceIntegrityToken(
     return requestExpressSyncData(context, authToken, tokenWrapper)
 }
 
-private const val PLAY_INTEGRITY_LICENSE_CACHE_PREFS = "play_integrity_license_cache"
-private const val PLAY_INTEGRITY_LICENSED_AT_PREFIX = "licensed_at:"
-private const val PLAY_INTEGRITY_SKIP_PREFIX = "skip:"
-private const val PLAY_INTEGRITY_LICENSED_TTL_MS = 7L * 24L * 60L * 60L * 1000L
-private const val PLAY_INTEGRITY_SKIP_TTL_MS = 15L * 60L * 1000L
-private val playIntegrityLicenseLocks = ConcurrentHashMap<String, Mutex>()
+internal const val PLAY_INTEGRITY_LICENSE_CACHE_PREFS = "play_integrity_license_cache"
+internal const val PLAY_INTEGRITY_LICENSED_AT_PREFIX = "licensed_at:"
+internal const val PLAY_INTEGRITY_SKIP_PREFIX = "skip:"
+private const val PLAY_INTEGRITY_LAST_WARMUP_ACCOUNT_PREFIX = "last_warmup_account:"
+internal const val PLAY_INTEGRITY_LICENSED_TTL_MS = 7L * 24L * 60L * 60L * 1000L
+internal const val PLAY_INTEGRITY_SKIP_TTL_MS = 15L * 60L * 1000L
+internal const val PLAY_INTEGRITY_AUTH_TOKEN_TIMEOUT_MS = 15_000L
+internal val playIntegrityLicenseLocks = ConcurrentHashMap<String, Mutex>()
+internal val expressWarmUpSessionStore = WarmUpSessionStore()
 
-private suspend fun getAuthTokenForAccount(
+private fun lastWarmUpAccountPrefKey(packageName: String, cloudProjectNumber: Long, webViewRequestMode: Int): String =
+    "$PLAY_INTEGRITY_LAST_WARMUP_ACCOUNT_PREFIX$packageName|$cloudProjectNumber|${normalizeWebViewRequestMode(webViewRequestMode)}"
+
+internal fun recordExpressWarmUpSession(
+    context: Context,
+    session: ExpressIntegritySession,
+    accountName: String,
+) {
+    val normalizedMode = normalizeWebViewRequestMode(session.webViewRequestMode)
+    expressWarmUpSessionStore.bind(
+        WarmUpSessionKey(
+            packageName = session.packageName,
+            cloudProjectNumber = session.cloudProjectNumber,
+            webViewRequestMode = normalizedMode,
+            sessionId = session.sessionId,
+        ),
+        accountName,
+    )
+    context.getSharedPreferences(PLAY_INTEGRITY_LICENSE_CACHE_PREFS, Context.MODE_PRIVATE).edit {
+        putString(lastWarmUpAccountPrefKey(session.packageName, session.cloudProjectNumber, normalizedMode), accountName)
+    }
+}
+
+internal fun lookupExpressWarmUpAccount(session: ExpressIntegritySession): String? =
+    expressWarmUpSessionStore.lookup(
+        WarmUpSessionKey(
+            packageName = session.packageName,
+            cloudProjectNumber = session.cloudProjectNumber,
+            webViewRequestMode = normalizeWebViewRequestMode(session.webViewRequestMode),
+            sessionId = session.originatingWarmUpSessionId,
+        )
+    )
+
+internal fun preferredIntegrityAccountNamesForRequest(
+    context: Context,
+    session: ExpressIntegritySession,
+): List<String> {
+    if (session.webViewRequestMode != 0) {
+        return listOf(RESULT_UN_AUTH)
+    }
+    val ordered = orderedIntegrityAccountNames(context, session.packageName)
+    val prefs = context.getSharedPreferences(PLAY_INTEGRITY_LICENSE_CACHE_PREFS, Context.MODE_PRIVATE)
+    val lastWarmed = prefs.getString(
+        lastWarmUpAccountPrefKey(session.packageName, session.cloudProjectNumber, session.webViewRequestMode),
+        null,
+    )
+    return buildList {
+        if (!lastWarmed.isNullOrBlank() && (lastWarmed == RESULT_UN_AUTH || lastWarmed in ordered)) {
+            add(lastWarmed)
+        }
+        addAll(ordered)
+        add(RESULT_UN_AUTH)
+    }.distinct()
+}
+
+internal suspend fun getAuthTokenForAccount(
     accountManager: AccountManager,
     account: Account,
     authTokenType: String,
-): String? = suspendCoroutine { continuation ->
-    accountManager.getAuthToken(account, authTokenType, false, { future: AccountManagerFuture<Bundle> ->
-        try {
-            val result = future.result.getString(AccountManager.KEY_AUTHTOKEN)
-            continuation.resume(result)
-        } catch (e: Exception) {
-            Log.w(TAG, "getAuthToken: ", e)
-            continuation.resume(null)
+    timeoutMs: Long = PLAY_INTEGRITY_AUTH_TOKEN_TIMEOUT_MS,
+): String? = withTimeoutOrNull(timeoutMs) {
+    suspendCancellableCoroutine { continuation ->
+        val future = accountManager.getAuthToken(account, authTokenType, false, { completedFuture: AccountManagerFuture<Bundle> ->
+            if (!continuation.isActive) return@getAuthToken
+            try {
+                val result = completedFuture.result.getString(AccountManager.KEY_AUTHTOKEN)
+                continuation.resume(result)
+            } catch (e: Exception) {
+                Log.w(TAG, "getAuthToken: ", e)
+                continuation.resume(null)
+            }
+        }, null)
+        continuation.invokeOnCancellation {
+            runCatching { future.cancel(true) }
         }
-    }, null)
+    }
 }
 
 internal fun orderedIntegrityAccountNames(context: Context, packageName: String): List<String> {
@@ -587,7 +656,9 @@ internal suspend fun resolvePlayIntegrityAuth(
         return PlayIntegrityAccountResolution(RESULT_UN_AUTH, "", licensed = false)
     }
     val accountManager = AccountManager.get(context)
-    val accounts = accountManager.getAccountsByType(DEFAULT_ACCOUNT_TYPE)
+    val accounts = withContext(Dispatchers.IO) {
+        accountManager.getAccountsByType(DEFAULT_ACCOUNT_TYPE)
+    }
     if (accounts.isEmpty()) {
         Log.w(TAG, "resolvePlayIntegrityAuth: No Google account found")
         return PlayIntegrityAccountResolution(RESULT_UN_AUTH, "", licensed = false)
@@ -604,16 +675,31 @@ internal suspend fun resolvePlayIntegrityAuth(
                 ttlMs = PLAY_INTEGRITY_LICENSED_TTL_MS,
             )
         }.toSet()
-        val ensureLicense = runCatching {
-            VendingPreferences.isLicensingPurchaseFreeAppsEnabled(context)
-        }.getOrDefault(false)
-        val androidId = GServices.getString(context.contentResolver, "android_id", "1")?.toLongOrNull() ?: 1L
+        val (checkExistingLicense, ensureLicense, androidId) = withContext(Dispatchers.IO) {
+            val licensingEnabled = try {
+                VendingPreferences.isLicensingEnabled(context)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                false
+            }
+            val purchaseFreeApps = try {
+                VendingPreferences.isLicensingPurchaseFreeAppsEnabled(context)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                false
+            }
+            val resolvedAndroidId = GServices.getString(context.contentResolver, "android_id", "1")?.toLongOrNull() ?: 1L
+            Triple(licensingEnabled || purchaseFreeApps, purchaseFreeApps, resolvedAndroidId)
+        }
         val httpClient = HttpClient()
 
         resolvePlayIntegrityAccount(
             accountNames = accounts.map { it.name },
             cachedLicensedAccounts = cachedLicensed,
             ensureLicense = ensureLicense,
+            checkExistingLicense = checkExistingLicense,
             isSkipCached = { accountName ->
                 isCacheEntryFresh(
                     cachedAtMs = prefs.getLong("$PLAY_INTEGRITY_SKIP_PREFIX$accountName|$packageName", 0L),
@@ -627,22 +713,28 @@ internal suspend fun resolvePlayIntegrityAuth(
             },
             checkLicensed = { _, authToken ->
                 withContext(Dispatchers.IO) {
-                    runCatching {
+                    try {
                         httpClient.makeLicenseV2Request(packageName, authToken, versionCode, androidId)?.result == LICENSED
-                    }.onFailure {
-                        Log.d(TAG, "Play license check failed for $packageName", it)
-                    }.getOrDefault(false)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.d(TAG, "Play license check failed for $packageName", e)
+                        false
+                    }
                 }
             },
             acquireFreeLicense = { accountName ->
                 val account = accountsByName[accountName] ?: return@resolvePlayIntegrityAccount false
                 withContext(Dispatchers.IO) {
-                    runCatching {
+                    try {
                         Log.d(TAG, "Acquiring free Play license for $packageName before Play Integrity")
                         httpClient.acquireFreeAppLicense(context, account, packageName)
-                    }.onFailure {
-                        Log.w(TAG, "Free Play license acquisition failed for $packageName", it)
-                    }.getOrDefault(false)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Free Play license acquisition failed for $packageName", e)
+                        false
+                    }
                 }
             },
             onLicensed = { accountName ->

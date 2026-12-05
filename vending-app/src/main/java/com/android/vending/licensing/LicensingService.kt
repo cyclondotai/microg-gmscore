@@ -128,7 +128,6 @@ class LicensingService : Service() {
             val accounts = accountManager.getAccountsByType(AuthConstants.DEFAULT_ACCOUNT_TYPE)
             val packageManager = packageManager
 
-            lateinit var lastResponse: LicenseResponse
             if (accounts.isEmpty()) {
                 handleNoAccounts(packageName, packageManager)
                 return null
@@ -136,40 +135,32 @@ class LicensingService : Service() {
             val accountsByName = accounts.associateBy { it.name }
             val orderedAccounts = orderPlayIntegrityAccountNames(accounts.map { it.name })
                 .mapNotNull { accountsByName[it] }
+                .ifEmpty { accounts.toList() }
 
-            for (account: Account in orderedAccounts) {
-                lastResponse = httpClient.checkLicense(
-                    account, accountManager, androidId, packageInfo, packageName, request
-                )
-
-                if (lastResponse.result == LICENSED) {
-                    return lastResponse
-                }
-            }
-
-            // Attempt to acquire license if app is free ("auto-purchase")
-            if (isLicensingPurchaseFreeAppsEnabled(this@LicensingService)) {
-                Log.d(TAG, "Attempting to acquire license for free app $packageName")
-                for (account: Account in orderedAccounts) {
-                    if (httpClient.acquireFreeAppLicense(
-                            this@LicensingService,
-                            account,
-                            packageName
-                        )
-                    ) {
-                        lastResponse = httpClient.checkLicense(
-                            account, accountManager, androidId, packageInfo, packageName, request
-                        )
-                        if (lastResponse.result == LICENSED) {
-                            return lastResponse
-                        }
-                    }
-                }
+            val purchaseFreeApps = isLicensingPurchaseFreeAppsEnabled(this@LicensingService)
+            if (purchaseFreeApps) {
+                Log.d(TAG, "Auto-purchase of free apps is enabled for $packageName")
             } else {
                 Log.d(TAG, "Not auto-purchasing $packageName as it is disabled by the user")
             }
 
-            return lastResponse
+            return resolveLicenseAcrossAccounts(
+                accounts = orderedAccounts,
+                purchaseFreeApps = purchaseFreeApps,
+                checkAccount = { account ->
+                    httpClient.checkLicense(
+                        account, accountManager, androidId, packageInfo, packageName, request
+                    )
+                },
+                acquireFreeApp = { account ->
+                    Log.d(TAG, "Attempting to acquire license for free app $packageName")
+                    httpClient.acquireFreeAppLicense(
+                        this@LicensingService,
+                        account,
+                        packageName
+                    )
+                },
+            )
         }
 
         private fun handleNoAccounts(packageName: String, packageManager: PackageManager) {

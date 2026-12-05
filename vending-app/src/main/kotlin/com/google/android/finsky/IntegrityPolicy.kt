@@ -58,6 +58,40 @@ internal fun orderPlayIntegrityAccountNames(
     )
 }
 
+internal fun normalizeWebViewRequestMode(webViewRequestMode: Int): Int =
+    webViewRequestMode.takeIf { it in 0..2 } ?: 0
+
+internal data class WarmUpSessionKey(
+    val packageName: String,
+    val cloudProjectNumber: Long,
+    val webViewRequestMode: Int,
+    val sessionId: Long,
+)
+
+internal class WarmUpSessionStore(private val maxEntries: Int = 256) {
+    private val sessions = object : LinkedHashMap<WarmUpSessionKey, String>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<WarmUpSessionKey, String>?): Boolean =
+            size > maxEntries
+    }
+
+    @Synchronized
+    fun bind(key: WarmUpSessionKey, accountName: String) {
+        if (key.sessionId == 0L || accountName.isBlank()) return
+        sessions[key.copy(webViewRequestMode = normalizeWebViewRequestMode(key.webViewRequestMode))] = accountName
+    }
+
+    @Synchronized
+    fun lookup(key: WarmUpSessionKey): String? {
+        if (key.sessionId == 0L) return null
+        return sessions[key.copy(webViewRequestMode = normalizeWebViewRequestMode(key.webViewRequestMode))]
+    }
+
+    @Synchronized
+    fun clear() {
+        sessions.clear()
+    }
+}
+
 internal fun isCacheEntryFresh(cachedAtMs: Long, nowMs: Long, ttlMs: Long): Boolean =
     cachedAtMs > 0L && nowMs >= cachedAtMs && nowMs - cachedAtMs < ttlMs
 
@@ -66,7 +100,12 @@ internal fun <T> selectIntegrityRequestWrapper(
     preferredAccountNames: List<String>,
     accountNameOf: (T) -> String?,
     isExpired: (T) -> Boolean,
+    boundAccountName: String? = null,
 ): T? {
+    if (boundAccountName != null) {
+        return candidates.firstOrNull { accountNameOf(it) == boundAccountName && !isExpired(it) }
+            ?: candidates.firstOrNull { accountNameOf(it) == boundAccountName }
+    }
     for (accountName in preferredAccountNames) {
         val hit = candidates.firstOrNull { accountNameOf(it) == accountName && !isExpired(it) }
         if (hit != null) return hit
@@ -94,38 +133,60 @@ internal suspend fun resolvePlayIntegrityAccount(
     acquireFreeLicense: suspend (accountName: String) -> Boolean,
     onLicensed: (accountName: String) -> Unit,
     onAcquireFailed: (accountName: String) -> Unit,
+    checkExistingLicense: Boolean = ensureLicense,
 ): PlayIntegrityAccountResolution {
-    val ordered = orderPlayIntegrityAccountNames(accountNames, cachedLicensedAccounts)
-    var fallback: PlayIntegrityAccountResolution? = null
-
-    for (accountName in ordered) {
-        val authToken = fetchAuthToken(accountName)?.takeIf { it.isNotEmpty() } ?: continue
-        if (fallback == null) {
-            fallback = PlayIntegrityAccountResolution(accountName, authToken, licensed = false)
+    if (!checkExistingLicense && !ensureLicense) {
+        val preserved = LinkedHashSet<String>(accountNames.size)
+        for (name in accountNames) {
+            if (name.isNotBlank()) preserved.add(name)
         }
-        if (!ensureLicense) {
+        for (accountName in preserved) {
+            val authToken = fetchAuthToken(accountName)?.takeIf { it.isNotEmpty() } ?: continue
             return PlayIntegrityAccountResolution(
                 accountName = accountName,
                 authToken = authToken,
                 licensed = accountName in cachedLicensedAccounts,
             )
         }
+        return PlayIntegrityAccountResolution(RESULT_UN_AUTH, "", licensed = false)
+    }
+
+    val ordered = orderPlayIntegrityAccountNames(accountNames, cachedLicensedAccounts)
+    val authenticated = mutableListOf<Pair<String, String>>()
+
+    // Pass 1: prefer cached or live-verified entitlements across all eligible accounts
+    // before attempting any free-app purchase. Purchase backoff never suppresses entitlement checks.
+    for (accountName in ordered) {
+        val authToken = fetchAuthToken(accountName)?.takeIf { it.isNotEmpty() } ?: continue
+        authenticated += accountName to authToken
         if (accountName in cachedLicensedAccounts) {
             return PlayIntegrityAccountResolution(accountName, authToken, licensed = true)
-        }
-        if (isSkipCached(accountName)) {
-            continue
         }
         if (checkLicensed(accountName, authToken)) {
             onLicensed(accountName)
             return PlayIntegrityAccountResolution(accountName, authToken, licensed = true)
         }
-        if (acquireFreeLicense(accountName)) {
-            onLicensed(accountName)
-            return PlayIntegrityAccountResolution(accountName, authToken, licensed = true)
-        }
-        onAcquireFailed(accountName)
     }
 
-    return fallback ?: PlayIntegrityAccountResolution(RESULT_UN_AUTH, "", licensed = false)
+    // Pass 2: if auto-purchase is enabled and no account is licensed yet, try acquiring a free license
+    // on accounts not currently in purchase backoff.
+    if (ensureLicense) {
+        for ((accountName, authToken) in authenticated) {
+            if (isSkipCached(accountName)) {
+                continue
+            }
+            if (acquireFreeLicense(accountName)) {
+                onLicensed(accountName)
+                return PlayIntegrityAccountResolution(accountName, authToken, licensed = true)
+            }
+            onAcquireFailed(accountName)
+        }
+    }
+
+    val fallback = authenticated.firstOrNull()
+    return if (fallback != null) {
+        PlayIntegrityAccountResolution(fallback.first, fallback.second, licensed = false)
+    } else {
+        PlayIntegrityAccountResolution(RESULT_UN_AUTH, "", licensed = false)
+    }
 }

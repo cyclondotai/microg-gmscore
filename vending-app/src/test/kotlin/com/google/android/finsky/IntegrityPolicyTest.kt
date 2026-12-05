@@ -3,8 +3,15 @@ package com.google.android.finsky
 
 import com.google.android.finsky.model.IntegrityErrorCode
 import com.google.android.finsky.model.StandardIntegrityException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -71,9 +78,31 @@ class IntegrityPolicyTest {
         assertEquals("personal@gmail.com", result.accountName)
         assertEquals("tok-personal@gmail.com", result.authToken)
         assertTrue(result.licensed)
-        assertEquals(listOf("personal@gmail.com"), checked)
+        assertEquals(listOf("personal@gmail.com", "work@corp.com"), checked)
         assertEquals(listOf("personal@gmail.com"), acquired)
         assertEquals(listOf("personal@gmail.com"), cachedLicensed)
+    }
+
+    @Test fun existingLicenseOnSecondAccountWinsWithoutPurchasingOnFirst() = runBlocking {
+        val checked = mutableListOf<String>()
+        val acquired = mutableListOf<String>()
+
+        val result = resolvePlayIntegrityAccount(
+            accountNames = listOf("personal@gmail.com", "work@corp.com"),
+            cachedLicensedAccounts = emptySet(),
+            ensureLicense = true,
+            isSkipCached = { false },
+            fetchAuthToken = { "tok-$it" },
+            checkLicensed = { name, _ -> checked += name; name == "work@corp.com" },
+            acquireFreeLicense = { name -> acquired += name; true },
+            onLicensed = {},
+            onAcquireFailed = {},
+        )
+
+        assertEquals("work@corp.com", result.accountName)
+        assertTrue(result.licensed)
+        assertEquals(listOf("personal@gmail.com", "work@corp.com"), checked)
+        assertTrue(acquired.isEmpty())
     }
 
     @Test fun fallsThroughToSecondAccountWhenFirstCannotAcquireLicense() = runBlocking {
@@ -155,8 +184,10 @@ class IntegrityPolicyTest {
         assertFalse(result.licensed)
     }
 
-    @Test fun skipCachedAccountDefersToNextAccount() = runBlocking {
+    @Test fun purchaseBackoffDoesNotSuppressEntitlementCheck() = runBlocking {
         val checked = mutableListOf<String>()
+        val acquired = mutableListOf<String>()
+        val licensed = mutableListOf<String>()
 
         val result = resolvePlayIntegrityAccount(
             accountNames = listOf("first@gmail.com", "second@gmail.com"),
@@ -164,15 +195,123 @@ class IntegrityPolicyTest {
             ensureLicense = true,
             isSkipCached = { it == "first@gmail.com" },
             fetchAuthToken = { "tok-$it" },
-            checkLicensed = { name, _ -> checked += name; true },
-            acquireFreeLicense = { false },
+            checkLicensed = { name, _ -> checked += name; name == "first@gmail.com" },
+            acquireFreeLicense = { name -> acquired += name; false },
+            onLicensed = { licensed += it },
+            onAcquireFailed = {},
+        )
+
+        assertEquals("first@gmail.com", result.accountName)
+        assertTrue(result.licensed)
+        assertEquals(listOf("first@gmail.com"), checked)
+        assertTrue(acquired.isEmpty())
+        assertEquals(listOf("first@gmail.com"), licensed)
+    }
+
+    @Test fun purchaseBackoffSkipsPurchaseAttemptAndFallsThroughToNextAccount() = runBlocking {
+        val checked = mutableListOf<String>()
+        val acquired = mutableListOf<String>()
+
+        val result = resolvePlayIntegrityAccount(
+            accountNames = listOf("first@gmail.com", "second@gmail.com"),
+            cachedLicensedAccounts = emptySet(),
+            ensureLicense = true,
+            isSkipCached = { it == "first@gmail.com" },
+            fetchAuthToken = { "tok-$it" },
+            checkLicensed = { name, _ -> checked += name; false },
+            acquireFreeLicense = { name -> acquired += name; name == "second@gmail.com" },
             onLicensed = {},
             onAcquireFailed = {},
         )
 
         assertEquals("second@gmail.com", result.accountName)
         assertTrue(result.licensed)
-        assertEquals(listOf("second@gmail.com"), checked)
+        assertEquals(listOf("first@gmail.com", "second@gmail.com"), checked)
+        assertEquals(listOf("second@gmail.com"), acquired)
+    }
+
+    @Test fun allAccountsSkipCachedSkipsAllPurchasesAndFallsBack() = runBlocking {
+        val checked = mutableListOf<String>()
+        var acquireCalls = 0
+
+        val result = resolvePlayIntegrityAccount(
+            accountNames = listOf("first@gmail.com", "second@gmail.com"),
+            cachedLicensedAccounts = emptySet(),
+            ensureLicense = true,
+            isSkipCached = { true },
+            fetchAuthToken = { "tok-$it" },
+            checkLicensed = { name, _ -> checked += name; false },
+            acquireFreeLicense = { acquireCalls++; true },
+            onLicensed = {},
+            onAcquireFailed = {},
+        )
+
+        assertEquals("first@gmail.com", result.accountName)
+        assertFalse(result.licensed)
+        assertEquals(listOf("first@gmail.com", "second@gmail.com"), checked)
+        assertEquals(0, acquireCalls)
+    }
+
+    @Test fun ensureLicenseFalseStillFindsLicensedWorkspaceWhenLicensingEnabled() = runBlocking {
+        var acquireCalls = 0
+
+        val result = resolvePlayIntegrityAccount(
+            accountNames = listOf("work@corp.com", "personal@gmail.com"),
+            cachedLicensedAccounts = emptySet(),
+            ensureLicense = false,
+            checkExistingLicense = true,
+            isSkipCached = { false },
+            fetchAuthToken = { "tok-$it" },
+            checkLicensed = { name, _ -> name == "work@corp.com" },
+            acquireFreeLicense = { acquireCalls++; true },
+            onLicensed = {},
+            onAcquireFailed = {},
+        )
+
+        assertEquals("work@corp.com", result.accountName)
+        assertTrue(result.licensed)
+        assertEquals(0, acquireCalls)
+    }
+
+    @Test fun licensingDisabledPreservesOriginalAccountOrderWithoutProbing() = runBlocking {
+        var checkCalls = 0
+        var acquireCalls = 0
+
+        val result = resolvePlayIntegrityAccount(
+            accountNames = listOf("work@corp.com", "personal@gmail.com"),
+            cachedLicensedAccounts = emptySet(),
+            ensureLicense = false,
+            checkExistingLicense = false,
+            isSkipCached = { false },
+            fetchAuthToken = { "tok-$it" },
+            checkLicensed = { _, _ -> checkCalls++; true },
+            acquireFreeLicense = { acquireCalls++; true },
+            onLicensed = {},
+            onAcquireFailed = {},
+        )
+
+        assertEquals("work@corp.com", result.accountName)
+        assertFalse(result.licensed)
+        assertEquals(0, checkCalls)
+        assertEquals(0, acquireCalls)
+    }
+
+    @Test fun missingAuthTokenSkipsFirstAccountAndUsesNext() = runBlocking {
+        val result = resolvePlayIntegrityAccount(
+            accountNames = listOf("broken@gmail.com", "working@gmail.com"),
+            cachedLicensedAccounts = emptySet(),
+            ensureLicense = true,
+            isSkipCached = { false },
+            fetchAuthToken = { if (it == "broken@gmail.com") null else "tok-$it" },
+            checkLicensed = { _, _ -> true },
+            acquireFreeLicense = { false },
+            onLicensed = {},
+            onAcquireFailed = {},
+        )
+
+        assertEquals("working@gmail.com", result.accountName)
+        assertEquals("tok-working@gmail.com", result.authToken)
+        assertTrue(result.licensed)
     }
 
     @Test fun noAccountsReturnsUnauth() = runBlocking {
@@ -218,5 +357,85 @@ class IntegrityPolicyTest {
             isExpired = { it.expired },
         )
         assertEquals("old@gmail.com", allExpired?.account)
+    }
+
+    @Test fun warmUpSessionBindingSelectsExactAccountWrapperWhenAccountAvailabilityChanges() {
+        data class Wrapper(val account: String, val expired: Boolean, val tag: String)
+        val store = WarmUpSessionStore()
+        val key1 = WarmUpSessionKey("com.anthropic.claude", 123L, webViewRequestMode = 0, sessionId = 101L)
+        val key2 = WarmUpSessionKey("com.anthropic.claude", 123L, webViewRequestMode = 0, sessionId = 202L)
+        store.bind(key1, "accountA@gmail.com")
+        // Account A's auth fails on warm-up 2, so warm-up 2 succeeds under B while A still has a fresh wrapper.
+        store.bind(key2, "accountB@gmail.com")
+
+        val candidates = listOf(
+            Wrapper("accountA@gmail.com", expired = false, tag = "wrapper-A"),
+            Wrapper("accountB@gmail.com", expired = false, tag = "wrapper-B"),
+        )
+        val preferredOrder = listOf("accountA@gmail.com", "accountB@gmail.com")
+
+        val forSession2 = selectIntegrityRequestWrapper(
+            candidates = candidates,
+            preferredAccountNames = preferredOrder,
+            accountNameOf = { it.account },
+            isExpired = { it.expired },
+            boundAccountName = store.lookup(key2),
+        )
+        assertEquals("wrapper-B", forSession2?.tag)
+
+        val forSession1 = selectIntegrityRequestWrapper(
+            candidates = candidates,
+            preferredAccountNames = preferredOrder,
+            accountNameOf = { it.account },
+            isExpired = { it.expired },
+            boundAccountName = store.lookup(key1),
+        )
+        assertEquals("wrapper-A", forSession1?.tag)
+
+        // If the bound account's wrapper expired, do NOT silently switch to another account's wrapper.
+        val boundExpired = selectIntegrityRequestWrapper(
+            candidates = listOf(
+                Wrapper("accountA@gmail.com", expired = false, tag = "wrapper-A"),
+                Wrapper("accountB@gmail.com", expired = true, tag = "wrapper-B-expired"),
+            ),
+            preferredAccountNames = preferredOrder,
+            accountNameOf = { it.account },
+            isExpired = { it.expired },
+            boundAccountName = store.lookup(key2),
+        )
+        assertEquals("wrapper-B-expired", boundExpired?.tag)
+    }
+
+    @Test fun cancelledAuthWaitReleasesPackageMutexForNextCaller() = runBlocking {
+        val mutex = Mutex()
+        val enteredLock = CompletableDeferred<Unit>()
+        val futureCancelled = AtomicBoolean(false)
+
+        val firstCaller = launch {
+            mutex.withLock {
+                enteredLock.complete(Unit)
+                suspendCancellableCoroutine<String?> { continuation ->
+                    continuation.invokeOnCancellation { futureCancelled.set(true) }
+                }
+            }
+        }
+
+        enteredLock.await()
+        assertTrue(mutex.isLocked)
+
+        val secondEntered = CompletableDeferred<Unit>()
+        val secondCaller = launch {
+            mutex.withLock {
+                secondEntered.complete(Unit)
+            }
+        }
+
+        firstCaller.cancel()
+        withTimeout(2_000L) {
+            secondEntered.await()
+        }
+        secondCaller.join()
+        assertTrue(futureCancelled.get())
+        assertFalse(mutex.isLocked)
     }
 }
