@@ -16,6 +16,7 @@ import android.os.RemoteException
 import android.util.Log
 import com.android.vending.VendingPreferences.isLicensingEnabled
 import com.android.vending.VendingPreferences.isLicensingPurchaseFreeAppsEnabled
+import com.google.android.finsky.orderPlayIntegrityAccountNames
 import kotlinx.coroutines.runBlocking
 import org.microg.gms.auth.AuthConstants
 import org.microg.gms.profile.ProfileManager.ensureInitialized
@@ -75,7 +76,7 @@ class LicensingService : Service() {
              */
             if (response?.result == LICENSED && response is V2Response) {
                 val bundle = Bundle()
-                Log.e(TAG, "checkLicenseV2 jwt: ${response.jwt}")
+                Log.d(TAG, "checkLicenseV2: delivering LICENSED JWT (${response.jwt?.length ?: 0} chars)")
                 bundle.putString(KEY_V2_RESULT_JWT, response.jwt)
 
                 try {
@@ -127,40 +128,39 @@ class LicensingService : Service() {
             val accounts = accountManager.getAccountsByType(AuthConstants.DEFAULT_ACCOUNT_TYPE)
             val packageManager = packageManager
 
-            lateinit var lastResponse: LicenseResponse
             if (accounts.isEmpty()) {
                 handleNoAccounts(packageName, packageManager)
                 return null
-            } else for (account: Account in accounts) {
-
-                lastResponse = httpClient.checkLicense(
-                    account, accountManager, androidId, packageInfo, packageName, request
-                )
-
-                if (lastResponse.result == LICENSED) {
-                    return lastResponse;
-                }
             }
+            val accountsByName = accounts.associateBy { it.name }
+            val orderedAccounts = orderPlayIntegrityAccountNames(accounts.map { it.name })
+                .mapNotNull { accountsByName[it] }
+                .ifEmpty { accounts.toList() }
 
-            // Attempt to acquire license if app is free ("auto-purchase")
-            if (isLicensingPurchaseFreeAppsEnabled(this@LicensingService)) {
-                Log.d(TAG, "Attempting to acquire license for free app $packageName")
-                val firstAccount = accounts[0]
-                if (httpClient.acquireFreeAppLicense(
-                        this@LicensingService,
-                        firstAccount,
-                        packageName
-                    )
-                ) {
-                    lastResponse = httpClient.checkLicense(
-                        firstAccount, accountManager, androidId, packageInfo, packageName, request
-                    )
-                }
+            val purchaseFreeApps = isLicensingPurchaseFreeAppsEnabled(this@LicensingService)
+            if (purchaseFreeApps) {
+                Log.d(TAG, "Auto-purchase of free apps is enabled for $packageName")
             } else {
                 Log.d(TAG, "Not auto-purchasing $packageName as it is disabled by the user")
             }
 
-            return lastResponse
+            return resolveLicenseAcrossAccounts(
+                accounts = orderedAccounts,
+                purchaseFreeApps = purchaseFreeApps,
+                checkAccount = { account ->
+                    httpClient.checkLicense(
+                        account, accountManager, androidId, packageInfo, packageName, request
+                    )
+                },
+                acquireFreeApp = { account ->
+                    Log.d(TAG, "Attempting to acquire license for free app $packageName")
+                    httpClient.acquireFreeAppLicense(
+                        this@LicensingService,
+                        account,
+                        packageName
+                    )
+                },
+            )
         }
 
         private fun handleNoAccounts(packageName: String, packageManager: PackageManager) {
