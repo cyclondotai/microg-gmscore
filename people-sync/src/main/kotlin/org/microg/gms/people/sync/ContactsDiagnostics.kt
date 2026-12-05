@@ -46,3 +46,40 @@ object ContactsDiagnostics {
             (api?.let { " http_status=${it.status} reason=${it.reason ?: "UNKNOWN"} api_code=${it.code ?: "UNKNOWN"}" } ?: "")
     }
 }
+
+/** Per-pass count-only, vocabulary-only sync findings (never contact values, IDs, or server messages). */
+class SyncDiagnostics {
+    private val skipReasons = linkedMapOf<String, Int>()
+    private val degradedReasons = linkedMapOf<String, Int>()
+    private val partialFailures = linkedSetOf<String>()
+
+    fun recordSkip(reason: String) {
+        val token = sanitize(reason)
+        skipReasons[token] = (skipReasons[token] ?: 0) + 1
+    }
+    fun recordDegraded(reason: String) {
+        val token = sanitize(reason)
+        degradedReasons[token] = (degradedReasons[token] ?: 0) + 1
+    }
+    fun recordPartialFailure(token: String) {
+        if (partialFailures.size < 8 && token.matches(Regex("[A-Z][A-Z0-9_]{0,63}"))) partialFailures.add(token)
+        else if (partialFailures.size < 8) partialFailures.add("UNKNOWN")
+    }
+    fun skipCounts(): Map<String, Int> = skipReasons.toMap()
+    fun degradedCounts(): Map<String, Int> = degradedReasons.toMap()
+    fun partialFailureTokens(): Set<String> = partialFailures.toSet()
+    fun hasFindings(): Boolean = skipReasons.isNotEmpty() || degradedReasons.isNotEmpty() || partialFailures.isNotEmpty()
+
+    fun format(): String = buildList {
+        if (skipReasons.isNotEmpty()) add("skip_reasons=" + skipReasons.entries.joinToString(",") { "${it.key}:${it.value}" })
+        if (degradedReasons.isNotEmpty()) add("degraded=" + degradedReasons.entries.joinToString(",") { "${it.key}:${it.value}" })
+        if (partialFailures.isNotEmpty()) add("partial=" + partialFailures.joinToString(","))
+    }.joinToString(" ")
+
+    fun summary(stage: String): String = "stage=${sanitize(stage)}" + format().takeIf { it.isNotEmpty() }?.let { " $it" }.orEmpty()
+
+    companion object {
+        private fun sanitize(token: String): String =
+            if (token.matches(Regex("[a-z][a-z0-9_]{0,47}"))) token else "unknown"
+    }
+}

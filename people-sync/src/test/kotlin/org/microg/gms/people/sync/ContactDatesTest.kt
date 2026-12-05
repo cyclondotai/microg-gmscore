@@ -11,8 +11,31 @@ class ContactDatesTest {
         for (text in listOf("1980-01-02", "2000-02-29", "--02-29")) {
             assertEquals(text, ContactDates.format(ContactDates.parse(text)!!))
         }
-        for (text in listOf("2001-02-29", "--04-31", "--00-01", "bad", "1980-1-2")) assertNull(ContactDates.parse(text))
+        assertEquals("--05-12", ContactDates.format(ContactDates.parse("05/12")!!))
+        for (text in listOf("2001-02-29", "--04-31", "--00-01", "bad", "1980-1-2", "13/01", "March 5")) assertNull(ContactDates.parse(text))
         assertNull(ContactDates.format(JSONObject().put("year", 1980)))
+    }
+    @Test fun epochMillisConvertsRegularAndYearlessUtcDates() {
+        assertNull(ContactDates.fromEpochMillis(0L))
+        // 1985-07-14T00:00:00Z
+        val regular = java.util.GregorianCalendar(java.util.TimeZone.getTimeZone("UTC"), Locale.ROOT).apply {
+            gregorianChange = java.util.Date(Long.MIN_VALUE); clear(); set(1985, 6, 14, 0, 0, 0)
+        }.timeInMillis
+        assertEquals("1985-07-14", ContactDates.format(ContactDates.fromEpochMillis(regular)!!))
+        // Proleptic year 0 (ERA=BC, YEAR=1) -> yearless --03-09, matching GMS fxsa.g
+        val yearless = java.util.GregorianCalendar(java.util.TimeZone.getTimeZone("UTC"), Locale.ROOT).apply {
+            gregorianChange = java.util.Date(Long.MIN_VALUE); clear()
+            set(java.util.GregorianCalendar.ERA, java.util.GregorianCalendar.BC)
+            set(1, 2, 9, 0, 0, 0)
+        }.timeInMillis
+        assertEquals("--03-09", ContactDates.format(ContactDates.fromEpochMillis(yearless)!!))
+        // Earlier BC date (YEAR=2 BC) is rejected
+        val earlierBc = java.util.GregorianCalendar(java.util.TimeZone.getTimeZone("UTC"), Locale.ROOT).apply {
+            gregorianChange = java.util.Date(Long.MIN_VALUE); clear()
+            set(java.util.GregorianCalendar.ERA, java.util.GregorianCalendar.BC)
+            set(2, 2, 9, 0, 0, 0)
+        }.timeInMillis
+        assertNull(ContactDates.fromEpochMillis(earlierBc))
     }
     @Test fun serializedDatesRemainAsciiInNonLatinLocales() {
         val previous = Locale.getDefault()

@@ -89,19 +89,47 @@ class PrivatePeopleApiTest {
         assertEquals(0, people[1].json.getJSONArray("emailAddresses").length())
         assertFalse(people.toString().contains("Profile"))
     }
-    @Test fun unknownSourceAndMalformedScalarQuarantineTheWholeEntry() {
-        for (mutate in listOf<(JSONObject) -> Unit>(
-            { it.getJSONArray("name").getJSONObject(0).put("givenName", 12) },
-            { it.getJSONArray("name").getJSONObject(0).getJSONObject("metadata").put("encodedContainerId", "42") },
-            { it.getJSONObject("metadata").getJSONObject("identityInfo").getJSONArray("sourceIds").getJSONObject(0).remove("sourceEtag") },
-            { it.getJSONObject("metadata").remove("contactId") },
-            { it.getJSONArray("birthday").getJSONObject(0).getJSONObject("calendarDay").put("day", 42) },
-            { it.getJSONArray("name").getJSONObject(0).getJSONObject("metadata").put("otherDedupedContainers", JSONArray().put(JSONObject().put("containerType", "CONTACT").put("id", "23"))) }
-        )) {
+    @Test fun contactLevelMalformedMetadataQuarantinesTheContact() {
+        val cases = listOf<Pair<(JSONObject) -> Any?, String>>(
+            Pair({ it.getJSONObject("metadata").getJSONObject("identityInfo").getJSONArray("sourceIds").getJSONObject(0).remove("sourceEtag") }, "missing_etag"),
+            Pair({ it.getJSONObject("metadata").remove("contactId") }, "missing_contact_id"),
+            Pair({ it.put("personId", "bad-id") }, "invalid_person_id"),
+            Pair({
+                it.getJSONObject("metadata").getJSONObject("identityInfo").getJSONArray("sourceIds")
+                    .put(JSONObject().put("containerType", "CONTACT").put("id", "17").put("sourceEtag", "conflicting-etag"))
+            }, "conflicting_etag")
+        )
+        for ((mutate, expectedReason) in cases) {
             val raw = person(); mutate(raw)
-            val api = PrivatePeopleApi(HttpTransport { _, _, _ -> HttpReply(200, JSONObject().put("people", JSONArray().put(raw)).put("nextSyncToken", "next").toString()) }, context)
+            val diagnostics = SyncDiagnostics()
+            val api = PrivatePeopleApi(HttpTransport { _, _, _ -> HttpReply(200, JSONObject().put("people", JSONArray().put(raw)).put("nextSyncToken", "next").toString()) }, context, diagnostics = diagnostics)
             val page = api.list(null, null)
-            assertTrue(page.people.isEmpty()); assertEquals(1, page.skipped); assertTrue("people/fsa_17" in page.unreadableResources)
+            assertTrue(expectedReason, page.people.isEmpty()); assertEquals(expectedReason, 1, page.skipped)
+            assertTrue(expectedReason, "people/fsa_17" in page.unreadableResources)
+            assertEquals(expectedReason, 1, diagnostics.skipCounts()[expectedReason])
+        }
+    }
+    @Test fun itemLevelMalformedValuesDegradeOnlyThatFieldAndHoldEdits() {
+        val cases = listOf<Triple<(JSONObject) -> Any?, String, String>>(
+            Triple({ it.getJSONArray("name").getJSONObject(0).put("givenName", 12) }, "names", "item_malformed"),
+            Triple({ it.getJSONArray("name").getJSONObject(0).getJSONObject("metadata").put("encodedContainerId", "42") }, "names", "item_foreign_container"),
+            Triple({ it.getJSONArray("name").getJSONObject(0).remove("metadata") }, "names", "item_missing_metadata"),
+            Triple({ it.getJSONArray("birthday").getJSONObject(0).getJSONObject("calendarDay").put("day", 42) }, "birthdays", "date_unparseable"),
+            Triple({ it.getJSONArray("name").getJSONObject(0).getJSONObject("metadata").put("otherDedupedContainers", JSONArray().put(JSONObject().put("containerType", "CONTACT").put("id", "23"))) }, "names", "deduped_contact")
+        )
+        for ((mutate, expectedField, expectedReason) in cases) {
+            val raw = person(); mutate(raw)
+            val diagnostics = SyncDiagnostics()
+            val api = PrivatePeopleApi(HttpTransport { _, _, _ -> HttpReply(200, JSONObject().put("people", JSONArray().put(raw)).put("nextSyncToken", "next").toString()) }, context, diagnostics = diagnostics)
+            val page = api.list(null, null)
+            assertEquals(expectedReason, 0, page.skipped); assertEquals(expectedReason, 1, page.people.size)
+            val contact = page.people.single()
+            assertEquals(expectedReason, "people/fsa_17", contact.resource)
+            assertEquals(expectedReason, 1, diagnostics.degradedCounts()[expectedReason])
+            // Edits to the degraded field must be held so whole-array writes never drop server data.
+            assertThrows(expectedReason, UnsupportedContactEdit::class.java) {
+                api.prepareUpdate(contact, setOf(expectedField), JSONObject().put(expectedField, JSONArray()))
+            }
         }
     }
     @Test fun partialSnapshotKeepsStoredCopyCheckpointAndAllDeletionCandidates() {
@@ -201,9 +229,12 @@ class PrivatePeopleApiTest {
     @Test fun explicitPartialFailureHoldsCheckpointAndDeletions() {
         val store = Store(); store.apply(PrivatePeopleApi.normalize(person()).single(), null, true); store.saved = "old"
         val reply = JSONObject(fixture("deleted")).put("partialFailureStates", JSONArray().put("EMAIL_LOOKUP_QUOTA_THROTTLED"))
-        val api = PrivatePeopleApi(HttpTransport { _, _, _ -> HttpReply(200, reply.toString()) }, context)
-        assertEquals(1, ContactsSync(api, store) { SyncMode.DOWNLOAD }.sync().skipped)
+        val diagnostics = SyncDiagnostics()
+        val api = PrivatePeopleApi(HttpTransport { _, _, _ -> HttpReply(200, reply.toString()) }, context, diagnostics = diagnostics)
+        val report = ContactsSync(api, store, diagnostics) { SyncMode.DOWNLOAD }.sync()
+        assertEquals(0, report.skipped); assertTrue(report.partialFailure)
         assertNotNull(store.row); assertEquals("old", store.saved); assertEquals(0, store.removed)
+        assertEquals(setOf("EMAIL_LOOKUP_QUOTA_THROTTLED"), diagnostics.partialFailureTokens())
     }
     @Test fun accessCheckDoesNotAcceptAnEmptyOrErrorEnvelope() {
         for (reply in listOf("{}", """{"error":{"status":"PERMISSION_DENIED"}}""")) {
@@ -261,6 +292,144 @@ class PrivatePeopleApiTest {
             """{"nextPageToken":"page","nextSyncToken":"premature"}""") }, context)
         assertNull(api.list(null, null).nextSync)
         assertNull(api.listGroups(null, null).nextSync)
+    }
+    @Test fun bestiesProductMembershipImportsCleanlyAndRoundTripsOnStar() {
+        val raw = person()
+        val meta = JSONObject().put("containerType", "CONTACT").put("encodedContainerId", "17")
+        raw.put("contactGroupMembership", JSONArray()
+            .put(JSONObject().put("metadata", meta).put("systemContactGroupId", "MY_CONTACTS"))
+            .put(JSONObject().put("metadata", meta).put("productContactGroupId", "PRODUCT_BESTIES").put("contactGroupId", "productBesties")))
+        var sentBody: JSONObject? = null
+        val api = PrivatePeopleApi(HttpTransport { method, _, body ->
+            if (method == "GET") HttpReply(200, JSONObject().put("people", JSONArray().put(raw)).put("nextSyncToken", "next").toString())
+            else {
+                sentBody = JSONObject(body!!)
+                HttpReply(200, JSONObject().put("personResponse", JSONObject().put("status", "SUCCESS")
+                    .put("responseStatus", JSONObject().put("code", 0)).put("person", raw)).toString())
+            }
+        }, context, canUpload = { true })
+        val page = api.list(null, null)
+        assertEquals(0, page.skipped); assertEquals(1, page.people.size)
+        val contact = page.people.single()
+        assertEquals(setOf(PrivatePeopleApi.groupResource("myContacts")), Memberships.resources(contact))
+        // Starring a Bestie must succeed and echo the product membership back so Besties status isn't erased.
+        val updatedMemberships = setOf("myContacts", "starred").map(PrivatePeopleApi::groupResource).toSet()
+        val payload = JSONObject().put("memberships", Memberships.json(updatedMemberships))
+        api.update(contact, setOf("memberships"), api.prepareUpdate(contact, setOf("memberships"), payload))
+        val outgoing = sentBody!!.getJSONArray("contactGroupMembership")
+        val productEntries = (0 until outgoing.length()).map { outgoing.getJSONObject(it) }.filter { it.has("productContactGroupId") }
+        assertEquals(1, productEntries.size)
+        assertEquals("PRODUCT_BESTIES", productEntries.single().getString("productContactGroupId"))
+        assertEquals("productBesties", productEntries.single().getString("contactGroupId"))
+        assertEquals("17", productEntries.single().getJSONObject("metadata").getString("encodedContainerId"))
+    }
+    @Test fun canonicalSystemGroupEnumsAndUnknownMembershipIdsDoNotDropContact() {
+        val raw = person()
+        val meta = JSONObject().put("containerType", "CONTACT").put("encodedContainerId", "17")
+        raw.put("contactGroupMembership", JSONArray()
+            .put(JSONObject().put("metadata", meta).put("systemContactGroupId", "MY_CONTACTS"))
+            .put(JSONObject().put("metadata", meta).put("systemContactGroupId", "CHAT_BUDDIES"))
+            .put(JSONObject().put("metadata", meta).put("systemContactGroupId", "BLOCKED"))
+            .put(JSONObject().put("metadata", meta).put("systemContactGroupId", "ALL")))
+        val contact = PrivatePeopleApi.normalize(raw).single()
+        assertEquals(setOf("myContacts", "chatBuddies", "blocked", "all").map(PrivatePeopleApi::groupResource).toSet(),
+            Memberships.resources(contact))
+        assertEquals(0, contact.json.getJSONArray("_privateUnsupported").length())
+        // Unknown system enum, non-hex contactGroupId, and disagreeing IDs degrade memberships without dropping contact.
+        raw.getJSONArray("contactGroupMembership")
+            .put(JSONObject().put("metadata", meta).put("systemContactGroupId", "FUTURE_SYSTEM_GROUP"))
+            .put(JSONObject().put("metadata", meta).put("contactGroupId", "not-hex-id"))
+            .put(JSONObject().put("metadata", meta).put("contactGroupId", "42").put("systemContactGroupId", "FRIENDS"))
+        val diagnostics = SyncDiagnostics()
+        val api = PrivatePeopleApi(HttpTransport { _, _, _ -> HttpReply(200, JSONObject().put("people", JSONArray().put(raw)).put("nextSyncToken", "next").toString()) }, context, diagnostics = diagnostics)
+        val page = api.list(null, null)
+        assertEquals(0, page.skipped); assertEquals(1, page.people.size)
+        assertTrue(PrivatePeopleApi.groupResource("42") in Memberships.resources(page.people.single()))
+        assertEquals(1, diagnostics.degradedCounts()["membership_unknown_system"])
+        assertEquals(1, diagnostics.degradedCounts()["membership_invalid_group_id"])
+        assertEquals(1, diagnostics.degradedCounts()["membership_id_mismatch"])
+        assertThrows(UnsupportedContactEdit::class.java) {
+            api.prepareUpdate(page.people.single(), setOf("memberships"), JSONObject().put("memberships", JSONArray()))
+        }
+    }
+    @Test fun dateMsAndTextBirthdaysAndEventsParseWithoutDroppingContact() {
+        val raw = person()
+        val meta = JSONObject().put("containerType", "CONTACT").put("encodedContainerId", "17")
+        val yearlessMs = java.util.GregorianCalendar(java.util.TimeZone.getTimeZone("UTC"), java.util.Locale.ROOT).apply {
+            gregorianChange = java.util.Date(Long.MIN_VALUE); clear()
+            set(java.util.GregorianCalendar.ERA, java.util.GregorianCalendar.BC); set(1, 4, 21, 0, 0, 0)
+        }.timeInMillis
+        val regularMs = java.util.GregorianCalendar(java.util.TimeZone.getTimeZone("UTC"), java.util.Locale.ROOT).apply {
+            gregorianChange = java.util.Date(Long.MIN_VALUE); clear(); set(1990, 9, 15, 0, 0, 0)
+        }.timeInMillis
+        raw.put("birthday", JSONArray()
+            .put(JSONObject().put("metadata", meta).put("dateMs", yearlessMs.toString()))
+            .put(JSONObject().put("metadata", meta).put("value", "05/12"))
+            .put(JSONObject().put("metadata", meta).put("value", "March 5")))
+        raw.put("event", JSONArray()
+            .put(JSONObject().put("metadata", meta).put("dateMs", regularMs).put("type", "anniversary"))
+            .put(JSONObject().put("metadata", meta).put("calendarDay", JSONObject().put("year", 2020)).put("type", "other")))
+        val diagnostics = SyncDiagnostics()
+        val api = PrivatePeopleApi(HttpTransport { _, _, _ -> HttpReply(200, JSONObject().put("people", JSONArray().put(raw)).put("nextSyncToken", "next").toString()) }, context, diagnostics = diagnostics)
+        val page = api.list(null, null)
+        assertEquals(0, page.skipped); assertEquals(1, page.people.size)
+        val contact = page.people.single()
+        assertEquals(2, contact.json.getJSONArray("birthdays").length())
+        assertEquals("--05-21", ContactDates.format(contact.json.getJSONArray("birthdays").getJSONObject(0).getJSONObject("date")))
+        assertEquals("--05-12", ContactDates.format(contact.json.getJSONArray("birthdays").getJSONObject(1).getJSONObject("date")))
+        assertEquals(1, contact.json.getJSONArray("events").length())
+        assertEquals("1990-10-15", ContactDates.format(contact.json.getJSONArray("events").getJSONObject(0).getJSONObject("date")))
+        assertEquals(2, diagnostics.degradedCounts()["date_unparseable"])
+        assertThrows(UnsupportedContactEdit::class.java) { api.prepareUpdate(contact, setOf("birthdays"), JSONObject().put("birthdays", JSONArray())) }
+        assertThrows(UnsupportedContactEdit::class.java) { api.prepareUpdate(contact, setOf("events"), JSONObject().put("events", JSONArray())) }
+    }
+    @Test fun dedupedProfileWithContactContainerIncludesFieldAndHoldsEdits() {
+        val raw = person()
+        raw.put("email", JSONArray().put(JSONObject().put("value", "deduped@example.invalid").put("metadata", JSONObject()
+            .put("containerType", "PROFILE")
+            .put("otherDedupedContainers", JSONArray().put(JSONObject().put("containerType", "CONTACT").put("id", "17"))))))
+        val diagnostics = SyncDiagnostics()
+        val api = PrivatePeopleApi(HttpTransport { _, _, _ -> HttpReply(200, JSONObject().put("people", JSONArray().put(raw)).put("nextSyncToken", "next").toString()) }, context, diagnostics = diagnostics)
+        val page = api.list(null, null)
+        assertEquals(0, page.skipped); assertEquals(1, page.people.size)
+        val contact = page.people.single()
+        assertEquals("deduped@example.invalid", contact.json.getJSONArray("emailAddresses").getJSONObject(0).getString("value"))
+        assertEquals(1, diagnostics.degradedCounts()["deduped_contact"])
+        assertThrows(UnsupportedContactEdit::class.java) { api.prepareUpdate(contact, setOf("emailAddresses"), JSONObject().put("emailAddresses", JSONArray())) }
+    }
+    @Test fun mergedPersonIsolatesBadContactAndKeepsHealthySibling() {
+        val raw = person()
+        raw.getJSONObject("metadata").getJSONArray("contactId").put("35")
+        raw.getJSONObject("metadata").getJSONObject("identityInfo").getJSONArray("sourceIds")
+            .put(JSONObject().put("containerType", "CONTACT").put("id", "23")) // missing sourceEtag
+        val diagnostics = SyncDiagnostics()
+        val api = PrivatePeopleApi(HttpTransport { _, _, _ -> HttpReply(200, JSONObject().put("people", JSONArray().put(raw)).put("nextSyncToken", "next").toString()) }, context, diagnostics = diagnostics)
+        val page = api.list(null, null)
+        assertEquals(listOf("people/fsa_17"), page.people.map { it.resource })
+        assertEquals(1, page.skipped); assertEquals(setOf("people/fsa_23"), page.unreadableResources)
+        assertEquals(1, diagnostics.skipCounts()["missing_etag"])
+    }
+    @Test fun multipleContactPhotosPickPrimaryOrFirstWithoutDroppingContact() {
+        val raw = person()
+        val meta = JSONObject().put("containerType", "CONTACT").put("encodedContainerId", "17")
+        raw.put("photo", JSONArray()
+            .put(JSONObject().put("metadata", meta).put("url", "https://lh3.googleusercontent.com/first").put("photoToken", "tok1").put("isDefault", false))
+            .put(JSONObject().put("metadata", meta).put("url", "https://lh3.googleusercontent.com/second").put("photoToken", "tok2").put("isDefault", false)))
+        val firstSelected = PrivatePeopleApi.normalize(raw).single()
+        assertNotNull(ContactPhotos.reference(firstSelected))
+        // When the second photo is marked containerPrimary, it wins over the first.
+        raw.getJSONArray("photo").getJSONObject(1).put("metadata", JSONObject(meta.toString()).put("containerPrimary", true))
+        val secondSelected = PrivatePeopleApi.normalize(raw).single()
+        assertNotEquals(ContactPhotos.reference(firstSelected), ContactPhotos.reference(secondSelected))
+    }
+    @Test fun extraSourceIdsAreIgnoredAndNewestLastUpdatedMicrosWins() {
+        val raw = person()
+        val sources = raw.getJSONObject("metadata").getJSONObject("identityInfo").getJSONArray("sourceIds")
+        sources.getJSONObject(0).put("lastUpdatedMicros", "100")
+        sources.put(JSONObject().put("containerType", "CONTACT").put("id", "17").put("sourceEtag", "newer-etag").put("lastUpdatedMicros", "200"))
+        sources.put(JSONObject().put("containerType", "CONTACT").put("id", "99").put("sourceEtag", "extra-unlisted"))
+        val contact = PrivatePeopleApi.normalize(raw).single()
+        assertEquals("people/fsa_17", contact.resource); assertEquals("newer-etag", contact.etag)
     }
 
 }

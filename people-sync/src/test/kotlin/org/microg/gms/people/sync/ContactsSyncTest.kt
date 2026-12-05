@@ -404,10 +404,22 @@ class ContactsSyncTest {
         assertEquals(fields(name = "Alicia", phone = "999"), store.rows.getValue(1).fields)
         assertTrue(store.rows.getValue(1).dirty); assertEquals(1, api.writes)
     }
-    @Test fun duplicatePageDoesNotWriteAnyContacts() {
-        val store = Store(); val api = Api().apply { page = { _, next -> Page(listOf(person()), if (next == null) "next" else null, "bad") } }
-        assertThrows(IllegalStateException::class.java) { ContactsSync(api, store) { SyncMode.DOWNLOAD }.sync() }
-        assertTrue(store.rows.isEmpty()); assertNull(store.token)
+    @Test fun identicalDuplicateAcrossPagesIsDeduplicatedCleanly() {
+        val store = Store(); val api = Api().apply { page = { _, next -> Page(listOf(person()), if (next == null) "next" else null, "ok") } }
+        val report = ContactsSync(api, store) { SyncMode.DOWNLOAD }.sync()
+        assertEquals(0, report.skipped); assertEquals(1, store.rows.size); assertEquals("ok", store.token)
+    }
+    @Test fun conflictingDuplicateAcrossPagesQuarantinesOnlyThatContact() {
+        val store = Store(); val diagnostics = SyncDiagnostics()
+        val api = Api().apply {
+            page = { _, next ->
+                if (next == null) Page(listOf(person("a", "e1"), person("b", "eb")), "next", null)
+                else Page(listOf(person("a", "e2", fields(name = "Changed"))), null, "cursor")
+            }
+        }
+        val report = ContactsSync(api, store, diagnostics) { SyncMode.DOWNLOAD }.sync()
+        assertEquals(1, report.skipped); assertEquals(listOf("people/b"), store.rows.values.map { it.resource })
+        assertNull(store.token); assertEquals(mapOf("duplicate_conflict" to 1), diagnostics.skipCounts())
     }
     @Test fun missingCheckpointCannotDeleteOrWrite() {
         val store = Store(); val api = Api().apply { page = { _, _ -> Page(listOf(person()), null, null) } }

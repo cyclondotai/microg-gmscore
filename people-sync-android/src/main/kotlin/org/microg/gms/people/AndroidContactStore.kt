@@ -472,7 +472,7 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
         }
         val memberships = if (groupStore != null) Memberships.resources(person) else emptySet()
         val membershipIds = memberships.map { resource -> groupStore!!.id(resource)
-            ?: groupApi?.let { groupStore.resolve(resource, it) } ?: throw UnreadableContact() }
+            ?: groupApi?.let { groupStore.resolve(resource, it) } ?: throw UnreadableContact("unresolved_group") }
         val operations = arrayListOf<ContentProviderOperation>()
         existing?.let { operations.add(assertVersion(it)) }
         val rawIndex = operations.size

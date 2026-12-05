@@ -37,4 +37,21 @@ class ContactsDiagnosticsTest {
         api.checkAccess()
         assertEquals(1, requests)
     }
+    @Test fun syncDiagnosticsRetainsOnlyAllowlistedCountsAndEnums() {
+        val diag = SyncDiagnostics()
+        assertFalse(diag.hasFindings())
+        diag.recordSkip("missing_etag")
+        diag.recordSkip("missing_etag")
+        diag.recordSkip("Secret Contact Name")
+        diag.recordDegraded("date_unparseable")
+        diag.recordPartialFailure("EMAIL_LOOKUP_QUOTA_THROTTLED")
+        diag.recordPartialFailure("secret text")
+        assertTrue(diag.hasFindings())
+        val formatted = diag.format()
+        assertTrue(formatted.contains("skip_reasons=missing_etag:2,unknown:1"))
+        assertTrue(formatted.contains("degraded=date_unparseable:1"))
+        assertTrue(formatted.contains("partial=EMAIL_LOOKUP_QUOTA_THROTTLED,UNKNOWN"))
+        assertFalse(formatted.contains("Secret")); assertFalse(formatted.contains("secret"))
+        assertTrue(diag.summary("partial").startsWith("stage=partial "))
+    }
 }

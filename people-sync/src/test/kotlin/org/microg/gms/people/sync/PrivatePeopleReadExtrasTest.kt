@@ -166,4 +166,25 @@ class PrivatePeopleReadExtrasTest {
         ContactsSync(api, store) { SyncMode.DOWNLOAD }.sync()
         assertEquals(3, requests); assertEquals(251, rows.size); assertEquals("final-sync", checkpoint)
     }
+    @Test fun unknownSystemGroupIsSkippedSilentlyAndFormattedValueOrSystemFallbackWorks() {
+        val diagnostics = SyncDiagnostics()
+        val groupsJson = JSONArray()
+            .put(JSONObject().put("result", JSONObject().put("id", JSONObject().put("id", "futureSystemGroup"))
+                .put("groupType", JSONObject().put("type", "SYSTEM_CONTACT_GROUP"))))
+            .put(JSONObject().put("result", JSONObject().put("id", JSONObject().put("id", "chatBuddies"))
+                .put("groupType", JSONObject().put("type", "SYSTEM_CONTACT_GROUP"))))
+            .put(JSONObject().put("fingerprint", "f-hi").put("result", JSONObject().put("id", JSONObject().put("id", "ffffffffffffffff"))
+                .put("name", JSONObject().put("value", "").put("formattedValue", "Display Only"))
+                .put("groupType", JSONObject().put("type", "CONTACT_GROUP"))))
+        val api = PrivatePeopleApi(HttpTransport { _, _, _ ->
+            HttpReply(200, JSONObject().put("groups", groupsJson).put("nextSyncToken", "g-next").toString())
+        }, context, diagnostics = diagnostics)
+        val page = api.listGroups(null, null)
+        assertEquals(0, page.skipped); assertTrue(page.unreadable.isEmpty())
+        assertEquals(2, page.groups.size)
+        assertEquals("Chat contacts", page.groups[0].name)
+        assertEquals(PrivatePeopleApi.groupResource("ffffffffffffffff"), page.groups[1].resource)
+        assertEquals("Display Only", page.groups[1].name)
+        assertEquals(1, diagnostics.degradedCounts()["group_unknown_system"])
+    }
 }
