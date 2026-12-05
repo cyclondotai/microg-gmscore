@@ -6,6 +6,7 @@ import android.content.ContentProviderClient
 import android.content.ContentProviderOperation
 import android.content.ContentValues
 import android.content.ContentUris
+import android.provider.ContactsContract.CommonDataKinds.Event
 import android.provider.ContactsContract.CommonDataKinds.Photo
 import android.provider.ContactsContract.CommonDataKinds.GroupMembership
 import java.io.ByteArrayOutputStream
@@ -115,7 +116,10 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
             .put("backend", backendOwner).put("fields", checkpointBinding).put("token", token).toString().toByteArray(Charsets.UTF_8))
     }
     override fun project(person: Person) = ContactFieldMapper.fields(ContactFieldMapper.rows(person)).toMutableMap().apply {
-        if (groupStore != null) put("memberships", Memberships.field(Memberships.resources(person)))
+        if (groupStore != null) {
+            val visible = Memberships.resources(person).filterNot { groupApi?.isIgnoredGroup(it) == true }.toSet()
+            put("memberships", Memberships.field(visible))
+        }
     }
     private fun state(id: Long): JSONObject = provider.query(RawContacts.CONTENT_URI, arrayOf(RawContacts.SYNC2), rawScope(id), args, null)!!.use {
         check(it.moveToFirst()); it.getString(0)?.let(::JSONObject) ?: JSONObject()
@@ -337,7 +341,7 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
         val signature = importSignature(candidate)
         val signatures = importSignatures(json)
         val sameFields = importFields(candidate.fields) in setOf(importFields(keeper.fields), importFields(keeper.baseline))
-        val remoteBlocksPhoto = remote != null && (remote.deleted || ContactPhotos.reference(remote) != null)
+        val remoteBlocksPhoto = remote != null && (remote.deleted || remote.photoUnreadable() || ContactPhotos.reference(remote) != null)
         var copyPhoto = signature !in signatures && sameFields && candidate.hasPhoto && !keeper.hasPhoto &&
             prefs.mode == SyncMode.TWO_WAY && !remoteBlocksPhoto && !json.optBoolean("_photoDeleted") &&
             photoBaseline(json) == null && (json.isNull("_photoRemote") || json.optString("_photoRemote").isEmpty())
@@ -346,7 +350,7 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
             // List snapshots can lag behind a recent cloud photo write or deletion; verify via direct read before
             // copying the local photo and deleting the imported row.
             val live = fetch(keeperResource)
-            if (live == null || live.deleted || ContactPhotos.reference(live) != null) copyPhoto = false
+            if (live == null || live.deleted || live.photoUnreadable() || ContactPhotos.reference(live) != null) copyPhoto = false
         }
         // Google re-encodes and resizes every uploaded photo, so a copy's photo bytes never match the photo Google serves
         // back. With the same contact data (and either a matching source ID or a non-name field, so two different people
@@ -422,16 +426,31 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
     }
     /** The SYNC2 that [write] stores for [person], carrying photo and import state over from [previous]. */
     private fun baseline(person: Person, previous: JSONObject?): String = JSONObject().apply {
-        for ((key, value) in project(person)) put(key, org.json.JSONArray(value))
-        val ref = ContactPhotos.reference(person)
+        val incomplete = person.incompleteFields()
+        for ((key, value) in project(person)) {
+            if (key in incomplete && previous != null && previous.has(key)) put(key, previous.get(key))
+            else put(key, org.json.JSONArray(value))
+        }
         if (previous != null) {
             previous.optJSONObject("_photo")?.let { put("_photo", it) }
             previous.optJSONArray("_imports")?.let { put("_imports", it) }
-            val hadRemote = !previous.isNull("_photoRemote") && previous.optString("_photoRemote").isNotEmpty()
-            if (ref == null && (previous.optBoolean("_photoDeleted") || hadRemote)) put("_photoDeleted", true)
         }
-        put("_photoRemote", ref ?: JSONObject.NULL)
-        put("_photoRevision", ContactPhotos.revision(person))
+        if (person.photoUnreadable()) {
+            if (previous != null) {
+                if (previous.has("_photoRemote")) put("_photoRemote", previous.get("_photoRemote"))
+                if (previous.has("_photoRevision")) put("_photoRevision", previous.get("_photoRevision"))
+                if (previous.optBoolean("_photoDeleted")) put("_photoDeleted", true)
+            }
+            put("_photoUnreadable", true)
+        } else {
+            val ref = ContactPhotos.reference(person)
+            if (previous != null) {
+                val hadRemote = !previous.isNull("_photoRemote") && previous.optString("_photoRemote").isNotEmpty()
+                if (ref == null && (previous.optBoolean("_photoDeleted") || hadRemote)) put("_photoDeleted", true)
+            }
+            put("_photoRemote", ref ?: JSONObject.NULL)
+            put("_photoRevision", ContactPhotos.revision(person))
+        }
     }.toString()
     private fun photoDirty(existing: LocalContact?): Boolean {
         if (existing == null) return false
@@ -453,7 +472,9 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
             JSONObject(it.getString(0)) to (it.getLong(1) != 0L)
         }
         // The same values write() would store; a legacy baseline (e.g. without memberships) differs and is rewritten.
+        val membershipsIncomplete = "memberships" in remote.incompleteFields()
         val expectedStarred = when {
+            membershipsIncomplete -> starred
             groupStore != null -> (groupStore.starredResource ?: STARRED) in Memberships.resources(remote)
             privateBackend && remote.json.has("_privateStarred") -> remote.json.getBoolean("_privateStarred")
             else -> starred
@@ -470,9 +491,18 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
             val legacy = contact(existing.id)
             if (legacy.unsupported) throw UnreadableContact() // Do not reinterpret pre-mapping native edits as cloud changes.
         }
-        val memberships = if (groupStore != null) Memberships.resources(person) else emptySet()
-        val membershipIds = memberships.map { resource -> groupStore!!.id(resource)
-            ?: groupApi?.let { groupStore.resolve(resource, it) } ?: throw UnreadableContact("unresolved_group") }
+        val preserved = if (existing != null && previous != null) person.incompleteFields().filter { previous.has(it) }.toSet() else emptySet()
+        val updateMemberships = groupStore != null && "memberships" !in preserved
+        val memberships = if (updateMemberships) Memberships.resources(person) else emptySet()
+        // Resolve groups BEFORE computing baseline() so newly discovered ignored system groups are excluded from SYNC2 too.
+        val membershipIds = mutableListOf<Long>()
+        if (updateMemberships) for (resource in memberships) {
+            if (groupApi?.isIgnoredGroup(resource) == true) continue
+            val existingId = groupStore!!.id(resource)
+            if (existingId != null) membershipIds.add(existingId)
+            else if (groupApi != null) groupStore.resolveOrIgnore(resource, groupApi)?.let(membershipIds::add)
+            else throw UnreadableContact("unresolved_group")
+        }
         val operations = arrayListOf<ContentProviderOperation>()
         existing?.let { operations.add(assertVersion(it)) }
         val rawIndex = operations.size
@@ -481,24 +511,38 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
             put(RawContacts.SOURCE_ID, person.resource); put(RawContacts.SYNC1, person.etag)
             put(RawContacts.SYNC2, baseline(remoteBaseline, previous)); putNull(RawContacts.SYNC3); put(RawContacts.SYNC4, backendOwner)
             put(RawContacts.DIRTY, if (dirty || photoDirty(existing)) 1 else 0)
-            if (groupStore != null) put(RawContacts.STARRED, if ((groupStore?.starredResource ?: STARRED) in memberships) 1 else 0)
+            if (updateMemberships) put(RawContacts.STARRED, if ((groupStore?.starredResource ?: STARRED) in memberships) 1 else 0)
             put(RawContacts.RAW_CONTACT_IS_READ_ONLY, if (readOnly || prefs.mode != SyncMode.TWO_WAY) 1 else 0)
-            if (groupStore == null && privateBackend && person.json.has("_privateStarred")) put(RawContacts.STARRED, if (person.json.getBoolean("_privateStarred")) 1 else 0)
+            if (groupStore == null && "memberships" !in preserved && privateBackend && person.json.has("_privateStarred")) {
+                put(RawContacts.STARRED, if (person.json.getBoolean("_privateStarred")) 1 else 0)
+            }
         }
         operations.add(if (existing == null) ContentProviderOperation.newInsert(syncUri(RawContacts.CONTENT_URI)).withValues(values).build()
             else ContentProviderOperation.newUpdate(syncUri(RawContacts.CONTENT_URI)).withSelection(rawScope(existing.id), args).withValues(values).withExpectedCount(1).build())
         if (existing != null) {
-            operations.add(ContentProviderOperation.newDelete(syncUri(Data.CONTENT_URI)).withSelection(
-                "${Data.RAW_CONTACT_ID}=? AND ${Data.MIMETYPE} IN (${ContactFieldMapper.managedMimes.joinToString(",") { "?" }})",
-                arrayOf(existing.id.toString()) + ContactFieldMapper.managedMimes).build())
+            val deleteMimes = ContactFieldMapper.specs.filter { it.field !in preserved }.map { it.mime }.toMutableSet()
+            val preserveBirthdays = "birthdays" in preserved
+            val preserveEvents = "events" in preserved
+            if (!preserveBirthdays && !preserveEvents) deleteMimes.add(Event.CONTENT_ITEM_TYPE)
+            if (deleteMimes.isNotEmpty()) {
+                operations.add(ContentProviderOperation.newDelete(syncUri(Data.CONTENT_URI)).withSelection(
+                    "${Data.RAW_CONTACT_ID}=? AND ${Data.MIMETYPE} IN (${deleteMimes.joinToString(",") { "?" }})",
+                    arrayOf(existing.id.toString()) + deleteMimes).build())
+            }
+            if (preserveBirthdays != preserveEvents) {
+                val eventPredicate = if (preserveEvents) "${Event.TYPE}=?" else "(${Event.TYPE} IS NULL OR ${Event.TYPE}!=?)"
+                operations.add(ContentProviderOperation.newDelete(syncUri(Data.CONTENT_URI)).withSelection(
+                    "${Data.RAW_CONTACT_ID}=? AND ${Data.MIMETYPE}=? AND $eventPredicate",
+                    arrayOf(existing.id.toString(), Event.CONTENT_ITEM_TYPE, Event.TYPE_BIRTHDAY.toString())).build())
+            }
         }
-        if (groupStore != null) {
+        if (updateMemberships) {
             val delete = ContentProviderOperation.newDelete(syncUri(Data.CONTENT_URI)).withSelection(
                 "${Data.RAW_CONTACT_ID}=? AND ${Data.MIMETYPE}=?", arrayOf((existing?.id ?: 0L).toString(), GroupMembership.CONTENT_ITEM_TYPE))
             if (existing == null) delete.withSelectionBackReference(0, rawIndex)
             operations.add(delete.build())
         }
-        val rows = ContactFieldMapper.rows(person) + membershipIds.map { id -> ContentValues().apply {
+        val rows = ContactFieldMapper.rows(person, preserved) + membershipIds.map { id -> ContentValues().apply {
             put(Data.MIMETYPE, GroupMembership.CONTENT_ITEM_TYPE); put(GroupMembership.GROUP_ROW_ID, id)
         } }
         for (row in rows) {
@@ -540,11 +584,18 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
         else {
             val sent = existing.pending?.optJSONObject("local")?.let { ContactsSync.jsonFields(it) } ?: existing.fields
             val merged = JSONObject(remote.json.toString())
+            val remainingIncomplete = remote.incompleteFields().toMutableSet()
             for (field in PeopleApi.EDITABLE_FIELDS) {
                 if ((current.fields[field] ?: "[]") != (sent[field] ?: "[]")) {
-                    merged.put(field, org.json.JSONArray(if (field == "memberships") Memberships.merge(sent[field], current.fields[field], project(remote)[field]) else current.fields[field] ?: "[]"))
+                    val value = if (field == "memberships" && field !in remainingIncomplete) {
+                        Memberships.merge(sent[field], current.fields[field], project(remote)[field])
+                    } else current.fields[field] ?: "[]"
+                    merged.put(field, org.json.JSONArray(value))
+                    remainingIncomplete.remove(field)
                 }
             }
+            if (remainingIncomplete.isEmpty()) merged.remove("_privateIncomplete")
+            else merged.put("_privateIncomplete", org.json.JSONArray(remainingIncomplete.toList()))
             // Merge unchanged fields from the server, retain subsequent local
             // edits, and keep the actual server response as the next baseline.
             write(Person.parse(merged), current, prefs.mode != SyncMode.TWO_WAY, remote, true)
@@ -590,7 +641,7 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
     private fun photoContact(row: LocalContact, state: JSONObject, token: String, unreadable: Boolean) = PhotoContact(row, token,
         photoBaseline(state), if (state.isNull("_photoRemote")) null else state.optString("_photoRemote").takeIf { it.isNotEmpty() }, unreadable,
         if (state.isNull("_photoRevision")) null else state.optString("_photoRevision"),
-        remoteKnownNone = state.has("_photoRemote") && state.isNull("_photoRemote"))
+        remoteKnownNone = state.has("_photoRemote") && state.isNull("_photoRemote") && !state.optBoolean("_photoUnreadable"))
     /**
      * Reads raw contact columns and photo rows only, never names, numbers or labels: photo sync visits every contact each
      * pass, but writes only a few. The returned contacts carry no fields or baseline; the photo write paths reload their row.
@@ -677,6 +728,7 @@ class AndroidContactStore(private val provider: ContentProviderClient, private v
         else if (token != ContactPhotos.NONE || ref != null) remove("_photoDeleted")
         put("_photo", JSONObject().put("token", token).put("remote", ref ?: JSONObject.NULL).put("revision", ContactPhotos.revision(remote)).put("hash", hash ?: JSONObject.NULL))
         put("_photoRemote", ref ?: JSONObject.NULL); put("_photoRevision", ContactPhotos.revision(remote))
+        remove("_photoUnreadable")
     }
     override fun completePhoto(existing: PhotoContact, remote: Person, sentToken: String, remoteHash: String?) {
         check(prefs.mode != SyncMode.OFF)

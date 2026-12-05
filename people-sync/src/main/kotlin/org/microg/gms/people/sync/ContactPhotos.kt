@@ -96,6 +96,7 @@ class PhotosSync(private val api: ContactsApi, private val photos: PhotosApi,
             val current = api.get(contact.resource)
             if (current == null || current.deleted) { if (pending != null) store.rejectPhoto(local); conflicts++; continue }
             val remote = ContactPhotos.reference(current)
+            if (current.photoUnreadable() && remote == null) { uncertain++; continue }
             if (pending != null) {
                 if (pending.optBoolean("conflict")) { conflicts++; continue }
                 val remoteBytes = remote?.let(photos::readPhoto)
@@ -154,6 +155,7 @@ class PhotosSync(private val api: ContactsApi, private val photos: PhotosApi,
             try {
                 if (mode() != SyncMode.TWO_WAY) throw UploadDisabled()
                 val response = photos.writePhoto(contact.resource, bytes)
+                if (bytes == null && response.photoUnreadable()) throw UnreadableContact("photo_unreadable")
                 val responsePhoto = ContactPhotos.reference(response)
                 if ((bytes == null) != (responsePhoto == null)) throw UnreadableContact()
                 // The mutation receipt is authoritative even if an optional

@@ -392,4 +392,17 @@ class PhotosSyncTest {
         val profile = person("https://lh3.googleusercontent.com/profile").also { it.json.getJSONArray("photos").getJSONObject(0).getJSONObject("metadata").getJSONObject("source").put("type", "PROFILE") }
         assertNull(ContactPhotos.reference(profile))
     }
+    @Test fun unreadablePhotoMetadataNeverDeletesSyncedPhoto() {
+        val (store, api) = setup()
+        val url = "https://lh3.googleusercontent.com/cloud"
+        api.cloud(url, byteArrayOf(7, 8, 9)); store.value = store.value.copy(remoteHint = url)
+        PhotosSync(api, api, store, { clock }) { SyncMode.TWO_WAY }.sync()
+        assertArrayEquals(byteArrayOf(7, 8, 9), store.bytes)
+        // Server returns a contact whose photo item failed parsing (reference == null, _privatePhotoUnreadable == true).
+        api.remote = person(null, "e2").also { it.json.put("_privatePhotoUnreadable", true) }
+        store.value = store.value.copy(remoteHint = null, remoteRevision = "other")
+        val report = PhotosSync(api, api, store, { clock }) { SyncMode.TWO_WAY }.sync()
+        assertEquals(1, report.uncertain)
+        assertArrayEquals(byteArrayOf(7, 8, 9), store.bytes)
+    }
 }

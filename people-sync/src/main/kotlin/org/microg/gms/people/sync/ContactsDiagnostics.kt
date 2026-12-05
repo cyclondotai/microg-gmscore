@@ -62,8 +62,7 @@ class SyncDiagnostics {
         degradedReasons[token] = (degradedReasons[token] ?: 0) + 1
     }
     fun recordPartialFailure(token: String) {
-        if (partialFailures.size < 8 && token.matches(Regex("[A-Z][A-Z0-9_]{0,63}"))) partialFailures.add(token)
-        else if (partialFailures.size < 8) partialFailures.add("UNKNOWN")
+        if (partialFailures.size < 8) partialFailures.add(if (token in partialFailureStates) token else "UNKNOWN")
     }
     fun skipCounts(): Map<String, Int> = skipReasons.toMap()
     fun degradedCounts(): Map<String, Int> = degradedReasons.toMap()
@@ -79,6 +78,11 @@ class SyncDiagnostics {
     fun summary(stage: String): String = "stage=${sanitize(stage)}" + format().takeIf { it.isNotEmpty() }?.let { " $it" }.orEmpty()
 
     companion object {
+        private val partialFailureStates = setOf(
+            "PARTIAL_FAILURE_STATE_UNKNOWN",
+            "EMAIL_LOOKUP_QUOTA_THROTTLED",
+            "PHONE_LOOKUP_QUOTA_THROTTLED"
+        )
         private fun sanitize(token: String): String =
             if (token.matches(Regex("[a-z][a-z0-9_]{0,47}"))) token else "unknown"
     }

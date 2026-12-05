@@ -143,7 +143,7 @@ class AndroidGroupStore(private val provider: ContentProviderClient, private val
     }
     fun id(resource: String): Long? = provider.query(Groups.CONTENT_URI, arrayOf(Groups._ID),
         "$scope AND ${Groups.SOURCE_ID}=? AND ${Groups.SYNC4}=? AND ${Groups.DELETED}=0",
-        args + arrayOf(resource, backendOwner), null)!!.use { if (it.count > 1) throw UnreadableContact(); if (it.moveToFirst()) it.getLong(0) else null }
+        args + arrayOf(resource, backendOwner), null)!!.use { if (it.count > 1) throw UnreadableContact("group_duplicate"); if (it.moveToFirst()) it.getLong(0) else null }
     fun isDeleted(id: Long): Boolean = provider.query(Groups.CONTENT_URI, arrayOf(Groups.DELETED), selection(id), args, null)!!.use {
         it.moveToFirst() && it.getInt(0) != 0
     }
@@ -151,12 +151,19 @@ class AndroidGroupStore(private val provider: ContentProviderClient, private val
         selection(id) + " AND ${Groups.SYNC4}=? AND ${Groups.DELETED}=0", args + backendOwner, null)!!.use {
         if (it.moveToFirst()) it.getString(0) else null
     }
-    fun resolve(resource: String, api: GroupsApi): Long {
+    fun resolve(resource: String, api: GroupsApi): Long =
+        resolveOrIgnore(resource, api) ?: throw UnreadableContact("group_not_found")
+    fun resolveOrIgnore(resource: String, api: GroupsApi): Long? {
         id(resource)?.let { return it }
+        if (api.isIgnoredGroup(resource)) return null
         val existing = groups().singleOrNull { it.resource == resource }
-        if (existing?.dirty == true || existing?.pending != null) throw UnreadableContact()
-        val remote = api.getGroup(resource)?.takeUnless { it.deleted } ?: throw UnreadableContact()
+        if (existing?.dirty == true || existing?.pending != null) throw UnreadableContact("group_dirty")
+        val remote = api.getGroup(resource)?.takeUnless { it.deleted }
+        if (remote == null) {
+            if (api.isIgnoredGroup(resource)) return null
+            throw UnreadableContact("group_not_found")
+        }
         applyGroup(remote, existing)
-        return id(resource) ?: throw UnreadableContact()
+        return id(resource) ?: throw UnreadableContact("group_missing_after_apply")
     }
 }

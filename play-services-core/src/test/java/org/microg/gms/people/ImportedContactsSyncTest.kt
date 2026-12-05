@@ -1319,4 +1319,49 @@ class ImportedContactsSyncTest {
         provider.delete(RawContacts.CONTENT_URI, "_id=?", arrayOf(lossy.toString()))
         assertEquals(listOf(unmatched), store.unlinkedImports().map { it.id })
     }
+    @Test fun incompleteFieldPullPreservesExistingRowsAndBaseline() = fixture {
+        val initial = Person.parse(JSONObject(person("17", name = "Ada", etag = "e1").json.toString()).put("phoneNumbers", JSONArray()
+            .put(JSONObject().put("value", "555-0100").put("type", "mobile"))
+            .put(JSONObject().put("value", "555-0199").put("type", "work"))))
+        api.remote[initial.resource] = initial
+        sync()
+        val before = store.contacts().single()
+        val beforeNumbers = JSONArray(before.fields.getValue("phoneNumbers"))
+        assertEquals(2, beforeNumbers.length())
+        // Next pull has a new name (complete) plus a degraded phoneNumbers field missing one number.
+        val degraded = Person.parse(JSONObject(person("17", name = "Ada Lovelace", etag = "e2").json.toString())
+            .put("phoneNumbers", JSONArray().put(JSONObject().put("value", "555-0100").put("type", "mobile")))
+            .put("_privateIncomplete", JSONArray().put("phoneNumbers"))
+            .put("_privateUnsupported", JSONArray().put("phoneNumbers")))
+        api.remote[degraded.resource] = degraded
+        api.changes = listOf(degraded)
+        val report = sync()
+        assertEquals(0, report.skipped)
+        val after = store.contacts().single()
+        assertEquals(before.fields["phoneNumbers"], after.fields["phoneNumbers"])
+        assertEquals(before.baseline["phoneNumbers"], after.baseline["phoneNumbers"])
+        assertTrue(after.fields.getValue("names").contains("Lovelace"))
+    }
+    @Test fun timestampMillisAnniversaryProjectsIntoContactsProvider() = fixture {
+        val anniversaryMs = java.util.GregorianCalendar(java.util.TimeZone.getTimeZone("UTC"), java.util.Locale.ROOT).apply {
+            gregorianChange = java.util.Date(Long.MIN_VALUE); clear(); set(2015, 5, 18, 0, 0, 0)
+        }.timeInMillis
+        val raw = JSONObject().put("personId", "c23")
+            .put("metadata", JSONObject().put("contactId", JSONArray().put("23"))
+                .put("identityInfo", JSONObject().put("sourceIds", JSONArray().put(JSONObject()
+                    .put("containerType", "CONTACT").put("id", "17").put("sourceEtag", "e1")))))
+            .put("name", JSONArray().put(JSONObject().put("givenName", "Ann").put("metadata", JSONObject()
+                .put("containerType", "CONTACT").put("encodedContainerId", "17"))))
+            .put("event", JSONArray().put(JSONObject().put("timestampMillis", anniversaryMs.toString()).put("type", "anniversary")
+                .put("metadata", JSONObject().put("containerType", "CONTACT").put("encodedContainerId", "17"))))
+        val normalized = PrivatePeopleApi.normalize(raw).single()
+        api.remote[normalized.resource] = normalized
+        val report = sync()
+        assertEquals(0, report.skipped)
+        val saved = store.contacts().single()
+        val events = JSONArray(saved.fields.getValue("events"))
+        assertEquals(1, events.length())
+        assertEquals("anniversary", events.getJSONObject(0).getString("type"))
+        assertEquals("2015-06-18", ContactDates.format(events.getJSONObject(0).getJSONObject("date")))
+    }
 }

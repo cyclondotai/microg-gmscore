@@ -41,14 +41,34 @@ object ContactDates {
             gregorianChange = Date(Long.MIN_VALUE)
             timeInMillis = millis
         }
-        val year = if (calendar.get(GregorianCalendar.ERA) == GregorianCalendar.BC) {
-            if (calendar.get(GregorianCalendar.YEAR) == 1) 0 else return null
-        } else calendar.get(GregorianCalendar.YEAR)
+        val year = if (calendar.get(GregorianCalendar.ERA) == GregorianCalendar.BC) 0
+        else calendar.get(GregorianCalendar.YEAR)
         val date = JSONObject().apply {
             if (year > 0) put("year", year)
             put("month", calendar.get(GregorianCalendar.MONTH) + 1)
             put("day", calendar.get(GregorianCalendar.DAY_OF_MONTH))
         }
         return date.takeIf { format(it) != null }
+    }
+    /** Converts a validated date to Google People API UTC epoch-millisecond format (yearless = BC 1, 1970-01-01 = 1L). */
+    fun toEpochMillis(date: JSONObject): Long? {
+        if (format(date) == null) return null
+        val year = date.optInt("year")
+        val month = date.optInt("month")
+        val day = date.optInt("day")
+        val calendar = GregorianCalendar(TimeZone.getTimeZone("UTC"), Locale.ROOT).apply {
+            gregorianChange = Date(Long.MIN_VALUE)
+            isLenient = false
+            clear()
+            if (year == 0) {
+                set(GregorianCalendar.ERA, GregorianCalendar.BC)
+                set(1, month - 1, day, 0, 0, 0)
+            } else {
+                set(year, month - 1, day, 0, 0, 0)
+            }
+            set(GregorianCalendar.MILLISECOND, 0)
+        }
+        val millis = calendar.timeInMillis
+        return if (millis == 0L) 1L else millis
     }
 }

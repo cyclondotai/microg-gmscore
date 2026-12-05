@@ -66,6 +66,7 @@ data class GroupPage(val groups: List<ContactGroup>, val nextPage: String?, val 
 interface GroupsApi {
     fun listGroups(syncToken: String?, pageToken: String?): GroupPage
     fun getGroup(resource: String): ContactGroup?
+    fun isIgnoredGroup(resource: String): Boolean = false
     fun createGroup(name: String, creationId: String): ContactGroup
     fun updateGroup(group: ContactGroup, name: String): ContactGroup
     fun deleteGroup(resource: String)

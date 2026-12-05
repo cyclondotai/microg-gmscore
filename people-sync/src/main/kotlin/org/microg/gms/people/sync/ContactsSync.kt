@@ -63,9 +63,18 @@ class ContactsSync(private val api: ContactsApi, private val store: ContactStore
      * A pull that matches the stored copy exactly is skipped: rewriting it would bump the row version (breaking
      * compare-and-set and undo for other writers), drop IS_SUPER_PRIMARY defaults and replace every data row ID.
      */
-    private fun unchanged(existing: LocalContact?, remote: Person): Boolean = existing != null && !existing.dirty &&
-        existing.pending == null && !existing.deleted && !existing.unsupported && existing.etag == remote.etag &&
-        existing.fields == store.project(remote) && store.isUpToDate(existing, remote)
+    private fun unchanged(existing: LocalContact?, remote: Person): Boolean {
+        if (existing == null || existing.dirty || existing.pending != null || existing.deleted || existing.unsupported ||
+            existing.etag != remote.etag) return false
+        val projected = store.project(remote)
+        val incomplete = remote.incompleteFields()
+        val fieldsMatch = if (incomplete.isEmpty()) existing.fields == projected else {
+            (existing.fields.keys + projected.keys).all { key ->
+                key in incomplete || existing.fields[key] == projected[key]
+            }
+        }
+        return fieldsMatch && store.isUpToDate(existing, remote)
+    }
 
     private fun download(token: String?): Snapshot {
         val people = linkedMapOf<String, Person>()
@@ -131,7 +140,7 @@ class ContactsSync(private val api: ContactsApi, private val store: ContactStore
             if (remote.resource in snapshot.unreadable || remote.deleted && (skipped > 0 || partialFailure)) continue
             val createOwner = pendingCreates.singleOrNull { it.pending!!.optString("creationId") == remote.creationId() }
             if (createOwner != null) {
-                if (!remote.deleted && !incomplete && snapshot.people.count { it.creationId() == remote.creationId() } == 1) {
+                if (!remote.deleted && !incomplete && remote.incompleteFields().isEmpty() && snapshot.people.count { it.creationId() == remote.creationId() } == 1) {
                     acknowledgeReadback(createOwner, remote)
                     uploaded++
                 }
@@ -187,13 +196,15 @@ class ContactsSync(private val api: ContactsApi, private val store: ContactStore
                             partialFailure = partialFailure || recovery.partialFailure
                         }
                         val all = if (recovery.skipped == 0 && !recovery.partialFailure) recovery.people else emptyList()
-                        val matches = all.filter { !it.deleted && it.creationId() == pending.getString("creationId") }
+                        val matches = all.filter { !it.deleted && it.incompleteFields().isEmpty() && it.creationId() == pending.getString("creationId") }
                         if (matches.size == 1) { acknowledgeReadback(existing, matches.single()); true } else false
                     }
                     "update" -> {
                         val current = api.get(pending.getString("resource"))
                         val expected = jsonFields(pending.getJSONObject("expected"))
-                        if (current != null && expected.all { (key, value) -> (store.project(current)[key] ?: "[]") == value }) {
+                        val incompleteRemote = current?.incompleteFields() ?: emptySet()
+                        if (current != null && expected.keys.none { it in incompleteRemote } &&
+                            expected.all { (key, value) -> (store.project(current)[key] ?: "[]") == value }) {
                             acknowledgeReadback(existing, current); true
                         } else false
                     }

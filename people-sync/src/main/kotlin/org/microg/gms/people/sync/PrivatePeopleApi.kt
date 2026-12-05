@@ -61,6 +61,7 @@ class PrivatePeopleApi(private val transport: HttpTransport, val context: Privat
             "nickname", "website", "relation", "event", "im", "sip_address", "user_defined", "photo", "contact_group_membership", "client_data"))
             .joinToString(",") { "person.$it" }
         val SYSTEM_GROUPS = setOf("starred", "friends", "family", "coworkers", "myContacts", "chatBuddies", "all", "blocked")
+        private val OPTIONAL_SYSTEM_GROUP_RESOURCES = setOf("chatBuddies", "all", "blocked").map { "contactGroups/fsa_s_$it" }.toSet()
         private val SYSTEM_GROUP_ENUMS = mapOf(
             "MY_CONTACTS" to "myContacts", "STARRED" to "starred", "FRIENDS" to "friends",
             "FAMILY" to "family", "COWORKERS" to "coworkers",
@@ -165,8 +166,15 @@ class PrivatePeopleApi(private val transport: HttpTransport, val context: Privat
             val meta = value.optJSONObject("metadata") ?: return ItemMatch.SKIP_UNSUPPORTED to "item_missing_metadata"
             val deduped = dedupedContactIds(meta)
             val kind = containerOrNull(meta)
+            if (kind == null || kind.isBlank() || kind == "UNKNOWN" || kind == "UNKNOWN_CONTAINER") {
+                return if (id in deduped) ItemMatch.INCLUDE_DEDUPED to "deduped_contact" else ItemMatch.SKIP_UNSUPPORTED to "item_missing_container"
+            }
             if (kind != "CONTACT") {
-                return if (id in deduped) ItemMatch.INCLUDE_DEDUPED to "deduped_contact" else ItemMatch.SKIP to null
+                return when {
+                    id in deduped -> ItemMatch.INCLUDE_DEDUPED to "deduped_contact"
+                    "*" in deduped -> ItemMatch.SKIP_UNSUPPORTED to "deduped_contact"
+                    else -> ItemMatch.SKIP to null
+                }
             }
             val source = when {
                 meta.has("encodedContainerId") && !meta.isNull("encodedContainerId") ->
@@ -182,7 +190,11 @@ class PrivatePeopleApi(private val transport: HttpTransport, val context: Privat
             if (source == id) {
                 return if (deduped.isNotEmpty()) ItemMatch.INCLUDE_DEDUPED to "deduped_contact" else ItemMatch.INCLUDE to null
             }
-            return if (id in deduped) ItemMatch.INCLUDE_DEDUPED to "deduped_contact" else ItemMatch.SKIP to null
+            return when {
+                id in deduped -> ItemMatch.INCLUDE_DEDUPED to "deduped_contact"
+                "*" in deduped -> ItemMatch.SKIP_UNSUPPORTED to "deduped_contact"
+                else -> ItemMatch.SKIP to null
+            }
         }
         private fun mappedKeys(kind: String): List<String> = when (kind) {
             "name" -> listOf("givenName", "middleName", "familyName", "honorificPrefix", "honorificSuffix", "unstructuredName", "displayName", "yomiGivenName", "yomiMiddleName", "yomiFamilyName")
@@ -195,7 +207,8 @@ class PrivatePeopleApi(private val transport: HttpTransport, val context: Privat
             "relation", "phone", "website", "sipAddress" -> listOf("value", "type")
             "nickname" -> listOf("value")
             "photo" -> listOf("url", "photoToken", "isDefault", "isMonogram")
-            "birthday", "event" -> listOf("type", "calendarDay", "value")
+            "birthday" -> listOf("type", "calendarDay", "value")
+            "event" -> listOf("type", "calendarDay")
             else -> emptyList()
         }
         // These are derived readback annotations, not writable contact data.
@@ -206,36 +219,43 @@ class PrivatePeopleApi(private val transport: HttpTransport, val context: Privat
             "organization" -> setOf("formattedStringType")
             "relation" -> setOf("canonicalValue")
             "im" -> setOf("formattedProtocol")
-            "birthday", "event" -> setOf("dateMs")
+            "birthday" -> setOf("dateMs", "dateMsAsNumber")
+            "event" -> setOf("timestampMillis")
             else -> emptySet()
         }
-        private fun parseDate(value: JSONObject): JSONObject? {
+        private fun parseEpochMillis(value: JSONObject, key: String): Long? {
+            if (!value.has(key) || value.isNull(key)) return null
+            return when (val raw = value.get(key)) {
+                is Long -> raw
+                is Int -> raw.toLong()
+                is String -> raw.toLongOrNull()
+                else -> null
+            }
+        }
+        private fun parseDate(value: JSONObject, kind: String): JSONObject? {
             if (value.has("calendarDay") && !value.isNull("calendarDay")) {
-                val cal = value.optJSONObject("calendarDay") ?: return null
-                if (cal.length() > 0) {
+                val cal = value.optJSONObject("calendarDay")
+                if (cal != null && cal.length() > 0) {
                     val clean = JSONObject()
+                    var valid = true
                     for (key in listOf("year", "month", "day")) if (cal.has(key) && !cal.isNull(key)) {
                         val part = cal.get(key)
-                        if (part !is Int) return null
+                        if (part !is Int) { valid = false; break }
                         clean.put(key, part)
                     }
-                    if (ContactDates.format(clean) != null) return clean
-                    return null
+                    if (valid && ContactDates.format(clean) != null) return clean
                 }
             }
-            if (value.has("dateMs") && !value.isNull("dateMs")) {
-                val rawMs = value.get("dateMs")
-                val millis = when (rawMs) {
-                    is Long -> rawMs
-                    is Int -> rawMs.toLong()
-                    is String -> rawMs.toLongOrNull()
-                    else -> null
+            if (kind == "birthday") {
+                for (key in listOf("dateMs", "dateMsAsNumber")) {
+                    parseEpochMillis(value, key)?.let { ContactDates.fromEpochMillis(it)?.let { date -> return date } }
                 }
-                if (millis != null) ContactDates.fromEpochMillis(millis)?.let { return it }
-            }
-            if (value.has("value") && !value.isNull("value")) {
-                val rawText = value.opt("value") as? String
-                if (rawText != null) ContactDates.parse(rawText)?.let { return it }
+                if (value.has("value") && !value.isNull("value")) {
+                    val rawText = value.opt("value") as? String
+                    if (rawText != null) ContactDates.parse(rawText)?.let { return it }
+                }
+            } else if (kind == "event") {
+                parseEpochMillis(value, "timestampMillis")?.let { ContactDates.fromEpochMillis(it)?.let { date -> return date } }
             }
             return null
         }
@@ -268,7 +288,7 @@ class PrivatePeopleApi(private val transport: HttpTransport, val context: Privat
                 output.remove("stringType"); output.put("type", type)
             }
             if (kind == "birthday" || kind == "event") {
-                val date = parseDate(value) ?: throw ItemDegraded("date_unparseable")
+                val date = parseDate(value, kind) ?: throw ItemDegraded("date_unparseable")
                 output.put("date", date)
             }
             val meta = value.optJSONObject("metadata")
@@ -281,7 +301,9 @@ class PrivatePeopleApi(private val transport: HttpTransport, val context: Privat
                 for (flag in listOf("isDefault", "isMonogram")) {
                     if (value.has(flag) && !value.isNull(flag) && value.get(flag) !is Boolean) throw ItemDegraded("photo_invalid")
                 }
-                if (!output.has("url") || output.optString("url").isBlank()) throw ItemDegraded("photo_invalid")
+                val hasUrl = output.has("url") && output.optString("url").isNotBlank()
+                val hasToken = output.has("photoToken") && output.optString("photoToken").isNotBlank()
+                if (!hasUrl && !hasToken) throw ItemDegraded("photo_invalid")
                 output.put("default", value.optBoolean("isDefault") || value.optBoolean("isMonogram"))
             }
             return output
@@ -297,7 +319,9 @@ class PrivatePeopleApi(private val transport: HttpTransport, val context: Privat
         }
         internal data class NormalizedBatch(val people: List<Person>, val skipped: Int, val unreadable: Set<String>,
             val fatalError: Exception? = null)
-        internal fun normalizeBatch(raw: JSONObject, diagnostics: SyncDiagnostics? = null): NormalizedBatch {
+        internal fun normalizeBatch(raw: JSONObject, diagnostics: SyncDiagnostics? = null,
+            ignoredSystemGroupIds: Set<String> = emptySet(),
+            ignoredSystemGroupResources: Set<String> = emptySet()): NormalizedBatch {
             val meta = raw.optJSONObject("metadata")
                 ?: return NormalizedBatch(emptyList(), 1, resourceHints(raw), UnreadableContact("missing_metadata")).also { diagnostics?.recordSkip("missing_metadata") }
             val contactIdsJson = meta.optJSONArray("contactId")
@@ -338,7 +362,9 @@ class PrivatePeopleApi(private val transport: HttpTransport, val context: Privat
                             throw UnreadableContact("invalid_deleted_flag")
                         }
                     }
-                    val deleted = matching.any { it.optBoolean("deleted") }
+                    val deletedValues = matching.map { it.optBoolean("deleted") }.distinct()
+                    if (deletedValues.size > 1) throw UnreadableContact("conflicting_deleted")
+                    val deleted = deletedValues.single()
                     val etag = if (deleted) "" else {
                         val validSources = matching.filter { it.has("sourceEtag") && !it.isNull("sourceEtag") && (it.opt("sourceEtag") as? String)?.isNotBlank() == true }
                         if (validSources.isEmpty()) throw UnreadableContact("missing_etag")
@@ -361,22 +387,26 @@ class PrivatePeopleApi(private val transport: HttpTransport, val context: Privat
                         if (personId == null || !personId.matches(Regex("c[0-9]{1,19}"))) throw UnreadableContact("invalid_person_id")
                         normalized.put("_privatePersonId", personId).put("_privateMerged", ids.size != 1)
                         val unsupportedSet = linkedSetOf<String>()
+                        val incompleteSet = linkedSetOf<String>()
+                        var photoUnreadable = false
                         for ((kind, target) in fields) if (raw.has(kind) && !raw.isNull(kind)) {
                             val values = raw.optJSONArray(kind)
                             if (values == null) {
-                                unsupportedSet.add(target); diagnostics?.recordDegraded("field_not_array"); continue
+                                if (kind == "photo") photoUnreadable = true else { unsupportedSet.add(target); incompleteSet.add(target) }
+                                diagnostics?.recordDegraded("field_not_array"); continue
                             }
                             val result = JSONArray()
                             for (i in 0 until values.length()) {
                                 val value = values.optJSONObject(i)
                                 if (value == null) {
-                                    unsupportedSet.add(target); diagnostics?.recordDegraded("item_malformed"); continue
+                                    if (kind == "photo") photoUnreadable = true else { unsupportedSet.add(target); incompleteSet.add(target) }
+                                    diagnostics?.recordDegraded("item_malformed"); continue
                                 }
                                 val (match, matchReason) = itemMembership(value, id, allIds)
                                 when (match) {
                                     ItemMatch.SKIP -> continue
                                     ItemMatch.SKIP_UNSUPPORTED -> {
-                                        if (kind != "photo") unsupportedSet.add(target)
+                                        if (kind == "photo") photoUnreadable = true else { unsupportedSet.add(target); incompleteSet.add(target) }
                                         matchReason?.let { diagnostics?.recordDegraded(it) }
                                         continue
                                     }
@@ -390,15 +420,15 @@ class PrivatePeopleApi(private val transport: HttpTransport, val context: Privat
                                     val badFlag = listOf("isDefault", "isMonogram").any {
                                         value.has(it) && !value.isNull(it) && value.get(it) !is Boolean
                                     }
-                                    if (badFlag) { diagnostics?.recordDegraded("photo_invalid"); continue }
+                                    if (badFlag) { photoUnreadable = true; diagnostics?.recordDegraded("photo_invalid"); continue }
                                     if (value.optBoolean("isDefault") || value.optBoolean("isMonogram")) continue
                                 }
                                 val mapped = try { field(value, kind) } catch (e: ItemDegraded) {
-                                    if (kind != "photo") unsupportedSet.add(target)
+                                    if (kind == "photo") photoUnreadable = true else { unsupportedSet.add(target); incompleteSet.add(target) }
                                     diagnostics?.recordDegraded(e.reason)
                                     continue
                                 } catch (e: Exception) {
-                                    if (kind != "photo") unsupportedSet.add(target)
+                                    if (kind == "photo") photoUnreadable = true else { unsupportedSet.add(target); incompleteSet.add(target) }
                                     diagnostics?.recordDegraded(if (kind == "photo") "photo_invalid" else "item_malformed")
                                     continue
                                 }
@@ -416,20 +446,38 @@ class PrivatePeopleApi(private val transport: HttpTransport, val context: Privat
                         }
                         val memberships = linkedSetOf<String>()
                         val extraMemberships = JSONArray()
+                        fun captureExtra(value: JSONObject, includeProduct: Boolean, includeSystem: Boolean, includeContactGroup: Boolean) {
+                            val extra = JSONObject()
+                            if (includeProduct && value.has("productContactGroupId") && !value.isNull("productContactGroupId")) {
+                                extra.put("productContactGroupId", value.get("productContactGroupId"))
+                            }
+                            if (includeSystem && value.has("systemContactGroupId") && !value.isNull("systemContactGroupId")) {
+                                (value.opt("systemContactGroupId") as? String)?.let { extra.put("systemContactGroupId", it) }
+                            }
+                            if (includeContactGroup && value.has("contactGroupId") && !value.isNull("contactGroupId")) {
+                                (value.opt("contactGroupId") as? String)?.let { extra.put("contactGroupId", it) }
+                            }
+                            value.optJSONObject("metadata")?.let { m ->
+                                if (m.has("containerPrimary") && !m.isNull("containerPrimary") && m.get("containerPrimary") is Boolean) {
+                                    extra.put("_primary", m.getBoolean("containerPrimary"))
+                                }
+                            }
+                            if (extra.length() > 0) extraMemberships.put(extra)
+                        }
                         if (raw.has("contactGroupMembership") && !raw.isNull("contactGroupMembership")) {
                             val groups = raw.optJSONArray("contactGroupMembership")
                             if (groups == null) {
-                                unsupportedSet.add("memberships"); diagnostics?.recordDegraded("field_not_array")
+                                unsupportedSet.add("memberships"); incompleteSet.add("memberships"); diagnostics?.recordDegraded("field_not_array")
                             } else for (i in 0 until groups.length()) {
                                 val value = groups.optJSONObject(i)
                                 if (value == null) {
-                                    unsupportedSet.add("memberships"); diagnostics?.recordDegraded("item_malformed"); continue
+                                    unsupportedSet.add("memberships"); incompleteSet.add("memberships"); diagnostics?.recordDegraded("item_malformed"); continue
                                 }
                                 val (match, matchReason) = itemMembership(value, id, allIds)
                                 when (match) {
                                     ItemMatch.SKIP -> continue
                                     ItemMatch.SKIP_UNSUPPORTED -> {
-                                        unsupportedSet.add("memberships")
+                                        unsupportedSet.add("memberships"); incompleteSet.add("memberships")
                                         matchReason?.let { diagnostics?.recordDegraded(it) }
                                         continue
                                     }
@@ -445,43 +493,57 @@ class PrivatePeopleApi(private val transport: HttpTransport, val context: Privat
                                     if (value.has("delegatedGroupInfo") && !value.isNull("delegatedGroupInfo")) {
                                         unsupportedSet.add("memberships")
                                     }
-                                    val extra = JSONObject().put("productContactGroupId", value.get("productContactGroupId"))
-                                    if (value.has("contactGroupId") && !value.isNull("contactGroupId")) {
-                                        (value.opt("contactGroupId") as? String)?.let { extra.put("contactGroupId", it) }
-                                    }
-                                    value.optJSONObject("metadata")?.let { m ->
-                                        if (m.has("containerPrimary") && !m.isNull("containerPrimary") && m.get("containerPrimary") is Boolean) {
-                                            extra.put("_primary", m.getBoolean("containerPrimary"))
-                                        }
-                                    }
-                                    extraMemberships.put(extra)
+                                    captureExtra(value, includeProduct = true, includeSystem = false, includeContactGroup = true)
                                     continue
                                 }
                                 if (value.has("delegatedGroupInfo") && !value.isNull("delegatedGroupInfo")) {
                                     unsupportedSet.add("memberships")
                                     continue
                                 }
-                                val cgResource = if (value.has("contactGroupId") && !value.isNull("contactGroupId")) {
-                                    val rawCg = value.opt("contactGroupId") as? String
-                                    if (rawCg == null) {
-                                        unsupportedSet.add("memberships"); diagnostics?.recordDegraded("membership_invalid_group_id"); continue
-                                    }
-                                    runCatching { groupResource(rawCg) }.getOrElse {
-                                        unsupportedSet.add("memberships"); diagnostics?.recordDegraded("membership_invalid_group_id"); continue
-                                    }
-                                } else null
+                                // Check systemContactGroupId BEFORE contactGroupId so an unknown system group
+                                // never leaks its contactGroupId into user-label resolution.
                                 val sysResource = if (value.has("systemContactGroupId") && !value.isNull("systemContactGroupId")) {
                                     val rawSys = value.opt("systemContactGroupId") as? String
                                     val mappedSys = rawSys?.let { SYSTEM_GROUP_ENUMS[it] }
+                                    if (rawSys == null) {
+                                        unsupportedSet.add("memberships"); incompleteSet.add("memberships")
+                                        diagnostics?.recordDegraded("membership_unknown_system"); continue
+                                    }
                                     if (mappedSys == null) {
-                                        unsupportedSet.add("memberships"); diagnostics?.recordDegraded("membership_unknown_system")
-                                        if (cgResource == null) continue else null
-                                    } else groupResource(mappedSys)
+                                        diagnostics?.recordDegraded("membership_unknown_system")
+                                        captureExtra(value, includeProduct = false, includeSystem = true, includeContactGroup = true)
+                                        if (!value.has("contactGroupId") || value.opt("contactGroupId") !is String) {
+                                            unsupportedSet.add("memberships")
+                                        }
+                                        continue
+                                    }
+                                    groupResource(mappedSys)
+                                } else null
+                                val cgResource = if (value.has("contactGroupId") && !value.isNull("contactGroupId")) {
+                                    val rawCg = value.opt("contactGroupId") as? String
+                                    if (rawCg == null) {
+                                        unsupportedSet.add("memberships"); incompleteSet.add("memberships")
+                                        diagnostics?.recordDegraded("membership_invalid_group_id"); continue
+                                    }
+                                    if (rawCg in ignoredSystemGroupIds) {
+                                        captureExtra(value, includeProduct = false, includeSystem = false, includeContactGroup = true)
+                                        continue
+                                    }
+                                    val resolved = runCatching { groupResource(rawCg) }.getOrElse {
+                                        unsupportedSet.add("memberships"); incompleteSet.add("memberships")
+                                        diagnostics?.recordDegraded("membership_invalid_group_id"); continue
+                                    }
+                                    if (resolved in ignoredSystemGroupResources) {
+                                        captureExtra(value, includeProduct = false, includeSystem = false, includeContactGroup = true)
+                                        continue
+                                    }
+                                    resolved
                                 } else null
                                 when {
                                     cgResource != null && sysResource != null -> {
                                         if (cgResource != sysResource) {
-                                            unsupportedSet.add("memberships"); diagnostics?.recordDegraded("membership_id_mismatch")
+                                            unsupportedSet.add("memberships"); incompleteSet.add("memberships")
+                                            diagnostics?.recordDegraded("membership_id_mismatch")
                                         }
                                         memberships.add(cgResource)
                                     }
@@ -495,6 +557,8 @@ class PrivatePeopleApi(private val transport: HttpTransport, val context: Privat
                             .put("value", BigInteger(id, 16).toString())))
                         val unsupported = JSONArray().apply { unsupportedSet.forEach { put(it) } }
                         normalized.put("_privateUnsupported", unsupported)
+                        if (incompleteSet.isNotEmpty()) normalized.put("_privateIncomplete", JSONArray(incompleteSet.toList()))
+                        if (photoUnreadable) normalized.put("_privatePhotoUnreadable", true)
                         if (extraMemberships.length() > 0) normalized.put("_privateExtraMemberships", extraMemberships)
                         normalized.put("memberships", Memberships.json(memberships))
                         normalized.put("_privateStarred", groupResource("starred") in memberships)
@@ -519,6 +583,9 @@ class PrivatePeopleApi(private val transport: HttpTransport, val context: Privat
             return batch.people
         }
     }
+    private val ignoredSystemGroupIds = mutableSetOf<String>()
+    private val ignoredSystemGroupResources = mutableSetOf<String>()
+    override fun isIgnoredGroup(resource: String): Boolean = resource in ignoredSystemGroupResources
     private fun url(path: String, params: Map<String, String>) = ORIGIN + path + params.entries.joinToString("&", "?") {
         URLEncoder.encode(it.key, "UTF-8") + "=" + URLEncoder.encode(it.value, "UTF-8")
     }
@@ -569,9 +636,14 @@ class PrivatePeopleApi(private val transport: HttpTransport, val context: Privat
         var partialFailure = false
         if (json.has("partialFailureStates") && !json.isNull("partialFailureStates")) {
             val states = json.optJSONArray("partialFailureStates")
-            if (states != null && states.length() > 0) {
+            if (states == null) {
                 partialFailure = true
-                for (i in 0 until states.length()) diagnostics?.recordPartialFailure(states.optString(i, "UNKNOWN"))
+                diagnostics?.recordPartialFailure("UNKNOWN")
+            } else if (states.length() > 0) {
+                partialFailure = true
+                for (i in 0 until states.length()) {
+                    diagnostics?.recordPartialFailure((states.opt(i) as? String) ?: "UNKNOWN")
+                }
             }
         }
         var skipped = 0
@@ -580,7 +652,7 @@ class PrivatePeopleApi(private val transport: HttpTransport, val context: Privat
             if (rawPerson == null) {
                 skipped++; diagnostics?.recordSkip("person_not_object"); continue
             }
-            val batch = normalizeBatch(rawPerson, diagnostics)
+            val batch = normalizeBatch(rawPerson, diagnostics, ignoredSystemGroupIds, ignoredSystemGroupResources)
             people.addAll(batch.people)
             skipped += batch.skipped
             unreadable.addAll(batch.unreadable)
@@ -605,7 +677,7 @@ class PrivatePeopleApi(private val transport: HttpTransport, val context: Privat
             val code = response.optJSONObject("responseStatus")?.let { if (it.has("code")) it.getInt("code") else 0 } ?: 0
             if ((status == "NOT_FOUND" && code in setOf(0, 5)) || status == null && code == 5) return null
             require((status == null || status == "SUCCESS") && code == 0)
-            val batch = normalizeBatch(response.getJSONObject("person"), diagnostics)
+            val batch = normalizeBatch(response.getJSONObject("person"), null, ignoredSystemGroupIds, ignoredSystemGroupResources)
             if (resource in batch.unreadable) throw UnreadableContact("get_unreadable")
             return batch.people.singleOrNull { it.resource == resource } ?: throw UnreadableContact("get_missing_resource")
         } catch (error: org.json.JSONException) { throw UnreadableContact("get_json_error") }
@@ -662,8 +734,14 @@ class PrivatePeopleApi(private val transport: HttpTransport, val context: Privat
                     }
                     for (key in value.keys().asSequence().toList()) {
                         if (key == "metadata" || key in generatedKeys(kind) || kind == "name" && key == "displayName") continue
-                        if (key == "date") mapped.put("calendarDay", JSONObject(value.getJSONObject(key).toString()))
-                        else mapped.put(aliases[key] ?: key, value.get(key))
+                        if (key == "date") {
+                            val date = value.getJSONObject(key)
+                            mapped.put("calendarDay", JSONObject(date.toString()))
+                            ContactDates.toEpochMillis(date)?.let { millis ->
+                                if (kind == "birthday") mapped.put("dateMs", millis.toString())
+                                else if (kind == "event") mapped.put("timestampMillis", millis.toString())
+                            }
+                        } else mapped.put(aliases[key] ?: key, value.get(key))
                     }
                 }
                 mapped.put("metadata", JSONObject().put("containerType", "CONTACT").apply {
@@ -675,8 +753,10 @@ class PrivatePeopleApi(private val transport: HttpTransport, val context: Privat
             if (target == "memberships" && extraMemberships != null) {
                 for (i in 0 until extraMemberships.length()) {
                     val extra = extraMemberships.getJSONObject(i)
-                    val mapped = JSONObject().put("productContactGroupId", extra.get("productContactGroupId"))
+                    val mapped = JSONObject()
+                    if (extra.has("productContactGroupId")) mapped.put("productContactGroupId", extra.get("productContactGroupId"))
                     if (extra.has("contactGroupId")) mapped.put("contactGroupId", extra.getString("contactGroupId"))
+                    if (extra.has("systemContactGroupId")) mapped.put("systemContactGroupId", extra.getString("systemContactGroupId"))
                     mapped.put("metadata", JSONObject().put("containerType", "CONTACT").apply {
                         id?.let { put("encodedContainerId", it) }
                         if (extra.has("_primary")) put("containerPrimary", extra.getBoolean("_primary"))
@@ -700,7 +780,9 @@ class PrivatePeopleApi(private val transport: HttpTransport, val context: Privat
                 if (code in setOf(3, 5, 6, 7, 16)) throw ApiException(when (code) { 5 -> 404; 7 -> 403; 16 -> 401; else -> 400 })
                 throw UnreadableContact()
             }
-            val people = normalize(response.getJSONObject("person"))
+            val batch = normalizeBatch(response.getJSONObject("person"), null, ignoredSystemGroupIds, ignoredSystemGroupResources)
+            if (batch.skipped > 0) throw batch.fatalError ?: UnreadableContact("receipt_unreadable")
+            val people = batch.people
             val person = if (expected == null) people.single() else people.single { it.resource == expected }
             if (person.deleted) throw UnreadableContact()
             return person
@@ -801,6 +883,8 @@ class PrivatePeopleApi(private val transport: HttpTransport, val context: Privat
         // Unknown system group IDs are skipped silently, matching GMS fzxl.c.
         if (type == "SYSTEM_CONTACT_GROUP" && id !in SYSTEM_GROUPS) {
             diagnostics?.recordDegraded("group_unknown_system")
+            ignoredSystemGroupIds.add(id)
+            runCatching { groupResource(id) }.getOrNull()?.let(ignoredSystemGroupResources::add)
             return null
         }
         require(type != "CONTACT_GROUP" || id !in SYSTEM_GROUPS)
@@ -870,7 +954,12 @@ class PrivatePeopleApi(private val transport: HttpTransport, val context: Privat
             check(pageToken == null || seen.add(pageToken) && seen.size <= 1_000) { "Invalid group pagination" }
         } while (pageToken != null)
         // An unreadable entry could be this group: absence is only proven by a fully readable list.
-        if (skipped) throw UnreadableContact()
+        if (skipped) throw UnreadableContact("group_list_incomplete")
+        // Optional system groups absent from Google's group list (e.g. ALL/BLOCKED/CHAT_BUDDIES) are ignored cleanly
+        // so contacts carrying those memberships never stall sync or refetch the full group list on every contact.
+        if (resource in OPTIONAL_SYSTEM_GROUP_RESOURCES) {
+            ignoredSystemGroupResources.add(resource)
+        }
         return null
     }
     private fun groupReceipt(json: JSONObject, expected: String? = null, deleted: Boolean = false): ContactGroup? {

@@ -143,6 +143,8 @@ class PrivatePeopleExtrasMutationTest {
             assertEquals("Synthetic Relation", input.getJSONArray("relation").getJSONObject(0).getString("value"))
             assertEquals("synthetic-chat", input.getJSONArray("im").getJSONObject(0).getString("value"))
             assertEquals(4, input.getJSONArray("event").getJSONObject(0).getJSONObject("calendarDay").getInt("month"))
+            assertTrue(input.getJSONArray("event").getJSONObject(0).has("timestampMillis"))
+            assertTrue(input.getJSONArray("birthday").getJSONObject(0).has("dateMs"))
             assertTrue(query(url)["fieldMask"]!!.contains("person.user_defined"))
             HttpReply(200, JSONObject().put("personResponse", JSONObject().put("status", "SUCCESS").put("person", personRaw())).toString())
         }, context, { true })

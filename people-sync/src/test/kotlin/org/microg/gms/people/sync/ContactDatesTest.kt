@@ -29,13 +29,18 @@ class ContactDatesTest {
             set(1, 2, 9, 0, 0, 0)
         }.timeInMillis
         assertEquals("--03-09", ContactDates.format(ContactDates.fromEpochMillis(yearless)!!))
-        // Earlier BC date (YEAR=2 BC) is rejected
+        // Earlier BC date (YEAR=2 BC) is also treated as yearless, matching GMS fxsa.g
         val earlierBc = java.util.GregorianCalendar(java.util.TimeZone.getTimeZone("UTC"), Locale.ROOT).apply {
             gregorianChange = java.util.Date(Long.MIN_VALUE); clear()
             set(java.util.GregorianCalendar.ERA, java.util.GregorianCalendar.BC)
             set(2, 2, 9, 0, 0, 0)
         }.timeInMillis
-        assertNull(ContactDates.fromEpochMillis(earlierBc))
+        assertEquals("--03-09", ContactDates.format(ContactDates.fromEpochMillis(earlierBc)!!))
+        // Round-trip toEpochMillis for regular, yearless, and 1970-01-01 (encoded as 1L per GMS fxsa.a)
+        assertEquals(regular, ContactDates.toEpochMillis(ContactDates.parse("1985-07-14")!!))
+        assertEquals(yearless, ContactDates.toEpochMillis(ContactDates.parse("--03-09")!!))
+        assertEquals(1L, ContactDates.toEpochMillis(ContactDates.parse("1970-01-01")!!))
+        assertEquals("1970-01-01", ContactDates.format(ContactDates.fromEpochMillis(1L)!!))
     }
     @Test fun serializedDatesRemainAsciiInNonLatinLocales() {
         val previous = Locale.getDefault()

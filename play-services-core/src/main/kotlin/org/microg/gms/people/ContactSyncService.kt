@@ -121,20 +121,24 @@ class ContactSyncService : Service() {
                     result.stats.numUpdates += report.uploaded
                     result.stats.numParseExceptions += report.skipped
                     result.stats.numConflictDetectedExceptions += report.conflicts + report.uncertain
+                    if (report.partialFailure && report.skipped == 0 && report.conflicts == 0 && report.uncertain == 0) {
+                        result.stats.numIoExceptions++
+                    }
                     prefs.status = when {
-                        report.skipped > 0 -> "partial"
+                        report.skipped > 0 || report.partialFailure -> "partial"
                         report.uncertain > 0 -> "uncertain"
                         report.conflicts > 0 -> "conflict"
                         report.unverifiedImports > 0 -> "import_review"
                         else -> "success"
                     }
-                    if (report.skipped > 0) prefs.diagnostic = diagnostics.summary("partial")
+                    if (report.skipped > 0 || report.partialFailure) prefs.diagnostic = diagnostics.summary("partial")
                     stage = "commit"
                     if (report.conflicts == 0 && report.uncertain == 0 && report.skipped == 0 && !report.partialFailure && currentMode() != SyncMode.OFF) {
                         // The metadata/group cursors must not pass pending photos
                         // or any write/reconciliation failure in this pass.
                         store.commitCheckpoint(); groups.commitCheckpoint()
                         prefs.lastSuccess = System.currentTimeMillis()
+                        prefs.diagnostic = ""
                     }
                     // CYC-2304: Android drops a LOCAL upload request that arrives while this LOCAL pass is still
                     // active (SyncManager duplicate active-job deduplication). Re-check once before returning so an

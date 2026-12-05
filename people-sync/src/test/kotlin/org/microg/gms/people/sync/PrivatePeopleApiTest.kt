@@ -364,10 +364,10 @@ class PrivatePeopleApiTest {
         }.timeInMillis
         raw.put("birthday", JSONArray()
             .put(JSONObject().put("metadata", meta).put("dateMs", yearlessMs.toString()))
-            .put(JSONObject().put("metadata", meta).put("value", "05/12"))
+            .put(JSONObject().put("metadata", meta).put("calendarDay", JSONObject().put("year", 1990)).put("value", "05/12"))
             .put(JSONObject().put("metadata", meta).put("value", "March 5")))
         raw.put("event", JSONArray()
-            .put(JSONObject().put("metadata", meta).put("dateMs", regularMs).put("type", "anniversary"))
+            .put(JSONObject().put("metadata", meta).put("timestampMillis", regularMs.toString()).put("type", "anniversary"))
             .put(JSONObject().put("metadata", meta).put("calendarDay", JSONObject().put("year", 2020)).put("type", "other")))
         val diagnostics = SyncDiagnostics()
         val api = PrivatePeopleApi(HttpTransport { _, _, _ -> HttpReply(200, JSONObject().put("people", JSONArray().put(raw)).put("nextSyncToken", "next").toString()) }, context, diagnostics = diagnostics)
@@ -430,6 +430,92 @@ class PrivatePeopleApiTest {
         sources.put(JSONObject().put("containerType", "CONTACT").put("id", "99").put("sourceEtag", "extra-unlisted"))
         val contact = PrivatePeopleApi.normalize(raw).single()
         assertEquals("people/fsa_17", contact.resource); assertEquals("newer-etag", contact.etag)
+    }
+    @Test fun conflictingDeletedFlagAcrossDuplicateSourcesQuarantinesContact() {
+        val raw = person()
+        val sources = raw.getJSONObject("metadata").getJSONObject("identityInfo").getJSONArray("sourceIds")
+        sources.getJSONObject(0).put("lastUpdatedMicros", "200")
+        sources.put(JSONObject().put("containerType", "CONTACT").put("id", "17").put("deleted", true).put("lastUpdatedMicros", "100"))
+        val diagnostics = SyncDiagnostics()
+        val api = PrivatePeopleApi(HttpTransport { _, _, _ -> HttpReply(200, JSONObject().put("people", JSONArray().put(raw)).put("nextSyncToken", "next").toString()) }, context, diagnostics = diagnostics)
+        val page = api.list(null, null)
+        assertTrue(page.people.isEmpty())
+        assertEquals(1, page.skipped)
+        assertEquals(setOf("people/fsa_17"), page.unreadableResources)
+        assertEquals(1, diagnostics.skipCounts()["conflicting_deleted"])
+    }
+    @Test fun ambiguousContainerAndUnparseableDedupedEntryHoldOutboundEdits() {
+        val raw = person()
+        raw.put("email", JSONArray()
+            .put(JSONObject().put("value", "empty-meta@example.invalid").put("metadata", JSONObject()))
+            .put(JSONObject().put("value", "good@example.invalid").put("metadata", JSONObject().put("containerType", "CONTACT").put("encodedContainerId", "17"))))
+        raw.put("phone", JSONArray()
+            .put(JSONObject().put("value", "+15550000").put("metadata", JSONObject().put("containerType", "PROFILE").put("container", "CONTACT"))))
+        raw.put("nickname", JSONArray()
+            .put(JSONObject().put("value", "star").put("metadata", JSONObject().put("containerType", "PROFILE")
+                .put("otherDedupedContainers", JSONArray().put(JSONObject().put("containerType", "CONTACT"))))))
+        val diagnostics = SyncDiagnostics()
+        val api = PrivatePeopleApi(HttpTransport { _, _, _ -> HttpReply(200, JSONObject().put("people", JSONArray().put(raw)).put("nextSyncToken", "next").toString()) }, context, diagnostics = diagnostics)
+        val contact = api.list(null, null).people.single()
+        assertEquals(setOf("emailAddresses", "phoneNumbers", "nicknames"), contact.incompleteFields())
+        assertEquals(2, diagnostics.degradedCounts()["item_missing_container"])
+        assertEquals(1, diagnostics.degradedCounts()["deduped_contact"])
+        for (field in listOf("emailAddresses", "phoneNumbers", "nicknames")) {
+            assertThrows(UnsupportedContactEdit::class.java) { api.prepareUpdate(contact, setOf(field), JSONObject().put(field, JSONArray())) }
+        }
+    }
+    @Test fun tokenOnlyPhotoIsAcceptedAndMalformedPhotoMarksPhotoUnreadable() {
+        val raw = person()
+        val meta = JSONObject().put("containerType", "CONTACT").put("encodedContainerId", "17")
+        raw.put("photo", JSONArray().put(JSONObject().put("metadata", meta).put("photoToken", "tok-only").put("isDefault", false)))
+        val tokenOnly = PrivatePeopleApi.normalize(raw).single()
+        assertNotNull(ContactPhotos.reference(tokenOnly))
+        assertFalse(tokenOnly.photoUnreadable())
+        // Malformed photo item marks photoUnreadable so PhotosSync never deletes an installed photo.
+        raw.put("photo", JSONArray().put(JSONObject().put("metadata", meta).put("isDefault", false)))
+        val unreadable = PrivatePeopleApi.normalize(raw).single()
+        assertNull(ContactPhotos.reference(unreadable))
+        assertTrue(unreadable.photoUnreadable())
+    }
+    @Test fun ignoredSystemGroupIsClassifiedAndPreservedAcrossUpdate() {
+        val rawGroup = JSONObject().put("statusCode", "OK").put("result", JSONObject()
+            .put("id", JSONObject().put("id", "99")).put("groupType", JSONObject().put("type", "SYSTEM_CONTACT_GROUP"))
+            .put("name", JSONObject().put("value", "Future System")))
+        val rawPerson = person().put("contactGroupMembership", JSONArray()
+            .put(JSONObject().put("metadata", JSONObject().put("containerType", "CONTACT").put("encodedContainerId", "17")).put("contactGroupId", "myContacts"))
+            .put(JSONObject().put("metadata", JSONObject().put("containerType", "CONTACT").put("encodedContainerId", "17")).put("contactGroupId", "99")))
+        var putBody: JSONObject? = null
+        val api = PrivatePeopleApi(HttpTransport { method, url, body ->
+            when {
+                url.contains("contactGroups/list") -> HttpReply(200, JSONObject().put("groups", JSONArray().put(rawGroup)).put("nextSyncToken", "g1").toString())
+                url.contains("people/sync") -> HttpReply(200, JSONObject().put("people", JSONArray().put(rawPerson)).put("nextSyncToken", "p1").toString())
+                method == "PUT" -> {
+                    putBody = JSONObject(body!!)
+                    HttpReply(200, JSONObject().put("personResponse", JSONObject().put("status", "SUCCESS").put("person", rawPerson)).toString())
+                }
+                else -> error("Unexpected $method $url")
+            }
+        }, context, { true })
+        val groupPage = api.listGroups(null, null)
+        assertEquals(0, groupPage.skipped); assertTrue(groupPage.groups.isEmpty())
+        assertTrue(api.isIgnoredGroup(PrivatePeopleApi.groupResource("99")))
+        val contact = api.list(null, null).people.single()
+        assertEquals(setOf(PrivatePeopleApi.groupResource("myContacts")), Memberships.resources(contact))
+        // Updating memberships preserves the ignored system group membership in the outbound PUT.
+        val updated = JSONObject().put("memberships", Memberships.json(setOf(PrivatePeopleApi.groupResource("myContacts"), PrivatePeopleApi.groupResource("starred"))))
+        api.update(contact, setOf("memberships"), updated)
+        val sentMemberships = putBody!!.getJSONArray("contactGroupMembership")
+        val sentIds = (0 until sentMemberships.length()).map { sentMemberships.getJSONObject(it).optString("contactGroupId") }.toSet()
+        assertEquals(setOf("myContacts", "starred", "99"), sentIds)
+    }
+    @Test fun malformedPartialFailureStatesMarksPartialFailureAndRecordsUnknown() {
+        val diagnostics = SyncDiagnostics()
+        val api = PrivatePeopleApi(HttpTransport { _, _, _ ->
+            HttpReply(200, JSONObject().put("people", JSONArray().put(person())).put("partialFailureStates", "BAD_SHAPE").put("nextSyncToken", "next").toString())
+        }, context, diagnostics = diagnostics)
+        val page = api.list(null, null)
+        assertTrue(page.partialFailure)
+        assertEquals(setOf("UNKNOWN"), diagnostics.partialFailureTokens())
     }
 
 }

@@ -26,6 +26,10 @@ data class Person(val resource: String, val json: JSONObject) {
         (0 until sources.length()).map { sources.getJSONObject(it) }.firstOrNull { it.optString("type") == "CONTACT" }
     }
     val etag: String get() = source?.optString("etag").orEmpty()
+    fun incompleteFields(): Set<String> = json.optJSONArray("_privateIncomplete")?.let { values ->
+        (0 until values.length()).mapNotNull { values.optString(it).takeIf(String::isNotEmpty) }.toSet()
+    } ?: emptySet()
+    fun photoUnreadable(): Boolean = json.optBoolean("_privatePhotoUnreadable", false)
     fun creationId(): String? = json.optJSONArray("clientData")?.let { values ->
         (0 until values.length()).map { values.getJSONObject(it) }
             .firstOrNull { it.optString("key") == CREATE_KEY }?.optString("value")
