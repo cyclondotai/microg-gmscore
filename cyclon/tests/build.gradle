@@ -15,7 +15,7 @@ tasks.register('testVersionAllocation') {
         // phone still runs the older installed pair. Source checks do not
         // establish signing, installation or device acceptance.
         def baselines = [
-            published: [gmsVersionCode: 264531138, vendingVersionCode: 84022738],
+            published: [gmsVersionCode: 264531139, vendingVersionCode: 85222539],
             installed: [gmsVersionCode: 254132096, vendingVersionCode: 84022699]
         ]
         def assertUpgradeFrom = { Map candidate, Map baseline, String label ->
