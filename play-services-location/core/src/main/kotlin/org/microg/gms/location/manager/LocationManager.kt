@@ -189,8 +189,9 @@ class LocationManager(private val context: Context, override val lifecycle: Life
         callback: ILocationCallback,
         request: LocationRequest,
         isCurrentLocation: Boolean = false,
+        isInternalSampler: Boolean = false,
     ) {
-        updateBinderRequest(clientIdentity, null, binder, callback, request, isCurrentLocation)
+        updateBinderRequest(clientIdentity, null, binder, callback, request, isCurrentLocation, isInternalSampler)
     }
 
     suspend fun updateBinderRequest(
@@ -200,10 +201,11 @@ class LocationManager(private val context: Context, override val lifecycle: Life
         callback: ILocationCallback,
         request: LocationRequest,
         isCurrentLocation: Boolean = false,
+        isInternalSampler: Boolean = false,
     ) {
         Log.d(TAG, "updateBinderRequest $clientIdentity $request")
         request.verify(context, clientIdentity)
-        val new = requestManager.update(oldBinder, binder, clientIdentity, callback, request, lastLocationCapsule, isCurrentLocation)
+        val new = requestManager.update(oldBinder, binder, clientIdentity, callback, request, lastLocationCapsule, isCurrentLocation, isInternalSampler)
         if (new) {
             val permissionsChanged = ensurePermissions()
             if (permissionsChanged) {
@@ -418,6 +420,7 @@ class LocationManager(private val context: Context, override val lifecycle: Life
                     gpsRequestedIntervalMs = requestedGpsInterval,
                     networkRequestedIntervalMs = requestedNetworkInterval,
                     hasFastBinderRequest = requestManager.hasFastBinderRequest,
+                    hasNonOneShotFastRequest = requestManager.hasNonOneShotFastRequest,
                     hasOneShotRequest = requestManager.hasOneShotRequest,
                     oneShotDeadlineElapsedMs = requestManager.oneShotDeadlineElapsedMs,
                     oneShotMaxUpdateAgeMs = requestManager.oneShotMaxUpdateAgeMillis,

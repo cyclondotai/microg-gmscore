@@ -249,8 +249,16 @@ internal class GeofenceManager(private val context: Context, private val locatio
                 } } }
             }
             try {
-                locations.addBinderRequest(owner, binder, callback, LocationRequest.Builder(plan.priority, plan.intervalMs)
-                    .setGranularity(Granularity.GRANULARITY_FINE).setMaxUpdateAgeMillis(0).build())
+                locations.addBinderRequest(
+                    owner,
+                    binder,
+                    callback,
+                    LocationRequest.Builder(plan.priority, plan.intervalMs)
+                        .setGranularity(Granularity.GRANULARITY_FINE)
+                        .setMaxUpdateAgeMillis(0)
+                        .build(),
+                    isInternalSampler = true,
+                )
                 bindings[owner.packageName] = binder
                 bindingPlans[owner.packageName] = plan
             } catch (e: Exception) { locations.removeBinderRequest(binder); throw e }

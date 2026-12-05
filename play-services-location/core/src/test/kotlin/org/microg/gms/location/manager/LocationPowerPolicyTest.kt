@@ -401,6 +401,92 @@ class LocationPowerPolicyTest {
     }
 
     @Test
+    fun staleGoodFixFromEarlierSessionAndImmediateScreenOffNavStillGetFull45sGrace() {
+        val policy = LocationPowerPolicy()
+        val navScreenOff = Demand(1_000L, 10_000L, hasFastBinderRequest = true, deviceOrientationActive = false, screenOn = false, deviceIdle = false)
+        val navScreenOn = navScreenOff.copy(screenOn = true)
+        val none = Demand(Long.MAX_VALUE, Long.MAX_VALUE, hasFastBinderRequest = false, deviceOrientationActive = false, screenOn = false, deviceIdle = false)
+
+        // Session 1 gets a good fix at t=20s, then stops.
+        assertEquals(GpsMode.CONTINUOUS, policy.evaluate(10_000L, navScreenOff).mode)
+        policy.onGpsFix(FixSample(20_000L, 5f, sfHome.first, sfHome.second), 20_000L, 1_000L, screenOn = false)
+        assertEquals(GpsMode.CONTINUOUS, policy.evaluate(20_000L, navScreenOff).mode)
+        assertEquals(GpsMode.OFF, policy.evaluate(30_000L, none).mode)
+
+        // 1 hour later, new screen-off session starts and receives a coarse 80m fix at t+5s: must stay CONTINUOUS!
+        val t1 = 3_630_000L
+        assertEquals(GpsMode.CONTINUOUS, policy.evaluate(t1, navScreenOff).mode)
+        policy.onGpsFix(FixSample(t1 + 5_000L, 80f, sfHome.first, sfHome.second), t1 + 5_000L, 1_000L, screenOn = false)
+        val afterCoarse = policy.evaluate(t1 + 5_000L, navScreenOff)
+        assertEquals(GpsMode.CONTINUOUS, afterCoarse.mode)
+        assertEquals(40_000L, afterCoarse.gpsDurationLimitMs)
+        assertEquals(0, policy.indoorFailures)
+
+        // Screen-on nav starts with a 2-hour-old stale good fix, then user locks screen immediately: must get full 45s grace!
+        val t2 = 7_230_000L
+        policy.onScreenChanged(true, t2)
+        assertEquals(GpsMode.CONTINUOUS, policy.evaluate(t2, navScreenOn).mode)
+        policy.onScreenChanged(false, t2 + 2_000L)
+        val afterLock = policy.evaluate(t2 + 2_000L, navScreenOff)
+        assertEquals(GpsMode.CONTINUOUS, afterLock.mode)
+        assertEquals(45_000L, afterLock.gpsDurationLimitMs)
+        assertEquals(0, policy.indoorFailures)
+    }
+
+    @Test
+    fun cancelledOneShotsAlongsideStanding60sRequestStillTripBackoffAndDoNotDowngradeForegroundPendingIntent() {
+        val policy = LocationPowerPolicy()
+        val bg60 = Demand(60_000L, 60_000L, hasFastBinderRequest = false, deviceOrientationActive = false, screenOn = false, deviceIdle = false)
+
+        // Drive standing 60s request into STATIONARY_PAUSED.
+        policy.evaluate(10_000L, bg60)
+        policy.evaluate(40_000L, bg60)
+        policy.evaluate(160_000L, bg60)
+        assertEquals(GpsMode.STATIONARY_PAUSED, policy.evaluate(180_000L, bg60).mode)
+        val failuresBefore = policy.indoorFailures
+
+        // Replay 16 cancelled 5s one-shots alongside the standing 60s request (returning to STATIONARY_PAUSED between each).
+        var t = 200_000L
+        var gpsOnMs = 0L
+        for (i in 0 until 16) {
+            val withOneShot = bg60.copy(
+                gpsRequestedIntervalMs = 1_000L,
+                networkRequestedIntervalMs = 10_000L,
+                hasOneShotRequest = true,
+                oneShotDeadlineElapsedMs = t + 5_000L,
+                oneShotMaxUpdateAgeMs = 0L,
+            )
+            val start = policy.evaluate(t, withOneShot)
+            if (start.mode == GpsMode.DUTY_ACQUIRE) {
+                gpsOnMs += 4_500L
+                val mid = policy.evaluate(t + 4_500L, withOneShot)
+                if (mid.mode != GpsMode.DUTY_ACQUIRE) break
+            }
+            t += 4_500L
+            // Cancelled -> back to standing 60s request (STATIONARY_PAUSED).
+            assertEquals(GpsMode.STATIONARY_PAUSED, policy.evaluate(t, bg60).mode)
+            t += 1_000L
+        }
+        assertTrue("standing 60s + cancelled 5s one-shots must record another indoor failure (gpsOnMs=$gpsOnMs)", policy.indoorFailures > failuresBefore)
+        assertTrue("cumulative GPS on-time must stay bounded (was ${gpsOnMs}ms)", gpsOnMs <= 50_000L)
+
+        // Foreground fast PendingIntent + coexisting one-shot stays CONTINUOUS.
+        val policy2 = LocationPowerPolicy()
+        val fgPendingPlusOneShot = Demand(
+            gpsRequestedIntervalMs = 1_000L,
+            networkRequestedIntervalMs = 10_000L,
+            hasFastBinderRequest = false,
+            hasNonOneShotFastRequest = true,
+            hasOneShotRequest = true,
+            oneShotDeadlineElapsedMs = 30_000L,
+            deviceOrientationActive = false,
+            screenOn = true,
+            deviceIdle = false,
+        )
+        assertEquals(GpsMode.CONTINUOUS, policy2.evaluate(10_000L, fgPendingPlusOneShot).mode)
+    }
+
+    @Test
     fun indoorFailuresBackOffPauseAndKeepFastRequestsDutyCycledAfterHardwareMotion() {
         val policy = LocationPowerPolicy()
         val demand = Demand(
