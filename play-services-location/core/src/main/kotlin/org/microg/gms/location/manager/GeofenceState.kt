@@ -70,9 +70,10 @@ internal fun geofenceSamplingPlan(
     if (edge <= boundaryMargin) {
         return GeofenceSamplingPlan(Priority.PRIORITY_HIGH_ACCURACY, base)
     }
-    val travelBoundMs = (((edge - boundaryBase).coerceAtLeast(0f) / GEOFENCE_MAX_TRAVEL_SPEED_MPS) * 1000f).toLong()
+    val rawTravelBoundMs = (((edge - boundaryBase).coerceAtLeast(0f) / GEOFENCE_MAX_TRAVEL_SPEED_MPS) * 1000f).toLong()
+    val travelBoundMs = ((rawTravelBoundMs / 5_000L) * 5_000L).coerceAtLeast(5_000L)
     val targetMax = if (edge > farMargin) max(base, 120_000L) else max(base, 60_000L)
-    val bounded = min(targetMax, max(base, travelBoundMs))
+    val bounded = min(targetMax, travelBoundMs)
     return GeofenceSamplingPlan(Priority.PRIORITY_BALANCED_POWER_ACCURACY, bounded)
 }
 

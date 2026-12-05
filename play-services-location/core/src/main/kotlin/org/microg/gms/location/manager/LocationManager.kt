@@ -84,12 +84,18 @@ class LocationManager(private val context: Context, override val lifecycle: Life
     private var currentNetworkLowPower: Boolean? = null
     private var currentNetworkWorkSource: WorkSource? = null
     private var gpsPolicyJob: Job? = null
+    private var scheduledPolicyAlarmAtMs: Long? = null
     private var powerReceiverRegistered: Boolean = false
     private var significantMotionArmed: Boolean = false
     private var significantMotionArmFailed: Boolean = false
 
     private val gpsPolicyAlarmListener = if (SDK_INT >= 24) {
-        AlarmManager.OnAlarmListener { updateLocationRequests() }
+        AlarmManager.OnAlarmListener {
+            synchronized(policyLock) {
+                scheduledPolicyAlarmAtMs = null
+            }
+            updateLocationRequests()
+        }
     } else {
         null
     }
@@ -177,8 +183,14 @@ class LocationManager(private val context: Context, override val lifecycle: Life
         return lastLocationCapsule.locationAvailability
     }
 
-    suspend fun addBinderRequest(clientIdentity: ClientIdentity, binder: IBinder, callback: ILocationCallback, request: LocationRequest) {
-        updateBinderRequest(clientIdentity, null, binder, callback, request)
+    suspend fun addBinderRequest(
+        clientIdentity: ClientIdentity,
+        binder: IBinder,
+        callback: ILocationCallback,
+        request: LocationRequest,
+        isCurrentLocation: Boolean = false,
+    ) {
+        updateBinderRequest(clientIdentity, null, binder, callback, request, isCurrentLocation)
     }
 
     suspend fun updateBinderRequest(
@@ -186,11 +198,12 @@ class LocationManager(private val context: Context, override val lifecycle: Life
         oldBinder: IBinder?,
         binder: IBinder,
         callback: ILocationCallback,
-        request: LocationRequest
+        request: LocationRequest,
+        isCurrentLocation: Boolean = false,
     ) {
         Log.d(TAG, "updateBinderRequest $clientIdentity $request")
         request.verify(context, clientIdentity)
-        val new = requestManager.update(oldBinder, binder, clientIdentity, callback, request, lastLocationCapsule)
+        val new = requestManager.update(oldBinder, binder, clientIdentity, callback, request, lastLocationCapsule, isCurrentLocation)
         if (new) {
             val permissionsChanged = ensurePermissions()
             if (permissionsChanged) {
@@ -330,6 +343,7 @@ class LocationManager(private val context: Context, override val lifecycle: Life
     private fun cancelGpsPolicyEvaluation() {
         gpsPolicyJob?.cancel()
         gpsPolicyJob = null
+        scheduledPolicyAlarmAtMs = null
         val listener = gpsPolicyAlarmListener
         if (SDK_INT >= 24 && listener != null) {
             runCatching { alarmManager?.cancel(listener) }
@@ -337,19 +351,33 @@ class LocationManager(private val context: Context, override val lifecycle: Life
     }
 
     private fun scheduleGpsPolicyEvaluation(nowMs: Long, delayMs: Long?) {
+        if (delayMs == null) {
+            cancelGpsPolicyEvaluation()
+            return
+        }
+        val targetMs = nowMs + delayMs
+        val existingAlarmAt = scheduledPolicyAlarmAtMs
+        if (existingAlarmAt != null && existingAlarmAt > nowMs &&
+            targetMs >= existingAlarmAt - 1_000L && targetMs <= existingAlarmAt + 5_000L
+        ) {
+            // Avoid cancelling and re-setting the wakeup alarm on every 1 Hz GPS fix.
+            return
+        }
         cancelGpsPolicyEvaluation()
-        if (delayMs == null) return
         val listener = gpsPolicyAlarmListener
         val manager = alarmManager
+        val windowMs = min(delayMs / 2L, 10_000L).coerceAtLeast(1_000L)
         val scheduledAlarm = if (SDK_INT >= 24 && listener != null && manager != null) {
             runCatching {
-                manager.set(
+                manager.setWindow(
                     AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                    nowMs + delayMs,
+                    targetMs,
+                    windowMs,
                     "microg:location-power",
                     listener,
                     mainHandler,
                 )
+                scheduledPolicyAlarmAtMs = targetMs
                 true
             }.getOrDefault(false)
         } else {
@@ -392,6 +420,7 @@ class LocationManager(private val context: Context, override val lifecycle: Life
                     hasFastBinderRequest = requestManager.hasFastBinderRequest,
                     hasOneShotRequest = requestManager.hasOneShotRequest,
                     oneShotDurationMs = requestManager.oneShotDurationMillis,
+                    oneShotMaxUpdateAgeMs = requestManager.oneShotMaxUpdateAgeMillis,
                     deviceOrientationActive = deviceOrientationManager.isActive,
                     screenOn = screenOn,
                     deviceIdle = deviceIdle,
@@ -422,7 +451,12 @@ class LocationManager(private val context: Context, override val lifecycle: Life
                     desiredDeadlineMs == null && currentGpsDurationDeadlineMs == null -> false
                     desiredDeadlineMs == null || currentGpsDurationDeadlineMs == null -> true
                     currentGpsDurationDeadlineMs!! <= now -> true
-                    kotlin.math.abs(desiredDeadlineMs - currentGpsDurationDeadlineMs!!) > 2_000L -> true
+                    // Tighten promptly if policy switched to a shorter bounded window.
+                    desiredDeadlineMs < currentGpsDurationDeadlineMs!! - 2_000L -> true
+                    // Extend a rolling continuous watchdog only when the registered deadline is
+                    // approaching (<15s left) rather than churning on every 1 Hz GPS fix.
+                    desiredDeadlineMs > currentGpsDurationDeadlineMs!! + 5_000L &&
+                        currentGpsDurationDeadlineMs!! - now <= 15_000L -> true
                     else -> false
                 }
                 val gpsChanged = gpsInterval != currentGpsInterval ||
@@ -693,8 +727,6 @@ class LocationManager(private val context: Context, override val lifecycle: Life
         const val EXTENSION_CLIFF_MS = 10_000L
         const val UPDATE_CLIFF_MS = 30_000L
         const val DEVICE_ORIENTATION_INTERVAL = 10_000L
-        const val NETWORK_OFF_GPS_AGE = 5000L
-        const val NETWORK_OFF_GPS_ACCURACY = 10f
         const val BALANCE_LOW_POWER_INTERVAL = 30_000L
     }
 }

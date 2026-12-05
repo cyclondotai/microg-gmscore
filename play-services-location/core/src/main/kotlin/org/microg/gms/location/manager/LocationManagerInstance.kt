@@ -186,12 +186,19 @@ class LocationManagerInstance(
                     .setGranularity(request.granularity)
                     .setMaxUpdateAgeMillis(request.maxUpdateAgeMillis)
                     .setDurationMillis(request.durationMillis)
+                    .setMaxUpdates(1)
                     .setPriority(request.priority)
                     .setWorkSource(request.workSource)
                     .setThrottleBehavior(request.throttleBehavior)
                     .build()
                 awaitCurrentLocationDeadline(request.durationMillis, { complete(Status.SUCCESS, null) }) {
-                    locationManager.addBinderRequest(clientIdentity, binderIdentity, callbackForRequest, currentLocationRequest)
+                    locationManager.addBinderRequest(
+                        clientIdentity,
+                        binderIdentity,
+                        callbackForRequest,
+                        currentLocationRequest,
+                        isCurrentLocation = true,
+                    )
                 }
             } catch (e: CancellationException) {
                 // Don't send result. Either this was cancelled from the CancelToken or because a location was retrieved.

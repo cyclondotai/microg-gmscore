@@ -42,6 +42,7 @@ internal class LocationPowerPolicy {
         val hasFastBinderRequest: Boolean,
         val hasOneShotRequest: Boolean = false,
         val oneShotDurationMs: Long = Long.MAX_VALUE,
+        val oneShotMaxUpdateAgeMs: Long = Long.MAX_VALUE,
         val deviceOrientationActive: Boolean,
         val screenOn: Boolean,
         val deviceIdle: Boolean,
@@ -68,7 +69,9 @@ internal class LocationPowerPolicy {
     private var gpsUnfixedSinceMs: Long? = null
     private var gpsOffSinceMs: Long? = null
     private var lastFailedProbeAtMs: Long = Long.MIN_VALUE
+    private var lastMotionReprobeAtMs: Long = Long.MIN_VALUE
     private var nextGpsAllowedAtMs: Long = 0L
+    private var nextOneShotGpsAllowedAtMs: Long = 0L
     private var lastGpsFix: FixSample? = null
     private var lastNetworkFix: FixSample? = null
     private var stationaryNetworkAnchor: FixSample? = null
@@ -99,57 +102,25 @@ internal class LocationPowerPolicy {
             return finish(Plan(Long.MAX_VALUE, null, netInterval, null, armMotion, GpsMode.OFF))
         }
 
+        // If GPS demand was absent long enough before returning, clear stale no-fix state
+        // immediately so a new session does not inherit an old failure.
+        val offSince = gpsOffSinceMs
+        if (offSince != null && nowMs - offSince >= UNFIXED_RESET_GAP_MS) {
+            gpsUnfixedSinceMs = null
+        }
         gpsOffSinceMs = null
 
-        // Fresh one-shot request (e.g. getCurrentLocation): allow a bounded acquire window if
-        // screen is on or no fresh accurate Wi-Fi fix satisfies it indoors.
-        val allowOneShotAcquire = demand.hasOneShotRequest && !demand.deviceIdle &&
-            (demand.screenOn || !hasFreshAccurateNetworkFix(nowMs, demand.gpsRequestedIntervalMs))
-
-        // Foreground interactive navigation, orientation sensor, or active moving fast-interval tracking.
+        // Foreground interactive navigation (any request type while screen-on <= 15s),
+        // orientation sensor, or active moving screen-off fast Binder tracking.
+        // Note: hasFastBinderRequest excludes one-shots, so a coexisting one-shot never
+        // disrupts active screen-off navigation.
         val allowContinuous = demand.deviceOrientationActive ||
-            (demand.hasFastBinderRequest && demand.screenOn) ||
-            (demand.hasFastBinderRequest && !demand.hasOneShotRequest && !demand.deviceIdle && !stationary && indoorFailures == 0)
+            (demand.screenOn && (demand.hasFastBinderRequest || demand.gpsRequestedIntervalMs <= CONTINUOUS_GPS_THRESHOLD_MS)) ||
+            (demand.hasFastBinderRequest && !demand.deviceIdle && !stationary && indoorFailures == 0)
 
         if (allowContinuous) {
             acquireStartedAtMs = null
             val screenOffContinuous = !demand.screenOn && !demand.deviceOrientationActive
-            if (screenOffContinuous) {
-                val since = gpsUnfixedSinceMs ?: nowMs.also { gpsUnfixedSinceMs = it }
-                val lastGoodAge = lastGpsFix
-                    ?.takeIf { it.accuracyM <= GOOD_GPS_ACCURACY_M }
-                    ?.let { nowMs - it.elapsedMs }
-                    ?: Long.MAX_VALUE
-                if (lastGoodAge < CONTINUOUS_NO_FIX_TIMEOUT_MS) {
-                    gpsUnfixedSinceMs = nowMs
-                } else if (nowMs - since >= CONTINUOUS_NO_FIX_TIMEOUT_MS) {
-                    // Screen-off fast request got no good GPS fix for 45s (e.g. locked indoors or
-                    // alternating 2s/60s bursts): drop into indoor duty-cycling.
-                    gpsUnfixedSinceMs = null
-                    recordIndoorFailure(nowMs, screenOn = false)
-                    return evaluate(nowMs, demand)
-                }
-                val watchdogRemaining = max(1_000L, CONTINUOUS_NO_FIX_TIMEOUT_MS - (nowMs - gpsUnfixedSinceMs!!))
-                val netInterval = effectiveNetworkInterval(
-                    nowMs = nowMs,
-                    requested = demand.networkRequestedIntervalMs,
-                    screenOn = false,
-                    deviceIdle = false,
-                    hasFastBinderRequest = true,
-                    gpsContinuous = true,
-                )
-                return finish(
-                    Plan(
-                        gpsIntervalMs = demand.gpsRequestedIntervalMs,
-                        gpsDurationLimitMs = watchdogRemaining,
-                        networkIntervalMs = netInterval,
-                        nextEvaluationDelayMs = watchdogRemaining,
-                        armSignificantMotion = false,
-                        mode = GpsMode.CONTINUOUS,
-                    )
-                )
-            }
-            gpsUnfixedSinceMs = null
             val netInterval = effectiveNetworkInterval(
                 nowMs = nowMs,
                 requested = demand.networkRequestedIntervalMs,
@@ -158,12 +129,51 @@ internal class LocationPowerPolicy {
                 hasFastBinderRequest = demand.hasFastBinderRequest,
                 gpsContinuous = true,
             )
+            val netResyncDelay = if (demand.networkRequestedIntervalMs != Long.MAX_VALUE && netInterval == Long.MAX_VALUE) {
+                val gpsAge = lastGpsFix?.let { nowMs - it.elapsedMs } ?: NETWORK_OFF_GPS_AGE_MS
+                max(1_000L, NETWORK_OFF_GPS_AGE_MS - gpsAge)
+            } else {
+                null
+            }
+
+            if (screenOffContinuous) {
+                val lastGoodFix = lastGpsFix?.takeIf { it.accuracyM <= GOOD_GPS_ACCURACY_M }
+                val lastGoodAge = lastGoodFix?.let { nowMs - it.elapsedMs } ?: Long.MAX_VALUE
+                val watchdogRemaining = if (lastGoodAge < CONTINUOUS_NO_FIX_TIMEOUT_MS) {
+                    // Healthy continuous GPS fixes: do not accumulate unfixed time.
+                    gpsUnfixedSinceMs = null
+                    max(1_000L, CONTINUOUS_NO_FIX_TIMEOUT_MS - lastGoodAge)
+                } else {
+                    val since = gpsUnfixedSinceMs ?: nowMs.also { gpsUnfixedSinceMs = it }
+                    val elapsedUnfixed = nowMs - since
+                    if (elapsedUnfixed >= CONTINUOUS_NO_FIX_TIMEOUT_MS) {
+                        // Screen-off fast request got no good GPS fix for 45s (e.g. locked indoors
+                        // or alternating 2s/60s bursts): drop into indoor duty-cycling.
+                        gpsUnfixedSinceMs = null
+                        recordIndoorFailure(nowMs, screenOn = false)
+                        return evaluate(nowMs, demand)
+                    }
+                    max(1_000L, CONTINUOUS_NO_FIX_TIMEOUT_MS - elapsedUnfixed)
+                }
+                val nextDelay = if (netResyncDelay != null) min(watchdogRemaining, netResyncDelay) else watchdogRemaining
+                return finish(
+                    Plan(
+                        gpsIntervalMs = demand.gpsRequestedIntervalMs,
+                        gpsDurationLimitMs = watchdogRemaining,
+                        networkIntervalMs = netInterval,
+                        nextEvaluationDelayMs = nextDelay,
+                        armSignificantMotion = false,
+                        mode = GpsMode.CONTINUOUS,
+                    )
+                )
+            }
+            gpsUnfixedSinceMs = null
             return finish(
                 Plan(
                     gpsIntervalMs = demand.gpsRequestedIntervalMs,
                     gpsDurationLimitMs = null,
                     networkIntervalMs = netInterval,
-                    nextEvaluationDelayMs = null,
+                    nextEvaluationDelayMs = netResyncDelay,
                     armSignificantMotion = false,
                     mode = GpsMode.CONTINUOUS,
                 )
@@ -173,6 +183,7 @@ internal class LocationPowerPolicy {
         // Deep Doze: keep GPS completely off and throttle background network scans.
         if (demand.deviceIdle) {
             acquireStartedAtMs = null
+            gpsUnfixedSinceMs = null
             val netInterval = effectiveNetworkInterval(
                 nowMs = nowMs,
                 requested = demand.networkRequestedIntervalMs,
@@ -184,11 +195,22 @@ internal class LocationPowerPolicy {
             return finish(Plan(Long.MAX_VALUE, null, netInterval, null, armSignificantMotion = true, mode = GpsMode.DOZE_PAUSED))
         }
 
-        // One-shot acquire bypasses stationary/sleep pause with a strict bounded duration.
+        // Explicit one-shot request (getCurrentLocation or maxUpdates == 1): allow a bounded GPS
+        // probe during stationary/sleep pause unless a Wi-Fi fix already satisfies its freshness
+        // requirement, with a cooldown after indoor one-shot failure so spamming cannot defeat backoff.
+        val oneShotSatisfiedByNetwork = !demand.screenOn &&
+            demand.oneShotMaxUpdateAgeMs > 0L &&
+            hasFreshAccurateNetworkFixForAge(nowMs, min(demand.oneShotMaxUpdateAgeMs, INDOOR_WIFI_FRESH_MS))
+        val allowOneShotAcquire = demand.hasOneShotRequest &&
+            (demand.screenOn || (!oneShotSatisfiedByNetwork && nowMs >= nextOneShotGpsAllowedAtMs))
+
         if (allowOneShotAcquire) {
-            val windowMs = demand.oneShotDurationMs.coerceIn(1_000L, GPS_ACQUIRE_WINDOW_MS)
+            val windowMs = if (demand.oneShotDurationMs == Long.MAX_VALUE) {
+                activeAcquireWindowMs(nowMs)
+            } else {
+                demand.oneShotDurationMs.coerceIn(1_000L, ONE_SHOT_MAX_WINDOW_MS)
+            }
             val started = acquireStartedAtMs ?: nowMs.also { acquireStartedAtMs = it }
-            if (gpsUnfixedSinceMs == null) gpsUnfixedSinceMs = started
             val elapsed = nowMs - started
             if (elapsed < windowMs) {
                 val remaining = max(1_000L, windowMs - elapsed)
@@ -212,7 +234,15 @@ internal class LocationPowerPolicy {
                 )
             }
             acquireStartedAtMs = null
-            recordIndoorFailure(nowMs, demand.screenOn)
+            gpsUnfixedSinceMs = null
+            if (!demand.screenOn) {
+                nextOneShotGpsAllowedAtMs = nowMs + ONE_SHOT_FAILURE_COOLDOWN_MS
+            }
+            // Only count a full acquire window timeout as an indoor failure; short 1-10s
+            // one-shot expirations must not poison indoor backoff or latch stationary.
+            if (windowMs >= GPS_ACQUIRE_WINDOW_MS) {
+                recordIndoorFailure(nowMs, demand.screenOn)
+            }
         }
 
         // Screen-off stationary: pause GPS completely; keep network running at stationary cadence
@@ -226,6 +256,7 @@ internal class LocationPowerPolicy {
                 nextGpsAllowedAtMs = min(nextGpsAllowedAtMs, nowMs)
             } else {
                 acquireStartedAtMs = null
+                gpsUnfixedSinceMs = null
                 ensureStationaryAnchor()
                 val netInterval = effectiveNetworkInterval(
                     nowMs = nowMs,
@@ -254,6 +285,7 @@ internal class LocationPowerPolicy {
         if (!demand.screenOn && indoorFailures > 0 && nowMs < nextGpsAllowedAtMs) {
             if (hasFreshAccurateNetworkFix(nowMs, demand.gpsRequestedIntervalMs)) {
                 acquireStartedAtMs = null
+                gpsUnfixedSinceMs = null
                 return finish(
                     Plan(
                         gpsIntervalMs = Long.MAX_VALUE,
@@ -267,7 +299,10 @@ internal class LocationPowerPolicy {
             }
         }
 
-        // Duty-cycled sleep window between GPS probes (also reuse a recent good GPS fix).
+        // Duty-cycled sleep window between GPS probes:
+        // - nextGpsAllowedAtMs holds failure backoff / motion cooldown only
+        // - freshGpsUntilMs dynamically recomputes from the current requested interval so
+        //   adding a shorter-interval request immediately shortens the sleep.
         val minSleepFloor = if (demand.screenOn) 1_000L else MIN_DUTY_SLEEP_MS
         val targetSleepMs = demand.gpsRequestedIntervalMs.coerceIn(minSleepFloor, MAX_DUTY_SLEEP_MS)
         val freshGpsUntilMs = lastGpsFix
@@ -277,8 +312,7 @@ internal class LocationPowerPolicy {
         val sleepUntilMs = max(nextGpsAllowedAtMs, if (acquireStartedAtMs == null) freshGpsUntilMs else 0L)
         if (nowMs < sleepUntilMs) {
             acquireStartedAtMs = null
-            // Only arm Significant Motion during sleep when backing off from indoor failure,
-            // not during normal outdoor duty-cycle sleep after a good fix.
+            gpsUnfixedSinceMs = null
             val armMotion = !demand.screenOn && indoorFailures > 0
             return finish(
                 Plan(
@@ -293,12 +327,14 @@ internal class LocationPowerPolicy {
         }
 
         // Duty-cycled GPS acquisition window: turn GPS on briefly with a platform duration cap,
-        // then shut it back off. Preserve gpsUnfixedSinceMs so burst/slow alternation cannot reset it.
+        // then shut it back off. Preserve gpsUnfixedSinceMs across continuous<->duty transitions
+        // while GPS stays unfixed so burst/slow alternation cannot reset the no-fix deadline.
         val started = acquireStartedAtMs ?: nowMs.also { acquireStartedAtMs = it }
         val unfixedSince = gpsUnfixedSinceMs ?: started.also { gpsUnfixedSinceMs = it }
+        val acquireWindowMs = activeAcquireWindowMs(started)
         val elapsedAcquire = nowMs - started
         val elapsedUnfixed = nowMs - unfixedSince
-        val remainingAcquire = GPS_ACQUIRE_WINDOW_MS - elapsedAcquire
+        val remainingAcquire = acquireWindowMs - elapsedAcquire
         val remainingUnfixed = if (!demand.screenOn) CONTINUOUS_NO_FIX_TIMEOUT_MS - elapsedUnfixed else Long.MAX_VALUE
         val remaining = min(remainingAcquire, remainingUnfixed)
 
@@ -334,10 +370,13 @@ internal class LocationPowerPolicy {
         if (fix.accuracyM > GOOD_GPS_ACCURACY_M) return
 
         indoorFailures = 0
+        nextGpsAllowedAtMs = 0L
+        nextOneShotGpsAllowedAtMs = 0L
+        lastMotionReprobeAtMs = Long.MIN_VALUE
         gpsUnfixedSinceMs = null
         stationaryFromDozeOnly = false
 
-        val inDutyAcquire = acquireStartedAtMs != null
+        val inDutyAcquire = acquireStartedAtMs != null || lastMode != GpsMode.CONTINUOUS
         if (inDutyAcquire) {
             // Apply still-fix stationary detection only on the duty-cycled path (never during
             // continuous screen-off navigation, e.g. waiting at a traffic light).
@@ -346,6 +385,7 @@ internal class LocationPowerPolicy {
                 val movedM = distanceMeters(prevRef.lat, prevRef.lon, fix.lat, fix.lon)
                 if (movedM > STATIONARY_DISTANCE_M) {
                     stationary = false
+                    stationaryEnteredAtMs = null
                     stillFixes = 0
                     stationaryNetworkAnchor = null
                     lastStationaryReference = fix
@@ -362,13 +402,13 @@ internal class LocationPowerPolicy {
             }
 
             // Got a good fix inside a duty-cycled acquire window: shut GPS down immediately.
+            // Sleep duration is computed dynamically from lastGpsFix + current requested interval
+            // in evaluate() so adding a faster request wakes immediately.
             acquireStartedAtMs = null
-            val minSleepFloor = if (screenOn) 1_000L else MIN_DUTY_SLEEP_MS
-            val sleepMs = gpsRequestedIntervalMs.coerceIn(minSleepFloor, MAX_DUTY_SLEEP_MS)
-            nextGpsAllowedAtMs = nowMs + sleepMs
         } else {
             // Continuous navigation received a good fix: clear any stale stationary state.
             stationary = false
+            stationaryEnteredAtMs = null
             stillFixes = 0
             stationaryNetworkAnchor = null
             lastStationaryReference = null
@@ -405,9 +445,14 @@ internal class LocationPowerPolicy {
             // don't wait up to 30 min after the user picks up the phone or walks outside.
             if (indoorFailures > 1) indoorFailures = 1
             if (nextGpsAllowedAtMs > nowMs) nextGpsAllowedAtMs = nowMs
+            nextOneShotGpsAllowedAtMs = 0L
             gpsUnfixedSinceMs = null
         } else {
-            if (lastMode == GpsMode.CONTINUOUS && gpsUnfixedSinceMs == null) {
+            val lastGoodAge = lastGpsFix
+                ?.takeIf { it.accuracyM <= GOOD_GPS_ACCURACY_M }
+                ?.let { nowMs - it.elapsedMs }
+                ?: Long.MAX_VALUE
+            if (lastMode == GpsMode.CONTINUOUS && lastGoodAge >= CONTINUOUS_NO_FIX_TIMEOUT_MS && gpsUnfixedSinceMs == null) {
                 gpsUnfixedSinceMs = nowMs
             }
         }
@@ -443,7 +488,9 @@ internal class LocationPowerPolicy {
         gpsUnfixedSinceMs = null
         gpsOffSinceMs = null
         lastFailedProbeAtMs = Long.MIN_VALUE
+        lastMotionReprobeAtMs = Long.MIN_VALUE
         nextGpsAllowedAtMs = 0L
+        nextOneShotGpsAllowedAtMs = 0L
         lastGpsFix = null
         lastNetworkFix = null
         stationaryNetworkAnchor = null
@@ -456,10 +503,19 @@ internal class LocationPowerPolicy {
         return "mode=$lastMode stationary=$stationary indoorFailures=$indoorFailures nextGpsIn=$nextIn"
     }
 
+    private fun activeAcquireWindowMs(nowMs: Long): Long {
+        val coldStart = indoorFailures == 0 && (lastGpsFix == null || nowMs - lastGpsFix!!.elapsedMs >= COLD_START_GAP_MS)
+        return if (coldStart) GPS_COLD_ACQUIRE_WINDOW_MS else GPS_ACQUIRE_WINDOW_MS
+    }
+
     private fun hasFreshAccurateNetworkFix(nowMs: Long, gpsRequestedIntervalMs: Long): Boolean {
-        val netFix = lastNetworkFix ?: return false
         val maxNetAge = max(gpsRequestedIntervalMs.coerceAtMost(MAX_DUTY_SLEEP_MS), INDOOR_WIFI_FRESH_MS)
-        return nowMs - netFix.elapsedMs <= maxNetAge && netFix.accuracyM <= INDOOR_WIFI_ACCURACY_M
+        return hasFreshAccurateNetworkFixForAge(nowMs, maxNetAge)
+    }
+
+    private fun hasFreshAccurateNetworkFixForAge(nowMs: Long, maxNetAgeMs: Long): Boolean {
+        val netFix = lastNetworkFix ?: return false
+        return nowMs - netFix.elapsedMs <= maxNetAgeMs && netFix.accuracyM <= INDOOR_WIFI_ACCURACY_M
     }
 
     private fun ensureStationaryAnchor() {
@@ -470,8 +526,14 @@ internal class LocationPowerPolicy {
 
     private fun recordIndoorFailure(nowMs: Long, screenOn: Boolean) {
         indoorFailures++
+        if (screenOn && indoorFailures > SCREEN_ON_MAX_INDOOR_FAILURES) {
+            indoorFailures = SCREEN_ON_MAX_INDOOR_FAILURES
+        }
         lastFailedProbeAtMs = nowMs
-        val backoff = INDOOR_BACKOFF_MS[(indoorFailures - 1).coerceAtMost(INDOOR_BACKOFF_MS.lastIndex)]
+        var backoff = INDOOR_BACKOFF_MS[(indoorFailures - 1).coerceAtMost(INDOOR_BACKOFF_MS.lastIndex)]
+        if (screenOn) {
+            backoff = min(backoff, SCREEN_ON_MAX_BACKOFF_MS)
+        }
         nextGpsAllowedAtMs = nowMs + backoff
         ensureStationaryAnchor()
         if (!screenOn && indoorFailures >= INDOOR_FAILURES_FOR_STATIONARY) {
@@ -481,29 +543,48 @@ internal class LocationPowerPolicy {
     }
 
     private fun wakeForMotion(nowMs: Long, fromNetworkJump: Boolean) {
+        if (fromNetworkJump) {
+            // Network location genuinely moved >100m: clear stationary and indoor backoff immediately.
+            stationary = false
+            stationaryFromDozeOnly = false
+            stationaryEnteredAtMs = null
+            stillFixes = 0
+            stationaryNetworkAnchor = null
+            lastStationaryReference = null
+            indoorFailures = 0
+            lastMotionReprobeAtMs = Long.MIN_VALUE
+            nextGpsAllowedAtMs = min(nextGpsAllowedAtMs, nowMs)
+            nextOneShotGpsAllowedAtMs = 0L
+            return
+        }
+        // Hardware motion while previously failing indoors (e.g. walking inside a large building
+        // or subway): enforce the 120s re-probe gap and keep indoorFailures >= 1 until an actual
+        // good GPS fix arrives, so fast screen-off requests run a bounded duty probe instead of
+        // jumping back into 97% continuous GPS indoors.
+        if (indoorFailures > 0 && lastFailedProbeAtMs != Long.MIN_VALUE) {
+            if (lastMotionReprobeAtMs != Long.MIN_VALUE && nowMs - lastMotionReprobeAtMs < MIN_MOTION_REPROBE_GAP_MS) {
+                return
+            }
+            lastMotionReprobeAtMs = nowMs
+            stationary = false
+            stationaryFromDozeOnly = false
+            stationaryEnteredAtMs = null
+            stillFixes = 0
+            stationaryNetworkAnchor = null
+            lastStationaryReference = null
+            indoorFailures = max(1, indoorFailures / 2)
+            val earliestRetry = lastFailedProbeAtMs + MIN_MOTION_REPROBE_GAP_MS
+            nextGpsAllowedAtMs = max(nowMs, earliestRetry)
+            return
+        }
         stationary = false
         stationaryFromDozeOnly = false
         stationaryEnteredAtMs = null
         stillFixes = 0
         stationaryNetworkAnchor = null
         lastStationaryReference = null
-        if (fromNetworkJump) {
-            // Network location genuinely moved >100m: clear indoor backoff immediately.
-            indoorFailures = 0
-            nextGpsAllowedAtMs = min(nextGpsAllowedAtMs, nowMs)
-            return
-        }
-        // Hardware motion while previously failing indoors (e.g. walking inside a large building
-        // or subway): step down failures and enforce a minimum gap between failed probes so GPS
-        // cannot re-probe continuously every 25s.
-        if (indoorFailures > 0 && lastFailedProbeAtMs != Long.MIN_VALUE) {
-            indoorFailures = max(0, indoorFailures / 2)
-            val earliestRetry = lastFailedProbeAtMs + MIN_MOTION_REPROBE_GAP_MS
-            nextGpsAllowedAtMs = max(nowMs, earliestRetry)
-        } else {
-            indoorFailures = 0
-            nextGpsAllowedAtMs = min(nextGpsAllowedAtMs, nowMs)
-        }
+        indoorFailures = 0
+        nextGpsAllowedAtMs = min(nextGpsAllowedAtMs, nowMs)
     }
 
     private fun effectiveNetworkInterval(
@@ -536,6 +617,10 @@ internal class LocationPowerPolicy {
     companion object {
         const val CONTINUOUS_GPS_THRESHOLD_MS = 15_000L
         const val GPS_ACQUIRE_WINDOW_MS = 20_000L
+        const val GPS_COLD_ACQUIRE_WINDOW_MS = 30_000L
+        const val COLD_START_GAP_MS = 300_000L
+        const val ONE_SHOT_MAX_WINDOW_MS = 30_000L
+        const val ONE_SHOT_FAILURE_COOLDOWN_MS = 60_000L
         const val GPS_ACQUIRE_INTERVAL_MS = 1_000L
         const val MIN_DUTY_SLEEP_MS = 60_000L
         const val MAX_DUTY_SLEEP_MS = 1_800_000L
@@ -548,6 +633,8 @@ internal class LocationPowerPolicy {
         const val STATIONARY_DISTANCE_M = 25f
         const val STILL_FIXES_FOR_STATIONARY = 2
         const val INDOOR_FAILURES_FOR_STATIONARY = 2
+        const val SCREEN_ON_MAX_INDOOR_FAILURES = 2
+        const val SCREEN_ON_MAX_BACKOFF_MS = 180_000L
         const val INDOOR_WIFI_ACCURACY_M = 25f
         const val INDOOR_WIFI_FRESH_MS = 120_000L
         const val NETWORK_MOVE_DISTANCE_M = 100f

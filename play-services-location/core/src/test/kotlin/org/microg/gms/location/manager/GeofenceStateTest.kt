@@ -40,15 +40,24 @@ class GeofenceStateTest {
         assertEquals(com.google.android.gms.location.Priority.PRIORITY_BALANCED_POWER_ACCURACY, veryFar.priority)
         assertEquals(120_000L, veryFar.intervalMs)
 
-        // 550m away with 5s responsiveness: bounded by travel speed (~18s), never 120s!
+        // 550m away with 60s responsiveness: travel bound (~18s -> quantized 15s) overrides 60s so drive-through isn't missed!
+        val mediumSlowResp = geofenceSamplingPlan(60_000L, 550f, 15f)
+        assertEquals(com.google.android.gms.location.Priority.PRIORITY_BALANCED_POWER_ACCURACY, mediumSlowResp.priority)
+        assertEquals(15_000L, mediumSlowResp.intervalMs)
+
+        // Small 5m movement stays in the same 5s quantized bucket (no sampler churn per fix).
+        val mediumMoved5m = geofenceSamplingPlan(60_000L, 545f, 15f)
+        assertEquals(mediumSlowResp.intervalMs, mediumMoved5m.intervalMs)
+
+        // 550m away with 5s responsiveness: same quantized 15s travel bound.
         val mediumFast = geofenceSamplingPlan(5_000L, 550f, 15f)
         assertEquals(com.google.android.gms.location.Priority.PRIORITY_BALANCED_POWER_ACCURACY, mediumFast.priority)
-        assertTrue("expected <= 20s, got ${mediumFast.intervalMs}", mediumFast.intervalMs in 5_000L..20_000L)
+        assertEquals(15_000L, mediumFast.intervalMs)
 
-        // Comfortably inside/outside with 60s default responsiveness: balanced at 60s.
+        // 180m from boundary: travel bound is ~3.2s -> floored to 5s balanced so rapid crossing is caught.
         val inside = geofenceSamplingPlan(60_000L, 180f, 15f)
         assertEquals(com.google.android.gms.location.Priority.PRIORITY_BALANCED_POWER_ACCURACY, inside.priority)
-        assertEquals(60_000L, inside.intervalMs)
+        assertEquals(5_000L, inside.intervalMs)
 
         val nearBoundary = geofenceSamplingPlan(60_000L, 40f, 15f)
         assertEquals(com.google.android.gms.location.Priority.PRIORITY_HIGH_ACCURACY, nearBoundary.priority)
