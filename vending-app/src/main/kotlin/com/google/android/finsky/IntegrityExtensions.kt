@@ -61,6 +61,8 @@ import org.microg.gms.vending.PlayIntegrityData
 import org.microg.vending.billing.DEFAULT_ACCOUNT_TYPE
 import org.microg.vending.billing.GServices
 import org.microg.vending.billing.acquireFreeAppLicense
+import org.microg.vending.billing.acquireFreeAppLicenseWithAuthData
+import io.ktor.client.plugins.ClientRequestException
 import org.microg.vending.billing.core.HttpClient
 import org.microg.vending.proto.Timestamp
 import java.io.ByteArrayOutputStream
@@ -367,6 +369,23 @@ suspend fun updateLocalExpressFilePB(context: Context, intermediateIntegrityResp
             }
         }
         requestList.add(integrityResponseWrapper)
+        // Keep at most 4 anonymous wrappers per (package, project, mode) so overlapping warm-ups
+        // across rotated dispenser accounts stay isolated without unbounded protobuf growth.
+        if (isAnonymousIntegrityAccount(intermediateIntegrity.accountName)) {
+            val matchingAnonIndices = requestList.indices.filter { idx ->
+                val item = requestList[idx]
+                TextUtils.equals(item.packageName, intermediateIntegrity.packageName) &&
+                    item.cloudProjectNumber == intermediateIntegrity.cloudProjectNumber &&
+                    item.webViewRequestMode == integrityResponseWrapper.webViewRequestMode &&
+                    isAnonymousIntegrityAccount(item.accountName)
+            }
+            val excess = matchingAnonIndices.size - MAX_ANONYMOUS_WRAPPERS_PER_SCOPE
+            if (excess > 0) {
+                for (removeIdx in matchingAnonIndices.take(excess).asReversed()) {
+                    requestList.removeAt(removeIdx)
+                }
+            }
+        }
         val newExpressFilePB = expressFilePB.newBuilder().integrityRequestWrapper(requestList).build()
         FileOutputStream(context.getProtoFile()).use { output -> ExpressFilePB.ADAPTER.encode(output, newExpressFilePB) }
     }
@@ -437,12 +456,26 @@ suspend fun updateExpressClientKey(context: Context) = withContext(Dispatchers.I
     }
 }
 
-suspend fun updateExpressAuthTokenWrapper(context: Context, expressIntegritySession: ExpressIntegritySession, authToken: String, clientKey: ClientKey) = withContext(Dispatchers.IO) {
+internal fun shouldRegenerateDeviceIntegrityForIdentity(
+    lastMintedIdentity: String?,
+    currentIdentity: String,
+): Boolean = currentIdentity.isNotBlank() && lastMintedIdentity != currentIdentity
+
+suspend fun updateExpressAuthTokenWrapper(
+    context: Context,
+    expressIntegritySession: ExpressIntegritySession,
+    authToken: String,
+    clientKey: ClientKey,
+    authIdentity: String = "",
+) = withContext(Dispatchers.IO) {
     val current = expressFileMutex.withLock { getExpressFilePB(context) }
+    val prefs = context.getSharedPreferences(PLAY_INTEGRITY_LICENSE_CACHE_PREFS, Context.MODE_PRIVATE)
+    val lastMintedIdentity = prefs.getString(PLAY_INTEGRITY_DEVICE_TOKEN_IDENTITY_KEY, null)
 
     val createTimeSeconds = current.tokenWrapper?.deviceIntegrityWrapper?.creationTime?.seconds ?: 0
     val lastManualSoftRefreshTime = current.tokenWrapper?.lastManualSoftRefreshTime?.seconds ?: 0
-    val needsRefresh = shouldRefreshDeviceIntegrity(
+    val identityChanged = shouldRegenerateDeviceIntegrityForIdentity(lastMintedIdentity, authIdentity)
+    val needsRefresh = identityChanged || shouldRefreshDeviceIntegrity(
         nowSeconds = System.currentTimeMillis() / 1000,
         createdSeconds = createTimeSeconds,
         lastRefreshSeconds = lastManualSoftRefreshTime,
@@ -461,6 +494,11 @@ suspend fun updateExpressAuthTokenWrapper(context: Context, expressIntegritySess
         var expressFilePB = getExpressFilePB(context)
         if (refreshedTokenWrapper != null) {
             expressFilePB = expressFilePB.newBuilder().tokenWrapper(refreshedTokenWrapper).build()
+            if ((refreshedTokenWrapper.deviceIntegrityWrapper?.deviceIntegrityToken?.size ?: 0) > 0) {
+                prefs.edit {
+                    putString(PLAY_INTEGRITY_DEVICE_TOKEN_IDENTITY_KEY, authIdentity)
+                }
+            }
         }
         FileOutputStream(context.getProtoFile()).use { output -> ExpressFilePB.ADAPTER.encode(output, expressFilePB) }
         expressFilePB
@@ -561,6 +599,8 @@ internal const val PLAY_INTEGRITY_LICENSE_CACHE_PREFS = "play_integrity_license_
 internal const val PLAY_INTEGRITY_LICENSED_AT_PREFIX = "licensed_at:"
 internal const val PLAY_INTEGRITY_SKIP_PREFIX = "skip:"
 private const val PLAY_INTEGRITY_WARMUP_SESSIONS_KEY = "warmup_sessions_v1"
+internal const val PLAY_INTEGRITY_DEVICE_TOKEN_IDENTITY_KEY = "device_integrity_auth_identity_v1"
+private const val MAX_ANONYMOUS_WRAPPERS_PER_SCOPE = 4
 internal const val PLAY_INTEGRITY_LICENSED_TTL_MS = 7L * 24L * 60L * 60L * 1000L
 internal const val PLAY_INTEGRITY_SKIP_TTL_MS = 15L * 60L * 1000L
 internal const val PLAY_INTEGRITY_AUTH_TOKEN_TIMEOUT_MS = 15_000L
@@ -616,25 +656,42 @@ internal fun lookupExpressWarmUpAccount(context: Context, session: ExpressIntegr
 internal fun preferredIntegrityAccountNamesForRequest(
     context: Context,
     session: ExpressIntegritySession,
+    activeAnonymousAccountName: String? = null,
 ): List<String> {
     if (session.webViewRequestMode != 0) {
         return listOf(RESULT_UN_AUTH)
     }
-    return (orderedIntegrityAccountNames(context, session.packageName) + RESULT_UN_AUTH).distinct()
+    val userAccounts = orderedIntegrityAccountNames(context, session.packageName)
+        .filter { it != RESULT_UN_AUTH && !isAnonymousIntegrityAccount(it) }
+    return buildList {
+        addAll(userAccounts)
+        if (!activeAnonymousAccountName.isNullOrBlank()) {
+            add(activeAnonymousAccountName)
+        }
+        add(RESULT_AURORA_ANON)
+        add(RESULT_UN_AUTH)
+    }.distinct()
 }
 
 internal suspend fun resolveIntegrityRequestWrapperForSession(
     context: Context,
     expressIntegritySession: ExpressIntegritySession,
 ): IntegrityRequestWrapper? {
+    val activeAnonAccount = if (expressIntegritySession.webViewRequestMode == 0) {
+        DefaultAuroraAnonymousAuth.currentAccountName(context)
+    } else {
+        null
+    }
     val preferredAccountNames = withContext(Dispatchers.IO) {
-        preferredIntegrityAccountNamesForRequest(context, expressIntegritySession)
+        preferredIntegrityAccountNamesForRequest(context, expressIntegritySession, activeAnonAccount)
     }
     if (expressIntegritySession.originatingWarmUpSessionId != 0L) {
         val boundAccountName = withContext(Dispatchers.IO) {
             lookupExpressWarmUpAccount(context, expressIntegritySession)
         } ?: return null
-        if (boundAccountName !in preferredAccountNames) {
+        val allowed = boundAccountName in preferredAccountNames ||
+            (expressIntegritySession.webViewRequestMode == 0 && isAnonymousIntegrityAccount(boundAccountName))
+        if (!allowed) {
             return null
         }
         return getIntegrityRequestWrapper(
@@ -711,10 +768,6 @@ internal suspend fun resolvePlayIntegrityAuth(
     val accountManager = AccountManager.get(context)
     val accounts = withContext(Dispatchers.IO) {
         accountManager.getAccountsByType(DEFAULT_ACCOUNT_TYPE)
-    }
-    if (accounts.isEmpty()) {
-        Log.w(TAG, "resolvePlayIntegrityAuth: No Google account found")
-        return PlayIntegrityAccountResolution(RESULT_UN_AUTH, "", licensed = false)
     }
     val accountsByName = accounts.associateBy { it.name }
     val mutex = playIntegrityLicenseLocks.computeIfAbsent(packageName) { Mutex() }
@@ -802,6 +855,80 @@ internal suspend fun resolvePlayIntegrityAuth(
                 prefs.edit {
                     putLong("$PLAY_INTEGRITY_SKIP_PREFIX$accountName|$packageName", System.currentTimeMillis())
                 }
+            },
+            fallbackAnonymous = {
+                resolveAnonymousFallbackLicense(
+                    packageName = packageName,
+                    ensureLicense = ensureLicense,
+                    getSession = { forceRefresh ->
+                        DefaultAuroraAnonymousAuth.getSession(context, forceRefresh = forceRefresh)
+                    },
+                    invalidateSession = { session ->
+                        DefaultAuroraAnonymousAuth.invalidate(context, session)
+                    },
+                    isSkipCached = { cacheKey ->
+                        isCacheEntryFresh(
+                            cachedAtMs = prefs.getLong("$PLAY_INTEGRITY_SKIP_PREFIX$cacheKey", 0L),
+                            nowMs = System.currentTimeMillis(),
+                            ttlMs = PLAY_INTEGRITY_SKIP_TTL_MS,
+                        )
+                    },
+                    checkLicensed = { authToken ->
+                        withContext(Dispatchers.IO) {
+                            try {
+                                val licensed = httpClient.makeLicenseV2Request(
+                                    packageName,
+                                    authToken,
+                                    versionCode,
+                                    androidId,
+                                )?.result == LICENSED
+                                if (licensed) {
+                                    AnonymousLicenseCheckOutcome.LICENSED
+                                } else {
+                                    AnonymousLicenseCheckOutcome.UNLICENSED
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: ClientRequestException) {
+                                if (e.response.status.value == 401) {
+                                    Log.d(TAG, "Anonymous Play token expired (401) for $packageName; refreshing")
+                                    AnonymousLicenseCheckOutcome.AUTH_EXPIRED
+                                } else {
+                                    Log.d(TAG, "Anonymous Play license check returned HTTP ${e.response.status.value} for $packageName")
+                                    AnonymousLicenseCheckOutcome.ERROR
+                                }
+                            } catch (e: Exception) {
+                                Log.d(TAG, "Anonymous Play license check failed for $packageName (${e.javaClass.simpleName})")
+                                AnonymousLicenseCheckOutcome.ERROR
+                            }
+                        }
+                    },
+                    acquireFreeLicense = { authData ->
+                        withContext(Dispatchers.IO) {
+                            try {
+                                Log.d(TAG, "Acquiring free Play license for $packageName via anonymous fallback")
+                                httpClient.acquireFreeAppLicenseWithAuthData(context, authData, packageName)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Log.w(TAG, "Anonymous free Play license acquisition failed for $packageName (${e.javaClass.simpleName})")
+                                false
+                            }
+                        }
+                    },
+                    onLicensed = { cacheKey ->
+                        prefs.edit {
+                            putLong("$PLAY_INTEGRITY_LICENSED_AT_PREFIX$cacheKey", System.currentTimeMillis())
+                            remove("$PLAY_INTEGRITY_SKIP_PREFIX$cacheKey")
+                        }
+                        Log.d(TAG, "Play license confirmed for $packageName via anonymous fallback")
+                    },
+                    onAcquireFailed = { cacheKey ->
+                        prefs.edit {
+                            putLong("$PLAY_INTEGRITY_SKIP_PREFIX$cacheKey", System.currentTimeMillis())
+                        }
+                    },
+                )
             },
         )
     }

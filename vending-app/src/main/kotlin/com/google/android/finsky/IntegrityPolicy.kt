@@ -151,11 +151,75 @@ internal fun <T> selectIntegrityRequestWrapper(
     return null
 }
 
+internal const val RESULT_AURORA_ANON = "<AURORA_ANON>"
+
 internal data class PlayIntegrityAccountResolution(
     val accountName: String,
     val authToken: String,
     val licensed: Boolean,
 )
+
+internal enum class AnonymousLicenseCheckOutcome {
+    LICENSED,
+    UNLICENSED,
+    AUTH_EXPIRED,
+    ERROR,
+}
+
+internal suspend fun resolveAnonymousFallbackLicense(
+    packageName: String,
+    ensureLicense: Boolean,
+    getSession: suspend (forceRefresh: Boolean) -> AuroraAnonymousSession?,
+    invalidateSession: suspend (AuroraAnonymousSession) -> Unit,
+    isSkipCached: (cacheKey: String) -> Boolean,
+    checkLicensed: suspend (authToken: String) -> AnonymousLicenseCheckOutcome,
+    acquireFreeLicense: suspend (org.microg.vending.billing.core.AuthData) -> Boolean,
+    onLicensed: (cacheKey: String) -> Unit,
+    onAcquireFailed: (cacheKey: String) -> Unit,
+): PlayIntegrityAccountResolution? {
+    var session = getSession(false) ?: return null
+    for (attempt in 0..1) {
+        val email = session.authData.email
+        val accountIdentity = anonymousIntegrityAccountName(email)
+        val cacheKey = if (email.isNotBlank()) anonymousLicenseCacheKey(email, packageName) else ""
+        // Always perform a live license check for anonymous sessions so tokens that expire early
+        // within the local TTL window are immediately detected via 401 and refreshed once.
+        when (checkLicensed(session.authData.authToken)) {
+            AnonymousLicenseCheckOutcome.LICENSED -> {
+                if (cacheKey.isNotEmpty()) onLicensed(cacheKey)
+                return PlayIntegrityAccountResolution(
+                    accountName = accountIdentity,
+                    authToken = session.authData.authToken,
+                    licensed = true,
+                )
+            }
+            AnonymousLicenseCheckOutcome.AUTH_EXPIRED -> {
+                if (attempt == 0) {
+                    invalidateSession(session)
+                    session = getSession(true) ?: return null
+                    continue
+                }
+                return null
+            }
+            AnonymousLicenseCheckOutcome.UNLICENSED -> {
+                if (!ensureLicense) return null
+                if (cacheKey.isNotEmpty() && isSkipCached(cacheKey)) return null
+                if (acquireFreeLicense(session.authData)) {
+                    if (cacheKey.isNotEmpty()) onLicensed(cacheKey)
+                    return PlayIntegrityAccountResolution(
+                        accountName = accountIdentity,
+                        authToken = session.authData.authToken,
+                        licensed = true,
+                    )
+                }
+                if (cacheKey.isNotEmpty()) onAcquireFailed(cacheKey)
+                return null
+            }
+            AnonymousLicenseCheckOutcome.ERROR -> return null
+        }
+    }
+    return null
+}
 
 internal suspend fun resolvePlayIntegrityAccount(
     accountNames: List<String>,
@@ -168,6 +232,7 @@ internal suspend fun resolvePlayIntegrityAccount(
     onLicensed: (accountName: String) -> Unit,
     onAcquireFailed: (accountName: String) -> Unit,
     checkExistingLicense: Boolean = ensureLicense,
+    fallbackAnonymous: (suspend () -> PlayIntegrityAccountResolution?)? = null,
 ): PlayIntegrityAccountResolution {
     if (!checkExistingLicense && !ensureLicense) {
         val preserved = LinkedHashSet<String>(accountNames.size)
@@ -215,6 +280,13 @@ internal suspend fun resolvePlayIntegrityAccount(
             }
             onAcquireFailed(accountName)
         }
+    }
+
+    // Pass 3 (last resort): when licensing is enabled and zero user accounts exist or every user account
+    // failed to produce a Play license (e.g., Play-blocked Workspace), try an anonymous Play session.
+    val anonymousResolution = fallbackAnonymous?.invoke()
+    if (anonymousResolution != null && anonymousResolution.authToken.isNotEmpty() && anonymousResolution.licensed) {
+        return anonymousResolution
     }
 
     val fallback = authenticated.firstOrNull()
