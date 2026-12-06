@@ -225,16 +225,153 @@ class BitmapDescriptorFactoryTest {
 
         // First finish triggers onStyleLoaded, which starts style #2 before awaitingStyleGetters runs.
         // MapLibre passes the unloaded style #2 to the awaiting callbacks; both registerMap and
-        // syncImageToMaps must skip it without throwing IllegalStateException.
+        // syncImageToMaps must skip it without throwing IllegalStateException and requeue for style #2.
         harness.finishStyleLoad()
         assertTrue("unloaded style #2 must not receive addImages yet", harness.addedImages.isEmpty())
 
-        // Once registered for style #2 and style #2 finishes loading, the image is installed cleanly.
-        BitmapDescriptorFactoryImpl.registerMap(map)
+        // Once the requeued reconciliation attaches on the next main-looper turn and style #2
+        // finishes loading, the image is installed cleanly even without another registerMap call.
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue("unloaded style #2 must still not receive addImages before loading", harness.addedImages.isEmpty())
         harness.finishStyleLoad()
         assertTrue("expected $id in style #2 images", id in harness.currentImages)
 
         BitmapDescriptorFactoryImpl.disposeDescriptor(id)
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    @Test
+    fun styleReplacedAndRegisteredInsideOnStyleLoadedReceivesAllImages() {
+        val harness = TestMapHarness()
+        val map = harness.map
+        registeredMaps.add(map)
+
+        val bitmap1 = uniqueBitmap()
+        val wrapper1 = BitmapDescriptorFactoryImpl.fromBitmap(bitmap1)
+        retainedWrappers.add(wrapper1)
+        val id1 = wrapper1.unwrap<BitmapDescriptorImpl>()!!.id
+
+        var id3: String? = null
+        var replaced = false
+        harness.startStyleLoad(onStyleLoaded = {
+            if (!replaced) {
+                replaced = true
+                // Replace the style and synchronously re-register the map (and add a new bitmap)
+                // inside style #1's onStyleLoaded callback, while MapboxMap.notifyStyleLoaded()
+                // is about to drain and clear awaitingStyleGetters.
+                harness.startStyleLoad()
+                BitmapDescriptorFactoryImpl.registerMap(map)
+                val wrapper3 = BitmapDescriptorFactoryImpl.fromBitmap(uniqueBitmap())
+                retainedWrappers.add(wrapper3)
+                id3 = wrapper3.unwrap<BitmapDescriptorImpl>()!!.id
+            }
+        })
+        BitmapDescriptorFactoryImpl.registerMap(map)
+
+        val bitmap2 = uniqueBitmap()
+        val wrapper2 = BitmapDescriptorFactoryImpl.fromBitmap(bitmap2)
+        retainedWrappers.add(wrapper2)
+        val id2 = wrapper2.unwrap<BitmapDescriptorImpl>()!!.id
+        shadowOf(Looper.getMainLooper()).idle()
+
+        // Style #1 completes -> onStyleLoaded replaces with style #2 and calls registerMap(map)
+        // before notifyStyleLoaded() drains and clears awaitingStyleGetters.
+        harness.finishStyleLoad()
+        assertTrue("unloaded style #2 must not receive images during style #1 drain", harness.addedImages.isEmpty())
+
+        // Drain the queued reconciliation onto style #2, then complete style #2.
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue("unloaded style #2 must still not receive images before finishing", harness.addedImages.isEmpty())
+        harness.finishStyleLoad()
+        shadowOf(Looper.getMainLooper()).idle()
+
+        val thirdId = id3!!
+        assertTrue("expected $id1 in replacement style images: ${harness.currentImages}", id1 in harness.currentImages)
+        assertTrue("expected $id2 in replacement style images: ${harness.currentImages}", id2 in harness.currentImages)
+        assertTrue("expected $thirdId in replacement style images: ${harness.currentImages}", thirdId in harness.currentImages)
+
+        BitmapDescriptorFactoryImpl.disposeDescriptor(id1)
+        BitmapDescriptorFactoryImpl.disposeDescriptor(id2)
+        BitmapDescriptorFactoryImpl.disposeDescriptor(thirdId)
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    @Test
+    fun styleReplacedInsideOnStyleLoadedReceivesImagesEvenIfReplacementFinishesBeforeLooperDrain() {
+        val harness = TestMapHarness()
+        val map = harness.map
+        registeredMaps.add(map)
+
+        val wrapper = BitmapDescriptorFactoryImpl.fromBitmap(uniqueBitmap())
+        retainedWrappers.add(wrapper)
+        val id = wrapper.unwrap<BitmapDescriptorImpl>()!!.id
+
+        var replaced = false
+        harness.startStyleLoad(onStyleLoaded = {
+            if (!replaced) {
+                replaced = true
+                harness.startStyleLoad()
+                BitmapDescriptorFactoryImpl.registerMap(map)
+            }
+        })
+        BitmapDescriptorFactoryImpl.registerMap(map)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        // Style #1 finishes and swaps to style #2; style #2 finishes before the main looper drains.
+        harness.finishStyleLoad()
+        assertTrue("unloaded style #2 must not receive images during drain", harness.addedImages.isEmpty())
+        harness.finishStyleLoad()
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertTrue("expected $id in already-loaded replacement style: ${harness.currentImages}", id in harness.currentImages)
+
+        BitmapDescriptorFactoryImpl.disposeDescriptor(id)
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    @Test
+    fun styleReplacedInsideAwaitingStyleGetterDoesNotThrowOrDropImages() {
+        val harness = TestMapHarness()
+        val map = harness.map
+        registeredMaps.add(map)
+
+        val wrapper1 = BitmapDescriptorFactoryImpl.fromBitmap(uniqueBitmap())
+        retainedWrappers.add(wrapper1)
+        val id1 = wrapper1.unwrap<BitmapDescriptorImpl>()!!.id
+
+        harness.startStyleLoad()
+
+        // Register an earlier awaitingStyleGetters callback that replaces the style and calls
+        // registerMap / fromBitmap while notifyStyleLoaded() is iterating awaitingStyleGetters.
+        var id2: String? = null
+        var replaced = false
+        map.getStyle {
+            if (!replaced) {
+                replaced = true
+                harness.startStyleLoad()
+                BitmapDescriptorFactoryImpl.registerMap(map)
+                val wrapper2 = BitmapDescriptorFactoryImpl.fromBitmap(uniqueBitmap())
+                retainedWrappers.add(wrapper2)
+                id2 = wrapper2.unwrap<BitmapDescriptorImpl>()!!.id
+            }
+        }
+        BitmapDescriptorFactoryImpl.registerMap(map)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        // Must not throw ConcurrentModificationException while iterating awaitingStyleGetters.
+        harness.finishStyleLoad()
+        assertTrue("unloaded style #2 must not receive images during drain", harness.addedImages.isEmpty())
+
+        shadowOf(Looper.getMainLooper()).idle()
+        harness.finishStyleLoad()
+        shadowOf(Looper.getMainLooper()).idle()
+
+        val secondId = id2!!
+        assertTrue("expected $id1 in replacement style images: ${harness.currentImages}", id1 in harness.currentImages)
+        assertTrue("expected $secondId in replacement style images: ${harness.currentImages}", secondId in harness.currentImages)
+
+        BitmapDescriptorFactoryImpl.disposeDescriptor(id1)
+        BitmapDescriptorFactoryImpl.disposeDescriptor(secondId)
         shadowOf(Looper.getMainLooper()).idle()
     }
 
@@ -261,6 +398,7 @@ class BitmapDescriptorFactoryTest {
         // Also verify registerMap catches exceptions from style.addImages on style load.
         harness.startStyleLoad()
         BitmapDescriptorFactoryImpl.registerMap(map)
+        shadowOf(Looper.getMainLooper()).idle()
         harness.finishStyleLoad()
         assertTrue("expected registerMap addImages failure to be caught", harness.addImageFailures >= 2)
 
