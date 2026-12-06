@@ -30,6 +30,9 @@ dependencies {
     compileOnly 'com.squareup.okhttp3:okhttp:4.10.0'
 
     implementation "org.jetbrains.kotlin:kotlin-stdlib-jdk7:$kotlinVersion"
+
+    testImplementation "junit:junit:4.13.2"
+    testImplementation "org.robolectric:robolectric:4.16.1"
 }
 
 def execResult(...args) {
