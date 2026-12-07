@@ -45,9 +45,10 @@ object TemporaryTokenFlow {
         val authenticationStart = clock()
         val token = try {
             val configuration = client.queryEntitlementStatus(parameters.copy(acceptContentType = CONTENT_TYPE_XML_CONNECTIVITY))
+            // A configuration without a token is no HTTP failure: like Play services, no HTTP status (-1) and no
+            // Retry-After, so Messages' ineligible-status list cannot match the 200 it came with.
             Ts43ResponseParser.authenticationToken(configuration.body)
-                ?: throw Ts43Exception(Ts43Error.EMPTY_AUTHENTICATION_TOKEN, "Empty authentication token", configuration.code,
-                    configuration.retryAfter, configuration.body)
+                ?: throw Ts43Exception(Ts43Error.EMPTY_AUTHENTICATION_TOKEN, "Empty authentication token", body = configuration.body)
         } catch (e: Ts43Exception) {
             throw failure(e, STAGE_AUTHENTICATION)
         }

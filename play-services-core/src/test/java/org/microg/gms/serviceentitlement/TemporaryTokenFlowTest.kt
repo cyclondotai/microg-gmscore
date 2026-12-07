@@ -75,11 +75,13 @@ class TemporaryTokenFlowTest {
 
     @Test
     fun `a configuration without a token fails in the authentication stage`() {
-        val empty = Ts43HttpResponse(200, CONTENT_TYPE_XML_CONNECTIVITY, "<wap-provisioningdoc/>")
+        val empty = Ts43HttpResponse(200, CONTENT_TYPE_XML_CONNECTIVITY, "<wap-provisioningdoc/>", retryAfter = "120")
         val e = failure { run(FakeTransport(eapRelay(AkaVectors.CHALLENGE), empty)) }
         assertEquals(ServiceEntitlementStatusCodes.MALFORMED_HTTP_RESPONSE, e.statusCode)
         assertEquals(TemporaryTokenFlow.STAGE_AUTHENTICATION, e.stage)
-        assertEquals(200, e.httpStatus)
+        // No HTTP failure, as Play services reports it: Messages' ineligible-status list must not see the 200.
+        assertEquals(-1, e.httpStatus)
+        assertEquals("", e.retryAfter)
         assertEquals("<wap-provisioningdoc/>", e.body)
         assertEquals("Empty authentication token", e.message)
     }

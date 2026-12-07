@@ -81,6 +81,16 @@ class Ts43ClientTest {
     }
 
     @Test
+    fun `cookies go back as Play services sends them, RFC 2965 cookies quoted`() {
+        val transport = FakeTransport(
+            eapRelay(AkaVectors.CHALLENGE, "SESSION=s1; Max-Age=600; Path=/ts43", "LB=n2; Expires=Wed, 09 Jun 2027 10:18:14 GMT; Domain=es.example.test", "V=v3; Version=1; Path=/"),
+            xmlConfiguration(),
+        )
+        client(FakeSim(), transport).queryEntitlementStatus(parameters)
+        assertEquals(listOf("SESSION=\"s1\"", "LB=n2", "V=\"v3\""), transport.requests[1].headers("Cookie"))
+    }
+
+    @Test
     fun `HTTP POST mode sends the parameters as JSON`() {
         val transport = FakeTransport(eapRelay(AkaVectors.CHALLENGE), xmlConfiguration())
         val server = Ts43Server("https://es.example.test/ts43/", useHttpPost = true)
@@ -278,10 +288,20 @@ class Ts43ClientTest {
         assertFalse(query.any { it.first == "GID1" })
 
         val older = FakeTransport(xmlConfiguration())
-        client(FakeSim(), older).queryEntitlementStatus(parameters.copy(authenticationToken = "t", entitlementVersion = "2.0", terminalId = "490154203237518", gid1 = "FF"))
+        client(FakeSim(), older).queryEntitlementStatus(parameters.copy(authenticationToken = "t", entitlementVersion = "2.0", terminalId = "490154203237518"))
         val olderQuery = queryOf(older.requests.single().url)
         assertTrue("terminal_id" to "490154203237518" in olderQuery)
-        assertFalse(olderQuery.any { it.first == "GID1" })
+        assertFalse("the SIM's GID1 is read from version 12 on", olderQuery.any { it.first == "GID1" })
+    }
+
+    @Test
+    fun `the caller's GID1 is sent at any entitlement version`() {
+        for (version in listOf("2.0", "8", "12.0")) {
+            val transport = FakeTransport(xmlConfiguration())
+            client(FakeSim(), transport).queryEntitlementStatus(parameters.copy(authenticationToken = "t", entitlementVersion = version, gid1 = "BA01"))
+            val gid1 = queryOf(transport.requests.single().url).filter { it.first == "GID1" }
+            assertEquals("version $version", listOf("GID1" to "BA01"), gid1)
+        }
     }
 
     @Test

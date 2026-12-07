@@ -118,8 +118,12 @@ class Ts43Client(
 
     private fun entitlementParameters(parameters: Ts43Parameters): List<Pair<String, String>> = buildList {
         add("terminal_id" to parameters.terminalId.ifEmpty { optional(sim::imei) })
-        if (majorVersion(parameters.entitlementVersion) >= 12) {
-            parameters.gid1.ifEmpty { optional(sim::groupIdLevel1) }.takeIf { it.isNotEmpty() }?.let { add("GID1" to it) }
+        // The caller's GID1 at any entitlement version (Google Messages passes its own SIM read, which tells MVNOs
+        // apart on a shared entitlement server); the SIM's own only from version 12, as Play services does.
+        when {
+            parameters.gid1.isNotEmpty() -> add("GID1" to parameters.gid1)
+            majorVersion(parameters.entitlementVersion) >= 12 ->
+                optional(sim::groupIdLevel1).takeIf { it.isNotEmpty() }?.let { add("GID1" to it) }
         }
         addIfNotEmpty("app_version", parameters.appVersion)
         addIfNotEmpty("app_name", parameters.appName)
@@ -238,9 +242,19 @@ class Ts43Client(
         throw Ts43Exception(Ts43Error.ICC_AUTHENTICATION_NOT_AVAILABLE, "EAP-AKA challenge is not base64", cause = e)
     }
 
+    /**
+     * The `Cookie` values for the server's `Set-Cookie` headers, as Play services sends them: the cookie without its
+     * domain, path and port, in its own syntax (`name=value`, or `name="value"` for an RFC 2965 cookie, which
+     * `HttpCookie` assumes when the header has `Max-Age` or `Version` and no `Expires`).
+     */
     private fun cookies(setCookies: List<String>): List<String> = setCookies.flatMap { header ->
         try {
-            HttpCookie.parse(header).map { "${it.name}=${it.value}" }
+            HttpCookie.parse(header).map { cookie ->
+                cookie.domain = null
+                cookie.path = null
+                cookie.portlist = null
+                cookie.toString()
+            }
         } catch (e: IllegalArgumentException) {
             emptyList()
         }

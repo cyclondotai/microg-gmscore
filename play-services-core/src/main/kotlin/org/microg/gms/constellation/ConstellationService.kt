@@ -44,7 +44,8 @@ private const val TAG = "GmsConstellation"
  * Google Messages asks it for Play services' token for project 466216207879 before it provisions RCS and retries
  * forever without one (CYC-3310). A full phone number verification (Google's Sync/Proceed flow with SMS or carrier
  * challenges) needs a DroidGuard result and is not implemented: such requests are answered from the numbers the
- * server already verified for this instance, or fail with "No number verified" as Play services does.
+ * server already verified for this instance, or fail with [ConstellationStatusCodes.API_DISABLED] (see
+ * [ConstellationOperations.verify]).
  *
  * Unlike Play services, any app may call it (Play services allows only itself and Google-signed apps).
  */
@@ -112,6 +113,12 @@ internal class ConstellationOperations(
         return status to numbers.map { it.toPhoneNumberInfo() }
     }
 
+    /**
+     * A full verification microG cannot finish (no number verified yet, or the read failed) is answered with
+     * [ConstellationStatusCodes.API_DISABLED], not Play services' [ConstellationStatusCodes.NO_NUMBER_VERIFIED]:
+     * Google Messages' UPI step (`VerifyMsisdnState`) retries 7, 8, 20 and 5002 forever, and falls back to its
+     * carrier (header enrichment, IMSI, SMS OTP) provisioning on any other code unless the carrier requires UPI.
+     */
     private suspend fun verify(route: VerifyRoute, request: ReadRequest): Pair<Status, List<VerifiedNumber>> {
         if (route == VerifyRoute.LOCAL_READ) return Status.SUCCESS to store.load()
         val numbers = try {
@@ -121,17 +128,22 @@ internal class ConstellationOperations(
             return if (route == VerifyRoute.READ_ONLY) {
                 Status(ConstellationStatusCodes.READ_FAILED, e.message) to emptyList()
             } else {
-                Status(ConstellationStatusCodes.NO_NUMBER_VERIFIED, "No number verified") to emptyList()
+                fullVerificationUnavailable()
             }
         }
         if (route == VerifyRoute.FULL && numbers.isEmpty()) {
             // Play services would now verify the SIM's number with Google (SMS or carrier challenge behind DroidGuard).
-            return Status(ConstellationStatusCodes.NO_NUMBER_VERIFIED, "No number verified") to emptyList()
+            return fullVerificationUnavailable()
         }
         return Status.SUCCESS to numbers
     }
 
+    private fun fullVerificationUnavailable(): Pair<Status, List<VerifiedNumber>> =
+        Status(ConstellationStatusCodes.API_DISABLED, FULL_VERIFICATION_UNAVAILABLE) to emptyList()
+
     companion object {
+        const val FULL_VERIFICATION_UNAVAILABLE = "Phone number verification is not available"
+
         fun create(context: Context): ConstellationOperations {
             val deviceKey = ConstellationDeviceKey.get(context)
             return ConstellationOperations(

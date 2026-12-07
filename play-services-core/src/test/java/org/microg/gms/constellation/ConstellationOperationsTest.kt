@@ -73,12 +73,36 @@ class ConstellationOperationsTest {
     }
 
     @Test
-    fun fullVerificationWithoutAVerifiedNumberFailsLikePlayServices() = runBlocking {
+    fun fullVerificationWithoutAVerifiedNumberIsUnavailableNotRetryable() = runBlocking {
         val (status, response) = operations.verifyPhoneNumber(request("am_profiles", VerifyPhoneNumberRequest.MODE_ONE), "com.google.android.apps.messaging")
-        assertEquals(ConstellationStatusCodes.NO_NUMBER_VERIFIED, status.statusCode)
-        assertEquals("No number verified", status.statusMessage)
+        assertEquals(ConstellationStatusCodes.API_DISABLED, status.statusCode)
+        assertEquals(ConstellationOperations.FULL_VERIFICATION_UNAVAILABLE, status.statusMessage)
         assertEquals(0, response.verifications!!.size)
         assertEquals(listOf(1), reads.single().selections)
+    }
+
+    /** Google Messages' UPI step retries these codes forever instead of falling back to carrier provisioning. */
+    private val messagesUpiRetryCodes = setOf(7, 8, 20, 5002)
+
+    @Test
+    fun messagesUpiVerificationFallsBackWhenNoNumberIsVerified() = runBlocking {
+        // VerifyMsisdnState: default mode, a UPI policy, IMSI and session in the extras.
+        val upi = VerifyPhoneNumberRequest("upi-carrier-tos-ts43", 0L, IdTokenRequest("cert", "nonce"), Bundle().apply {
+            putString("IMSI", "310260000000000")
+            putString("required_consumer_consent", "RCS")
+        }, null, false, VerifyPhoneNumberRequest.MODE_DEFAULT, null)
+        val (status, _) = operations.verifyPhoneNumber(upi, "com.google.android.apps.messaging")
+        assertTrue(status.statusCode !in messagesUpiRetryCodes)
+        readFailure = IOException("UNAVAILABLE")
+        val (failed, _) = operations.verifyPhoneNumber(upi, "com.google.android.apps.messaging")
+        assertEquals(ConstellationStatusCodes.API_DISABLED, failed.statusCode)
+    }
+
+    @Test
+    fun firstApiFullVerificationWithoutANumberIsUnavailable() = runBlocking {
+        val (status, numbers) = operations.verifyPhoneNumberV1(Bundle().apply { putString(EXTRA_POLICY_ID, "upi-ts43-only") }, "app")
+        assertEquals(ConstellationStatusCodes.API_DISABLED, status.statusCode)
+        assertTrue(numbers.isEmpty())
     }
 
     @Test

@@ -17,6 +17,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.microg.gms.checkin.LastCheckinInfo
 import org.microg.gms.common.Constants
+import org.microg.gms.gcm.GcmConstants
 import org.microg.gms.gcm.KEY_GCM_ANDROID_ID
 import org.microg.gms.gcm.KEY_GCM_REG_ID
 import org.microg.gms.gcm.RegisterRequest
@@ -42,8 +43,44 @@ private const val GCM_IN_GMS_PREFS = "com.google.android.gcm"
 /** How long Play services keeps its own Instance ID tokens (7 days). */
 internal const val IID_TOKEN_MAX_AGE_MILLIS = 7L * 24 * 60 * 60 * 1000
 
+/**
+ * The youngest cached token a forced refresh replaces. Google Messages asks for a refresh after every rejected
+ * request (an ACS 401, a Tachyon `GMSCORE_IID_TOKEN_NOT_FOUND`); a token registered moments ago is handed out again
+ * instead of registering in a loop.
+ */
+internal const val IID_FORCE_REFRESH_MIN_AGE_MILLIS = 30_000L
+
+/** What register3 answers instead of a token when the server dropped the Instance ID (`RST` or `RST|…`). */
+internal fun isResetAnswer(token: String) = token == "RST" || token.startsWith("RST|")
+
 /** A token and the Instance ID it belongs to. */
 internal data class IidToken(val token: String, val instanceId: String)
+
+/**
+ * What an Instance ID message (`from=google.com/iid` with `CMD`, or `from=gcm.googleapis.com/refresh`) asks of
+ * Play services' own Instance ID.
+ */
+internal enum class IidEvent {
+    /** `CMD=RST`: the server dropped this Instance ID. A new key pair is made and every token is dropped. */
+    RESET,
+    /** `CMD=RST_FULL`: like [RESET], but only when tokens were registered with the current Instance ID. */
+    RESET_IF_REGISTERED,
+    /** `CMD=SYNC`, another command, or a refresh message: the tokens are dropped and registered again on use. */
+    DROP_TOKENS;
+
+    companion object {
+        /** The event of a push message, or null when it is not an Instance ID message. */
+        fun of(from: String?, command: String?): IidEvent? = when (from) {
+            GcmConstants.GCMID_INSTANCE_ID -> when (command) {
+                "RST" -> RESET
+                "RST_FULL" -> RESET_IF_REGISTERED
+                else -> DROP_TOKENS
+            }
+            GcmConstants.GCMID_REFRESH -> DROP_TOKENS
+            else -> null
+        }
+    }
+}
 
 /** Registers Play services for a sender with Google's c2dm register3 endpoint. */
 internal interface IidRegistrar {
@@ -64,7 +101,8 @@ internal interface IidRegistrar {
  * Play services keeps one Instance ID (an RSA key pair; the ID is derived from its public key) and registers it per
  * sender through the same c2dm register3 endpoint apps use, as app `com.google.android.gms` with the check-in
  * credentials. No DroidGuard or attestation result is part of this registration. Tokens are cached for 7 days and
- * renewed when the Android ID or Play services' version changes.
+ * renewed when the Android ID or Play services' version changes, when a caller forces a refresh, and when Google's
+ * Instance ID service resets or invalidates them ([onInstanceIdEvent], or an `RST` answer to a registration).
  */
 internal class ConstellationIidTokens(
     private val prefs: SharedPreferences,
@@ -80,32 +118,74 @@ internal class ConstellationIidTokens(
     fun instanceId(): String = instanceIdFor(keyPair().public.encoded)
 
     /**
-     * The token for [sender]. [forceRefresh] is accepted but, like Play services 26.45 (whose refresh is behind a
-     * server flag that is off by default), a cached token that is still valid is returned.
+     * The token for [sender]. [forceRefresh] registers again unless the cached token is younger than
+     * [IID_FORCE_REFRESH_MIN_AGE_MILLIS]: Google Messages forces a refresh when Google's servers reject the token it
+     * holds, and a cached token would be rejected again.
      */
-    suspend fun token(sender: Long, @Suppress("UNUSED_PARAMETER") forceRefresh: Boolean = false): IidToken =
-        withContext(Dispatchers.IO) { lock.withLock { tokenLocked(sender) } }
+    suspend fun token(sender: Long, forceRefresh: Boolean = false): IidToken =
+        withContext(Dispatchers.IO) { lock.withLock { tokenLocked(sender, forceRefresh) } }
 
-    private suspend fun tokenLocked(sender: Long): IidToken {
+    /** Applies an Instance ID message for Play services ([IidEvent.of]). */
+    suspend fun onInstanceIdEvent(event: IidEvent) = withContext(Dispatchers.IO) {
+        lock.withLock {
+            when (event) {
+                IidEvent.RESET -> resetIdentity("reset by the server")
+                IidEvent.RESET_IF_REGISTERED -> if (tokenKeys().isNotEmpty()) resetIdentity("full reset by the server")
+                IidEvent.DROP_TOKENS -> dropTokens()
+            }
+        }
+    }
+
+    private suspend fun tokenLocked(sender: Long, forceRefresh: Boolean): IidToken {
         val senderId = sender.toString()
-        val instanceId = instanceId()
         val androidId = registrar.androidId()
         if (androidId == 0L) throw IOException("Phone has not checked in")
         registrar.gcmInGmsToken(senderId, androidId)?.let { token ->
-            return IidToken(token, token.substringBefore(':', instanceId))
+            return IidToken(token, token.substringBefore(':', instanceId()))
         }
         val cached = CachedToken.parse(prefs.getString(KEY_TOKEN_PREFIX + senderId, null))
         if (cached != null && cached.isValid(now(), versionCode, androidId)) {
-            return IidToken(cached.token, instanceId)
+            val refreshDue = forceRefresh && now() - cached.timeMillis >= IID_FORCE_REFRESH_MIN_AGE_MILLIS
+            if (!refreshDue) return IidToken(cached.token, instanceId())
+            Log.i(TAG, "Registering $senderId again on request")
         }
-        val token = registrar.register(senderId, registerExtras(senderId, instanceId, versionCode, versionName, sdkInt))
-        if (token.isEmpty()) throw IOException("Empty registration token")
+        var instanceId = instanceId()
+        var token = register(senderId, instanceId)
+        if (isResetAnswer(token)) {
+            // Play services resets and fails with SERVICE_NOT_AVAILABLE; registering the new Instance ID right away
+            // spares the caller its retry backoff.
+            resetIdentity("registration answered RST")
+            instanceId = instanceId()
+            token = register(senderId, instanceId)
+            if (isResetAnswer(token)) throw IOException("SERVICE_NOT_AVAILABLE")
+        }
         if (!token.startsWith("$instanceId:")) {
             // Play services rejects such a token behind a server flag; it is still a valid registration.
             Log.w(TAG, "Token for $senderId does not start with the Instance ID")
         }
         prefs.edit().putString(KEY_TOKEN_PREFIX + senderId, CachedToken(token, now(), versionCode, androidId).serialize()).apply()
         return IidToken(token, instanceId)
+    }
+
+    private suspend fun register(senderId: String, instanceId: String): String =
+        registrar.register(senderId, registerExtras(senderId, instanceId, versionCode, versionName, sdkInt))
+            .ifEmpty { throw IOException("Empty registration token") }
+
+    private fun tokenKeys() = prefs.all.keys.filter { it.startsWith(KEY_TOKEN_PREFIX) }
+
+    private fun dropTokens() {
+        val keys = tokenKeys()
+        if (keys.isEmpty()) return
+        Log.i(TAG, "Dropping ${keys.size} Instance ID token(s)")
+        val editor = prefs.edit()
+        keys.forEach { editor.remove(it) }
+        editor.commit()
+    }
+
+    /** A new key pair is a new Instance ID; [newKeyPair] drops the old one's tokens with it. */
+    private fun resetIdentity(reason: String) {
+        Log.i(TAG, "Making a new Instance ID: $reason")
+        newKeyPair()
     }
 
     private fun keyPair(): KeyPair {
@@ -120,10 +200,14 @@ internal class ConstellationIidTokens(
                 )
             }.onFailure { Log.w(TAG, "Stored Instance ID key is unreadable, making a new one", it) }
         }
+        return newKeyPair()
+    }
+
+    private fun newKeyPair(): KeyPair {
         val generated = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
         // A new key pair is a new Instance ID: tokens of the old one are dropped with it.
         val editor = prefs.edit()
-        prefs.all.keys.filter { it.startsWith(KEY_TOKEN_PREFIX) }.forEach { editor.remove(it) }
+        tokenKeys().forEach { editor.remove(it) }
         editor.putString(KEY_RSA_PRIVATE, Base64.encodeToString(generated.private.encoded, Base64.NO_WRAP))
             .putString(KEY_RSA_PUBLIC, Base64.encodeToString(generated.public.encoded, Base64.NO_WRAP))
             .commit()
@@ -132,7 +216,7 @@ internal class ConstellationIidTokens(
 
     internal data class CachedToken(val token: String, val timeMillis: Long, val versionCode: Int, val androidId: Long) {
         fun isValid(nowMillis: Long, currentVersionCode: Int, currentAndroidId: Long): Boolean =
-            token.isNotEmpty() && versionCode == currentVersionCode && androidId == currentAndroidId &&
+            token.isNotEmpty() && !isResetAnswer(token) && versionCode == currentVersionCode && androidId == currentAndroidId &&
                     nowMillis >= timeMillis && nowMillis - timeMillis < IID_TOKEN_MAX_AGE_MILLIS
 
         fun serialize(): String = "$timeMillis|$versionCode|$androidId|$token"
