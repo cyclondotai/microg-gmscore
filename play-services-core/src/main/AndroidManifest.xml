@@ -432,6 +432,37 @@
             </intent-filter>
         </service>
 
+        <!-- Service Entitlement service 359: GSMA TS.43 temporary tokens (EAP-AKA) for Google Messages' RCS provisioning.
+             SIM authentication needs READ_PRIVILEGED_PHONE_STATE from the image's privapp allowlist (CYC-3310). -->
+        <service
+            android:name="org.microg.gms.serviceentitlement.ServiceEntitlementService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.gms.serviceentitlement.service.ServiceEntitlementChimeraService.START" />
+            </intent-filter>
+        </service>
+
+        <!-- Constellation service 155: Play services' own Instance ID tokens (Google Messages needs one before RCS
+             provisioning, CYC-3310), SIM verification capabilities and reads of verified phone numbers. -->
+        <service
+            android:name="org.microg.gms.constellation.ConstellationService"
+            android:exported="true"
+            android:process=":persistent">
+            <intent-filter>
+                <action android:name="com.google.android.gms.constellation.service.START" />
+            </intent-filter>
+        </service>
+
+        <!-- Asterism service 199: consents of apps that use verified phone numbers (Google Messages). -->
+        <service
+            android:name="org.microg.gms.constellation.AsterismService"
+            android:exported="true"
+            android:process=":persistent">
+            <intent-filter>
+                <action android:name="com.google.android.gms.asterism.service.START" />
+            </intent-filter>
+        </service>
+
         <!-- Cyclon: read-only push state for holders of READ_PUSH_STATE; call() enforces it, in McsService's process. -->
         <provider
             android:name="org.microg.gms.cyclon.PushStateProvider"
@@ -1769,7 +1800,6 @@
                 <action android:name="com.google.android.gms.ads.service.HTTP" />
                 <action android:name="com.google.android.gms.appstate.service.START" />
                 <action android:name="com.google.android.gms.appusage.service.START" />
-                <action android:name="com.google.android.gms.asterism.service.START" />
                 <action android:name="com.google.android.gms.audiomodem.service.AudioModemService.START" />
                 <action android:name="com.google.android.gms.auth.account.authapi.START" />
                 <action android:name="com.google.android.gms.auth.account.authenticator.auto.service.START" />
@@ -1795,7 +1825,6 @@
                 <action android:name="com.google.android.gms.chromesync.service.START" />
                 <action android:name="com.google.android.gms.common.download.START" />
                 <action android:name="com.google.android.gms.config.START" />
-                <action android:name="com.google.android.gms.constellation.service.START" />
                 <action android:name="com.google.android.gms.deviceconnection.service.START" />
                 <action android:name="com.google.android.gms.enterprise.loader.service.START" />
                 <action android:name="com.google.android.gms.facs.internal.service.START" />
