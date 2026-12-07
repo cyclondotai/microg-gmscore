@@ -211,7 +211,13 @@ internal class TrustedTimeEngine(
 
     fun refreshIfStale() = refreshIfStale(currentNetworkAnchor())
 
-    private fun currentNetworkAnchor(): TimeAnchor? = cache.load()?.takeIf { it.elapsedRealtimeMillis <= elapsedRealtime() }
+    private fun currentNetworkAnchor(): TimeAnchor? {
+        val now = elapsedRealtime()
+        return cache.load()?.takeIf {
+            val age = now - it.elapsedRealtimeMillis
+            age in 0 until MAX_ANCHOR_AGE_MILLIS
+        }
+    }
 
     private fun refreshIfStale(network: TimeAnchor?) {
         val now = elapsedRealtime()
@@ -252,6 +258,7 @@ internal class TrustedTimeEngine(
         const val TICKER_ERROR_RATE_MICROS_PER_SECOND = 50L
         const val CLOCK_ERROR_CONFIDENCE = 0
         const val REFRESH_AFTER_MILLIS = 12 * 3_600_000L
+        const val MAX_ANCHOR_AGE_MILLIS = 24 * 3_600_000L
         const val RETRY_AFTER_MILLIS = 60_000L
 
         @Volatile

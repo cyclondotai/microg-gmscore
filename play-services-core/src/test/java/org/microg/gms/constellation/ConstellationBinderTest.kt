@@ -278,4 +278,97 @@ class ConstellationBinderTest {
         assertEquals(AsterismStatusCodes.API_DISABLED, callbacks.status?.statusCode)
         assertFalse(callbacks.isPnvrDevice!!)
     }
+
+    @Test
+    fun unauthorizedCallerGetsNoTokenSignatureImsiOrConsent() {
+        val registrar = FakeRegistrar()
+        val operations = ConstellationOperations(
+            iidTokens = ConstellationIidTokens(testPrefs(), registrar),
+            signer = { token -> ConstellationDeviceKey(testPrefs()).sign(token) },
+            reader = VerifiedNumbersReader { error("must not read verified numbers for unauthorized caller") },
+            store = VerifiedNumberStore(testPrefs()),
+            activeSims = { error("must not read active SIMs for unauthorized caller") },
+        )
+        val service = ConstellationServiceImpl(operations, "com.example.untrusted", resumedLifecycle(), authorizeCaller = { false })
+
+        val iidCb = RecordingConstellationCallbacks()
+        service.getIidToken(iidCb, GetIidTokenRequest(ConstellationProjects.MESSAGES_RCS, false), ApiMetadata.DEFAULT)
+        assertEquals(ConstellationStatusCodes.NOT_FIRST_PARTY, iidCb.status?.statusCode)
+        assertEquals(null, iidCb.iidResponse)
+        assertTrue("must not register token for unauthorized caller", registrar.registrations.isEmpty())
+
+        val pnvCb = RecordingConstellationCallbacks()
+        service.getPnvCapabilities(pnvCb, GetPnvCapabilitiesRequest(null, null, null), ApiMetadata.DEFAULT)
+        assertEquals(ConstellationStatusCodes.NOT_FIRST_PARTY, pnvCb.status?.statusCode)
+        assertEquals(null, pnvCb.pnvResponse)
+
+        val verifyCb = RecordingConstellationCallbacks()
+        service.verifyPhoneNumber(verifyCb, VerifyPhoneNumberRequest("am_profiles", 0L, null, Bundle.EMPTY, emptyList(), false, 1, emptyList()), ApiMetadata.DEFAULT)
+        assertEquals(ConstellationStatusCodes.NOT_FIRST_PARTY, verifyCb.status?.statusCode)
+        assertTrue(verifyCb.verifyResponse!!.verifications.orEmpty().isEmpty())
+
+        val asterismStore = AsterismConsentStore(testPrefs())
+        val asterismOps = AsterismOperations(ConstellationIidTokens(testPrefs(), registrar), asterismStore)
+        val untrustedAsterism = AsterismServiceImpl(asterismOps, "com.example.untrusted", resumedLifecycle(), authorizeCaller = { false })
+        val fetchCb = RecordingAsterismCallbacks()
+        untrustedAsterism.getAsterismConsent(fetchCb, GetAsterismConsentRequest(1, 1), ApiMetadata.DEFAULT)
+        assertEquals(AsterismStatusCodes.CALLER_NOT_ALLOWED, fetchCb.status?.statusCode)
+        assertEquals(null, fetchCb.fetched)
+
+        val setCb = RecordingAsterismCallbacks()
+        untrustedAsterism.setAsterismConsent(
+            setCb,
+            SetAsterismConsentRequest(2, 1, 2, intArrayOf(0), 1L, 1, Bundle.EMPTY, 0, "1", null, null, null, null, null, null, null, 0, 0, 0),
+            ApiMetadata.DEFAULT
+        )
+        assertEquals(AsterismStatusCodes.CALLER_NOT_ALLOWED, setCb.status?.statusCode)
+        assertEquals(null, setCb.registered)
+        assertEquals(null, asterismStore.get(1, "com.example.untrusted"))
+        assertTrue("must not register Asterism token for unauthorized caller", registrar.registrations.isEmpty())
+    }
+
+    @Test
+    fun asterismConsentSlotsAreIsolatedPerCallingPackage() {
+        val store = AsterismConsentStore(testPrefs())
+        val ops = AsterismOperations(ConstellationIidTokens(testPrefs(), FakeRegistrar()), store)
+        val messages = AsterismServiceImpl(ops, "com.google.android.apps.messaging", resumedLifecycle())
+        val otherGoogleApp = AsterismServiceImpl(ops, "com.google.android.apps.tachyon", resumedLifecycle())
+
+        val msgSet = RecordingAsterismCallbacks()
+        messages.setAsterismConsent(
+            msgSet,
+            SetAsterismConsentRequest(1, 1, 2, intArrayOf(0), 1L, 1, Bundle.EMPTY, 0, "1", null, null, null, null, null, null, null, 0, 0, 0),
+            ApiMetadata.DEFAULT
+        )
+        awaitOnMain { msgSet.calls.isNotEmpty() }
+        assertTrue(msgSet.status!!.isSuccess)
+
+        val otherSet = RecordingAsterismCallbacks()
+        otherGoogleApp.setAsterismConsent(
+            otherSet,
+            SetAsterismConsentRequest(2, 1, 2, intArrayOf(0), 2L, 2, Bundle.EMPTY, 0, "1", null, null, null, null, null, null, null, 0, 0, 0),
+            ApiMetadata.DEFAULT
+        )
+        awaitOnMain { otherSet.calls.isNotEmpty() }
+        assertTrue(otherSet.status!!.isSuccess)
+
+        val msgGet = RecordingAsterismCallbacks()
+        messages.getAsterismConsent(msgGet, GetAsterismConsentRequest(3, 1), ApiMetadata.DEFAULT)
+        awaitOnMain { msgGet.calls.isNotEmpty() }
+        assertEquals(1, msgGet.fetched!!.consentValue)
+    }
+
+    @Test
+    fun getPnvCapabilitiesCatchesNonSecurityExceptionsWithoutCrashing() {
+        val ops = ConstellationOperations(
+            iidTokens = ConstellationIidTokens(testPrefs(), FakeRegistrar()),
+            signer = { error("unused") },
+            reader = VerifiedNumbersReader { emptyList() },
+            store = VerifiedNumberStore(testPrefs()),
+            activeSims = { throw UnsupportedOperationException("no telephony subscription feature") },
+        )
+        val (status, response) = ops.getPnvCapabilities(GetPnvCapabilitiesRequest(null, null, null))
+        assertEquals(ConstellationStatusCodes.READ_FAILED, status.statusCode)
+        assertEquals(null, response)
+    }
 }

@@ -117,4 +117,26 @@ class EapAkaTest {
         assertEquals(AkaVectors.SYNCHRONIZATION_FAILURE, Base64.getEncoder().encodeToString(failure))
         assertThrows(Ts43Exception::class.java) { EapAka.synchronizationFailure(1, ByteArray(13)) }
     }
+
+    @Test
+    fun `challenge AT_MAC is verified with K_aut and missing or tampered MAC is rejected`() {
+        val raw = decode(AkaVectors.CHALLENGE)
+        val challenge = EapAka.parseChallenge(raw)
+        EapAka.verifyChallengeMac(challenge, AkaVectors.K_AUT.hexBytes())
+
+        // Flip a byte in the challenge MAC: must fail RFC 4187 §9.3 verification.
+        val tampered = raw.copyOf().apply { this[challenge.macOffset] = (this[challenge.macOffset].toInt() xor 0xFF).toByte() }
+        val badMac = assertThrows(Ts43Exception::class.java) {
+            EapAka.verifyChallengeMac(EapAka.parseChallenge(tampered), AkaVectors.K_AUT.hexBytes())
+        }
+        assertEquals(Ts43Error.ICC_AUTHENTICATION_NOT_AVAILABLE, badMac.error)
+
+        // Strip AT_MAC (bytes 48..67) and adjust total length: parseChallenge must reject missing AT_MAC.
+        val withoutMac = (raw.copyOfRange(0, 48) + raw.copyOfRange(68, raw.size)).apply {
+            this[2] = (size ushr 8).toByte()
+            this[3] = size.toByte()
+        }
+        val missingMac = assertThrows(Ts43Exception::class.java) { EapAka.parseChallenge(withoutMac) }
+        assertEquals(Ts43Error.ICC_AUTHENTICATION_NOT_AVAILABLE, missingMac.error)
+    }
 }

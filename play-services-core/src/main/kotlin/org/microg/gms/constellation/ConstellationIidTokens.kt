@@ -36,6 +36,7 @@ private const val PREFS_NAME = "constellation_iid"
 private const val KEY_RSA_PRIVATE = "rsa_private"
 private const val KEY_RSA_PUBLIC = "rsa_public"
 private const val KEY_TOKEN_PREFIX = "token|"
+private const val KEY_INVALIDATED_GCM_TOKEN = "invalidated_gcm_token"
 
 /** microG's GCM-in-GMS registration (GcmInGmsService), reused for the sender they share. */
 private const val GCM_IN_GMS_PREFS = "com.google.android.gcm"
@@ -129,11 +130,37 @@ internal class ConstellationIidTokens(
     suspend fun onInstanceIdEvent(event: IidEvent) = withContext(Dispatchers.IO) {
         lock.withLock {
             when (event) {
-                IidEvent.RESET -> resetIdentity("reset by the server")
-                IidEvent.RESET_IF_REGISTERED -> if (tokenKeys().isNotEmpty()) resetIdentity("full reset by the server")
-                IidEvent.DROP_TOKENS -> dropTokens()
+                IidEvent.RESET -> {
+                    invalidateReusedGcmToken()
+                    resetIdentity("reset by the server")
+                }
+                IidEvent.RESET_IF_REGISTERED -> {
+                    val hasReused = activeReusedGcmToken() != null
+                    if (tokenKeys().isNotEmpty() || hasReused) {
+                        invalidateReusedGcmToken()
+                        resetIdentity("full reset by the server")
+                    }
+                }
+                IidEvent.DROP_TOKENS -> {
+                    invalidateReusedGcmToken()
+                    dropTokens()
+                }
             }
         }
+    }
+
+    private suspend fun activeReusedGcmToken(): String? {
+        val androidId = runCatching { registrar.androidId() }.getOrDefault(0L)
+        if (androidId == 0L) return null
+        val token = registrar.gcmInGmsToken(ConstellationProjects.READ_ONLY.toString(), androidId) ?: return null
+        return token.takeIf { it != prefs.getString(KEY_INVALIDATED_GCM_TOKEN, null) }
+    }
+
+    private suspend fun invalidateReusedGcmToken() {
+        val androidId = runCatching { registrar.androidId() }.getOrDefault(0L)
+        if (androidId == 0L) return
+        val token = registrar.gcmInGmsToken(ConstellationProjects.READ_ONLY.toString(), androidId) ?: return
+        prefs.edit().putString(KEY_INVALIDATED_GCM_TOKEN, token).commit()
     }
 
     private suspend fun tokenLocked(sender: Long, forceRefresh: Boolean): IidToken {
@@ -141,7 +168,11 @@ internal class ConstellationIidTokens(
         val androidId = registrar.androidId()
         if (androidId == 0L) throw IOException("Phone has not checked in")
         registrar.gcmInGmsToken(senderId, androidId)?.let { token ->
-            return IidToken(token, token.substringBefore(':', instanceId()))
+            if (forceRefresh) {
+                prefs.edit().putString(KEY_INVALIDATED_GCM_TOKEN, token).commit()
+            } else if (token != prefs.getString(KEY_INVALIDATED_GCM_TOKEN, null)) {
+                return IidToken(token, token.substringBefore(':', instanceId()))
+            }
         }
         val cached = CachedToken.parse(prefs.getString(KEY_TOKEN_PREFIX + senderId, null))
         if (cached != null && cached.isValid(now(), versionCode, androidId)) {

@@ -5,7 +5,24 @@
 
 package org.microg.gms.constellation
 
+import android.content.Context
 import com.google.android.gms.common.Feature
+import org.microg.gms.common.PackageUtils
+import org.microg.gms.utils.ExtendedPackageInfo
+
+/**
+ * Authorizes the live Binder caller for Constellation (155) and Asterism (199): the calling UID must own
+ * [declaredPackage], and it must be microG itself or a Google-signed first-party app (matching Play services 26.45).
+ * Must be called on the Binder thread while [android.os.Binder.getCallingUid] reflects the caller.
+ */
+internal fun isFirstPartyConstellationCaller(context: Context, declaredPackage: String): Boolean {
+    val caller = try {
+        PackageUtils.getAndCheckCallingPackage(context, declaredPackage)
+    } catch (e: SecurityException) {
+        null
+    } ?: return false
+    return caller == context.packageName || ExtendedPackageInfo(context, caller).isGooglePackage
+}
 
 /**
  * Features Constellation service 155 advertises. Only features whose transactions are implemented are listed:
@@ -24,7 +41,7 @@ internal val ASTERISM_FEATURES = arrayOf(Feature("asterism_consent", 3))
 
 /** Status codes Play services 26.45 returns from Constellation. */
 internal object ConstellationStatusCodes {
-    /** The caller is not Play services or a Google-signed app (not used: microG does not gate callers). */
+    /** The caller is not Play services or a Google-signed app. */
     const val NOT_FIRST_PARTY = 5000
     /** The flow needs a local consent that is missing or expired. */
     const val NO_CONSENT = 5001

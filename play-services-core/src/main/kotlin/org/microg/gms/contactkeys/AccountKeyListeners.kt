@@ -35,10 +35,13 @@ internal class AccountKeyListeners(private val store: ContactKeyStore) {
             return
         }
         val dropped = synchronized(registrations) {
-            registrations.removeAll { it.listener.asBinder() == binder }
+            val replaced = registrations.filter { it.listener.asBinder() == binder }
+            registrations.removeAll(replaced)
             registrations += registration
             val ownRegistrations = registrations.filter { it.owner == owner }
-            ownRegistrations.take((ownRegistrations.size - MAX_PER_OWNER).coerceAtLeast(0)).also { registrations.removeAll(it) }
+            val evicted = ownRegistrations.take((ownRegistrations.size - MAX_PER_OWNER).coerceAtLeast(0))
+            registrations.removeAll(evicted)
+            replaced + evicted
         }
         dropped.forEach { runCatching { it.listener.asBinder().unlinkToDeath(it, 0) } }
         deliver(registration)
@@ -56,12 +59,16 @@ internal class AccountKeyListeners(private val store: ContactKeyStore) {
     val size: Int get() = synchronized(registrations) { registrations.size }
 
     private fun deliver(registration: Registration) {
-        try {
-            registration.listener.onAccountContactKeysUpdated(store.accountKeys(registration.owner, registration.accountIds))
-        } catch (e: Exception) {
-            Log.w(TAG, "Listener of ${registration.owner} failed, removing it: ${e.javaClass.simpleName}")
-            remove(registration)
-            runCatching { registration.listener.asBinder().unlinkToDeath(registration, 0) }
+        synchronized(registration) {
+            val active = synchronized(registrations) { registrations.contains(registration) }
+            if (!active) return
+            try {
+                registration.listener.onAccountContactKeysUpdated(store.accountKeys(registration.owner, registration.accountIds))
+            } catch (e: Exception) {
+                Log.w(TAG, "Listener of ${registration.owner} failed, removing it: ${e.javaClass.simpleName}")
+                remove(registration)
+                runCatching { registration.listener.asBinder().unlinkToDeath(registration, 0) }
+            }
         }
     }
 

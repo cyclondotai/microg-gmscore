@@ -60,19 +60,24 @@ internal data class StoredConsent(val value: Int, val version: Int, val timeMill
  */
 internal class AsterismConsentStore(private val prefs: SharedPreferences, private val now: () -> Long = System::currentTimeMillis) {
 
-    fun get(client: Int): StoredConsent? {
-        val value = prefs.getInt("$client.value", AsterismClient.CONSENT_UNKNOWN)
+    private fun keyPrefix(client: Int, ownerPackage: String): String =
+        if (ownerPackage.isEmpty()) "$client" else "$ownerPackage.$client"
+
+    fun get(client: Int, ownerPackage: String = ""): StoredConsent? {
+        val prefix = keyPrefix(client, ownerPackage)
+        val value = prefs.getInt("$prefix.value", AsterismClient.CONSENT_UNKNOWN)
         if (value == AsterismClient.CONSENT_UNKNOWN) return null
         return StoredConsent(
             value,
-            prefs.getInt("$client.version", 0),
-            prefs.getLong("$client.time", 0L),
-            prefs.getString("$client.source", null),
+            prefs.getInt("$prefix.version", 0),
+            prefs.getLong("$prefix.time", 0L),
+            prefs.getString("$prefix.source", null),
         )
     }
 
-    /** Records [request] (already checked with [asterismProblemWith]) and returns what was stored. */
-    fun record(request: SetAsterismConsentRequest): StoredConsent {
+    /** Records [request] (already checked with [asterismProblemWith]) scoped to [ownerPackage] and returns what was stored. */
+    fun record(request: SetAsterismConsentRequest, ownerPackage: String = ""): StoredConsent {
+        val prefix = keyPrefix(request.asterismClient, ownerPackage)
         val consent = StoredConsent(
             value = storedConsentValue(request.consentValue) ?: AsterismClient.CONSENT_NOT_CONSENTED,
             // The consent version names Messages sends (such as PHONE_VERIFICATION_INTL_SMS_CALLS) map to a server enum
@@ -82,10 +87,10 @@ internal class AsterismConsentStore(private val prefs: SharedPreferences, privat
             source = request.extras?.getString(EXTRA_PNV_CONSENT_SOURCE) ?: request.consentSource,
         )
         prefs.edit()
-            .putInt("${request.asterismClient}.value", consent.value)
-            .putInt("${request.asterismClient}.version", consent.version)
-            .putLong("${request.asterismClient}.time", consent.timeMillis)
-            .putString("${request.asterismClient}.source", consent.source)
+            .putInt("$prefix.value", consent.value)
+            .putInt("$prefix.version", consent.version)
+            .putLong("$prefix.time", consent.timeMillis)
+            .putString("$prefix.source", consent.source)
             .apply()
         return consent
     }

@@ -13,9 +13,8 @@ import javax.crypto.spec.SecretKeySpec
 
 /**
  * EAP-AKA (RFC 4187) as GSMA TS.43 uses it: the server relays an EAP-Request/AKA-Challenge, the USIM answers RAND and
- * AUTN through `TelephonyManager.getIccAuthentication`, and the phone returns AT_RES protected by AT_MAC, or AT_AUTS
- * when the USIM's sequence number is out of step. The server's AT_MAC is not checked: the USIM authenticates the
- * network through AUTN.
+ * AUTN through `TelephonyManager.getIccAuthentication`, we verify the server's AT_MAC with `K_aut` (RFC 4187 §9.3),
+ * and the phone returns AT_RES protected by AT_MAC, or AT_AUTS when the USIM's sequence number is out of step.
  */
 object EapAka {
     private const val CODE_REQUEST = 1
@@ -36,8 +35,15 @@ object EapAka {
     private const val ICC_SUCCESS = 0xDB
     private const val ICC_SYNCHRONIZATION_FAILURE = 0xDC
 
-    /** An EAP-Request/AKA-Challenge. */
-    class Challenge(val identifier: Int, val rand: ByteArray, val autn: ByteArray)
+    /** An EAP-Request/AKA-Challenge, including its raw packet and AT_MAC for RFC 4187 §9.3 verification. */
+    class Challenge(
+        val identifier: Int,
+        val rand: ByteArray,
+        val autn: ByteArray,
+        val mac: ByteArray = ByteArray(0),
+        val rawPacket: ByteArray = ByteArray(0),
+        val macOffset: Int = -1,
+    )
 
     /** The USIM's answer to a challenge. */
     sealed class IccResult {
@@ -71,6 +77,8 @@ object EapAka {
         if (packet.u8(5) != SUBTYPE_CHALLENGE) fail("subtype ${packet.u8(5)}")
         var rand: ByteArray? = null
         var autn: ByteArray? = null
+        var mac: ByteArray? = null
+        var macOffset = -1
         var offset = HEADER_LENGTH
         while (offset < packet.size) {
             if (offset + 2 > packet.size) fail("truncated attribute")
@@ -86,11 +94,45 @@ object EapAka {
                     if (length != 4 + AUTN_LENGTH) fail("AT_AUTN length $length")
                     autn = packet.copyOfRange(offset + 4, offset + 4 + AUTN_LENGTH)
                 }
+                AT_MAC -> {
+                    if (length != 4 + MAC_LENGTH) fail("AT_MAC length $length")
+                    if (mac != null) fail("duplicate AT_MAC")
+                    macOffset = offset + 4
+                    mac = packet.copyOfRange(macOffset, macOffset + MAC_LENGTH)
+                }
             }
             offset += length
         }
-        return Challenge(packet.u8(1), rand ?: fail("no AT_RAND"), autn ?: fail("no AT_AUTN"))
+        return Challenge(
+            identifier = packet.u8(1),
+            rand = rand ?: fail("no AT_RAND"),
+            autn = autn ?: fail("no AT_AUTN"),
+            mac = mac ?: fail("no AT_MAC"),
+            rawPacket = packet.copyOf(),
+            macOffset = macOffset,
+        )
     }
+
+    /** Verifies the server's AT_MAC over the challenge packet with [kAut] (RFC 4187 §9.3). */
+    fun verifyChallengeMac(challenge: Challenge, kAut: ByteArray) {
+        if (challenge.mac.size != MAC_LENGTH || challenge.macOffset < HEADER_LENGTH ||
+            challenge.macOffset + MAC_LENGTH > challenge.rawPacket.size
+        ) {
+            throw Ts43Exception(Ts43Error.ICC_AUTHENTICATION_NOT_AVAILABLE, "Invalid EAP-AKA challenge: missing AT_MAC")
+        }
+        val zeroed = challenge.rawPacket.copyOf()
+        zeroed.fill(0, challenge.macOffset, challenge.macOffset + MAC_LENGTH)
+        val expected = hmacSha1Truncated(kAut, zeroed)
+        if (!MessageDigest.isEqual(expected, challenge.mac)) {
+            throw Ts43Exception(Ts43Error.ICC_AUTHENTICATION_NOT_AVAILABLE, "Invalid EAP-AKA challenge: AT_MAC mismatch")
+        }
+    }
+
+    private fun hmacSha1Truncated(kAut: ByteArray, data: ByteArray): ByteArray =
+        Mac.getInstance("HmacSHA1").run {
+            init(SecretKeySpec(kAut, "HmacSHA1"))
+            doFinal(data)
+        }.copyOf(MAC_LENGTH)
 
     /** The `getIccAuthentication` input for a challenge: base64 of `[16] RAND [16] AUTN`. */
     fun iccChallenge(challenge: Challenge): String {

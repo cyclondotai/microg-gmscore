@@ -181,6 +181,22 @@ class TrustedTimeEngineTest {
     }
 
     @Test
+    fun anExpiredFixFallsBackToFresherPlatformTimeWhenRefreshFails() {
+        network.answers += fix
+        val engine = engine()
+        engine.refreshIfStale()
+        executor.runAll()
+        assertEquals(fix.unixEpochMillis, engine.latestSignal()!!.currentTime.toEpochMilli())
+
+        now = fix.elapsedRealtimeMillis + TrustedTimeEngine.MAX_ANCHOR_AGE_MILLIS
+        fallback = TimeAnchor(fix.unixEpochMillis + TrustedTimeEngine.MAX_ANCHOR_AGE_MILLIS + 500, now, NetworkClockSource.ERROR_MILLIS, TimeAnchor.SOURCE_NETWORK_CLOCK)
+        val signal = engine.latestSignal()!!
+        executor.runAll()
+        assertEquals(fallback!!.unixEpochMillis, signal.currentTime.toEpochMilli())
+        assertEquals(NetworkClockSource.ERROR_MILLIS, signal.estimatedError.toMillis())
+    }
+
+    @Test
     fun theFixSurvivesANewEngine() {
         network.answers += fix
         engine().also { it.refreshIfStale() }

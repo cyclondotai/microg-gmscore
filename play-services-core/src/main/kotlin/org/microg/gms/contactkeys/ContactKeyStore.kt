@@ -121,23 +121,28 @@ internal class ContactKeyStore(private val helper: SQLiteOpenHelper, private val
         if (accountIds != null && accountIds.isEmpty()) return emptyList()
         val (where, args) = filter(OWNER to owner?.let(::listOf), ACCOUNT_ID to accountIds)
         val db = helper.readableDatabase
-        val contacts = db.query(ACCOUNT_KEY_CONTACTS, null, where, args, null, null, "$LOOKUP_KEY ASC").use { c ->
-            val byKey = mutableMapOf<Triple<String, String, String>, MutableList<ContactInfoParcelable>>()
-            while (c.moveToNext()) {
-                byKey.getOrPut(Triple(c.string(OWNER), c.string(DEVICE_ID), c.string(ACCOUNT_ID))) { mutableListOf() } += c.contactInfo()
-            }
-            byKey
-        }
-        return db.query(ACCOUNT_KEYS, null, where, args, null, null, KEY_ORDER).use { c ->
-            buildList {
+        db.beginTransactionNonExclusive()
+        return try {
+            val contacts = db.query(ACCOUNT_KEY_CONTACTS, null, where, args, null, null, "$LOOKUP_KEY ASC").use { c ->
+                val byKey = mutableMapOf<Triple<String, String, String>, MutableList<ContactInfoParcelable>>()
                 while (c.moveToNext()) {
-                    val ids = Triple(c.string(OWNER), c.string(DEVICE_ID), c.string(ACCOUNT_ID))
-                    add(E2eeAccountContactKeyParcelable(
-                        ids.second, ids.third, ids.first, c.long(TIME_UPDATED), c.blob(KEY_VALUE),
-                        c.int(LOCAL_STATE), c.int(REMOTE_STATE), contacts[ids].orEmpty()
-                    ))
+                    byKey.getOrPut(Triple(c.string(OWNER), c.string(DEVICE_ID), c.string(ACCOUNT_ID))) { mutableListOf() } += c.contactInfo()
+                }
+                byKey
+            }
+            db.query(ACCOUNT_KEYS, null, where, args, null, null, KEY_ORDER).use { c ->
+                buildList {
+                    while (c.moveToNext()) {
+                        val ids = Triple(c.string(OWNER), c.string(DEVICE_ID), c.string(ACCOUNT_ID))
+                        add(E2eeAccountContactKeyParcelable(
+                            ids.second, ids.third, ids.first, c.long(TIME_UPDATED), c.blob(KEY_VALUE),
+                            c.int(LOCAL_STATE), c.int(REMOTE_STATE), contacts[ids].orEmpty()
+                        ))
+                    }
                 }
             }
+        } finally {
+            db.endTransaction()
         }
     }
 

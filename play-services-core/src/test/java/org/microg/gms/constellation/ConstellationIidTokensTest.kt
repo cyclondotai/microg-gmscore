@@ -116,11 +116,11 @@ class ConstellationIidTokensTest {
     }
 
     @Test
-    fun forcedRefreshOfTheReadOnlySenderKeepsTheGcmInGmsRegistration() = runBlocking {
+    fun forcedRefreshOfTheReadOnlySenderReplacesStaleGcmInGmsRegistration() = runBlocking {
         val registrar = FakeRegistrar().apply { gcmInGmsToken = "legacyid:APA91-legacy" }
         val token = tokens(registrar).token(ConstellationProjects.READ_ONLY, forceRefresh = true)
-        assertEquals("legacyid:APA91-legacy", token.token)
-        assertTrue(registrar.registrations.isEmpty())
+        assertNotEquals("legacyid:APA91-legacy", token.token)
+        assertEquals(1, registrar.registrations.size)
     }
 
     @Test
@@ -183,6 +183,24 @@ class ConstellationIidTokensTest {
         assertEquals("legacyid:APA91-legacy", token.token)
         assertEquals("legacyid", token.instanceId)
         assertTrue(registrar.registrations.isEmpty())
+    }
+
+    @Test
+    fun resetAndForceRefreshInvalidateReusedGcmInGmsToken() = runBlocking {
+        val registrar = FakeRegistrar().apply { gcmInGmsToken = "legacyid:APA91-legacy" }
+        val tokens = tokens(registrar)
+        assertEquals("legacyid:APA91-legacy", tokens.token(ConstellationProjects.READ_ONLY).token)
+
+        tokens.onInstanceIdEvent(IidEvent.RESET)
+        val afterReset = tokens.token(ConstellationProjects.READ_ONLY)
+        assertNotEquals("legacyid:APA91-legacy", afterReset.token)
+        assertEquals(1, registrar.registrations.size)
+        assertEquals(ConstellationProjects.READ_ONLY.toString(), registrar.registrations.single().first)
+
+        // If GCM-in-GMS later gets a brand-new registration, forceRefresh still bypasses it.
+        registrar.gcmInGmsToken = "newlegacy:APA91-new"
+        val forced = tokens.token(ConstellationProjects.READ_ONLY, forceRefresh = true)
+        assertNotEquals("newlegacy:APA91-new", forced.token)
     }
 
     @Test

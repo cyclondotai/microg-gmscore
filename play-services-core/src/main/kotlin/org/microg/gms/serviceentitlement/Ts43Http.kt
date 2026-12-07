@@ -50,24 +50,27 @@ class UrlConnectionTransport(
 ) : Ts43Transport {
     override fun execute(request: Ts43HttpRequest): Ts43HttpResponse {
         val connection = try {
-            (open(URL(request.url)) as HttpURLConnection).apply {
-                instanceFollowRedirects = false
-                requestMethod = request.method
-                connectTimeout = request.timeoutSeconds * 1000
-                readTimeout = request.timeoutSeconds * 1000
-                useCaches = false
-                for ((name, value) in request.headers) addRequestProperty(name, value)
-                if (request.body != null) {
-                    doOutput = true
-                    outputStream.use { it.write(request.body.toByteArray(Charsets.UTF_8)) }
-                }
-            }
+            open(URL(request.url)) as HttpURLConnection
         } catch (e: IOException) {
             throw Ts43Exception(Ts43Error.SERVER_NOT_CONNECTABLE, "Unable to connect to the entitlement server", cause = e)
         } catch (e: ClassCastException) {
             throw Ts43Exception(Ts43Error.SERVER_NOT_CONNECTABLE, "Not an HTTP URL", cause = e)
         }
         try {
+            try {
+                connection.instanceFollowRedirects = false
+                connection.requestMethod = request.method
+                connection.connectTimeout = request.timeoutSeconds * 1000
+                connection.readTimeout = request.timeoutSeconds * 1000
+                connection.useCaches = false
+                for ((name, value) in request.headers) connection.addRequestProperty(name, value)
+                if (request.body != null) {
+                    connection.doOutput = true
+                    connection.outputStream.use { it.write(request.body.toByteArray(Charsets.UTF_8)) }
+                }
+            } catch (e: IOException) {
+                throw Ts43Exception(Ts43Error.SERVER_NOT_CONNECTABLE, "Unable to connect to the entitlement server", cause = e)
+            }
             val code = try {
                 connection.responseCode
             } catch (e: IOException) {

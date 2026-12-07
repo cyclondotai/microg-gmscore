@@ -84,6 +84,7 @@ class Ts43Client(
             when (val result = EapAka.parseIccResponse(iccResponse)) {
                 is EapAka.IccResult.Success -> {
                     val keys = EapAka.deriveKeys(identity, result.ik, result.ck)
+                    EapAka.verifyChallengeMac(challenge, keys.kAut)
                     val accept = listOf(CONTENT_TYPE_EAP_RELAY_JSON, parameters.acceptContentType).filter { it.isNotEmpty() }.joinToString(", ")
                     val response = postEapRelay(EapAka.challengeResponse(challenge.identifier, result.res, keys.kAut), cookies, parameters, accept)
                     // No further challenge: the response is the requested configuration.

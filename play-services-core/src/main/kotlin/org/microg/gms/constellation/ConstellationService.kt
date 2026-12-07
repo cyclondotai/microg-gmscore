@@ -47,7 +47,8 @@ private const val TAG = "GmsConstellation"
  * server already verified for this instance, or fail with [ConstellationStatusCodes.API_DISABLED] (see
  * [ConstellationOperations.verify]).
  *
- * Unlike Play services, any app may call it (Play services allows only itself and Google-signed apps).
+ * Only microG itself and Google-signed first-party apps may call it (matching Play services 26.45), protecting
+ * Play services' shared IID tokens, device-key signatures, verified numbers and privileged SIM/IMSI reads.
  */
 class ConstellationService : BaseService(TAG, GmsService.CONSTELLATION) {
     override fun handleServiceRequest(callback: IGmsCallbacks, request: GetServiceRequest, service: GmsService) {
@@ -55,7 +56,12 @@ class ConstellationService : BaseService(TAG, GmsService.CONSTELLATION) {
             ?: throw IllegalArgumentException("Missing package name")
         callback.onPostInitCompleteWithConnectionInfo(
             ConnectionResult.SUCCESS,
-            ConstellationServiceImpl(ConstellationOperations.create(this), packageName, lifecycle).asBinder(),
+            ConstellationServiceImpl(
+                ConstellationOperations.create(this),
+                packageName,
+                lifecycle,
+                authorizeCaller = { isFirstPartyConstellationCaller(this, packageName) },
+            ).asBinder(),
             ConnectionInfo().apply { features = CONSTELLATION_FEATURES }
         )
     }
@@ -85,10 +91,13 @@ internal class ConstellationOperations(
     } catch (e: SecurityException) {
         Log.w(TAG, "getPnvCapabilities: no phone state permission", e)
         Status(ConstellationStatusCodes.NOT_FIRST_PARTY, e.message) to null
+    } catch (e: Exception) {
+        Log.w(TAG, "getPnvCapabilities failed: ${e.javaClass.simpleName}: ${e.message}")
+        Status(ConstellationStatusCodes.READ_FAILED, e.message) to null
     }
 
     /** The second verification API ([IConstellationCallbacks.onPhoneNumberVerificationsCompleted]). */
-    suspend fun verifyPhoneNumber(request: VerifyPhoneNumberRequest?, callingPackage: String): Pair<Status, VerifyPhoneNumberResponse> {
+    suspend fun verifyPhoneNumber(request: VerifyPhoneNumberRequest?, callingPackage: String): Pair<Status, VerifyPhoneNumberResponse> = try {
         val route = verifyRoute(request?.mode ?: VerifyPhoneNumberRequest.MODE_DEFAULT, request?.policyId)
         val readRequest = ReadRequest(
             selections = request?.phoneNumberSelection?.filterNotNull()?.takeIf { it.isNotEmpty() } ?: listOf(1),
@@ -97,11 +106,14 @@ internal class ConstellationOperations(
             tokenNonce = request?.idTokenRequest?.tokenNonce,
         )
         val (status, numbers) = verify(route, readRequest)
-        return status to VerifyPhoneNumberResponse(numbers.map { it.toPhoneNumberVerification() }.toTypedArray(), Bundle.EMPTY)
+        status to VerifyPhoneNumberResponse(numbers.map { it.toPhoneNumberVerification() }.toTypedArray(), Bundle.EMPTY)
+    } catch (e: Exception) {
+        Log.w(TAG, "verifyPhoneNumber failed: ${e.javaClass.simpleName}: ${e.message}")
+        Status(ConstellationStatusCodes.READ_FAILED, e.message) to VerifyPhoneNumberResponse(emptyArray(), Bundle.EMPTY)
     }
 
     /** The first verification API ([IConstellationCallbacks.onPhoneNumberVerified]), configured by bundle. */
-    suspend fun verifyPhoneNumberV1(extras: Bundle?, callingPackage: String): Pair<Status, List<PhoneNumberInfo>> {
+    suspend fun verifyPhoneNumberV1(extras: Bundle?, callingPackage: String): Pair<Status, List<PhoneNumberInfo>> = try {
         val route = verifyRoute(extras?.getInt(EXTRA_VERIFICATION_MODE, VerifyPhoneNumberRequest.MODE_DEFAULT) ?: 0, extras?.getString(EXTRA_POLICY_ID))
         val readRequest = ReadRequest(
             selections = selectionsFromBundle(extras),
@@ -110,7 +122,10 @@ internal class ConstellationOperations(
             tokenNonce = extras?.getString(EXTRA_TOKEN_NONCE),
         )
         val (status, numbers) = verify(route, readRequest)
-        return status to numbers.map { it.toPhoneNumberInfo() }
+        status to numbers.map { it.toPhoneNumberInfo() }
+    } catch (e: Exception) {
+        Log.w(TAG, "verifyPhoneNumberV1 failed: ${e.javaClass.simpleName}: ${e.message}")
+        Status(ConstellationStatusCodes.READ_FAILED, e.message) to emptyList()
     }
 
     /**
@@ -161,10 +176,19 @@ internal class ConstellationServiceImpl(
     private val operations: ConstellationOperations,
     private val packageName: String,
     override val lifecycle: Lifecycle,
+    private val authorizeCaller: () -> Boolean = { true },
 ) : IConstellationApiService.Stub(), LifecycleOwner {
 
+    private fun unauthorizedStatus() = Status(ConstellationStatusCodes.NOT_FIRST_PARTY, "Caller $packageName is not authorized")
+
     override fun verifyPhoneNumberV1(callbacks: IConstellationCallbacks?, extras: Bundle?, apiMetadata: ApiMetadata?) {
-        Log.d(TAG, "verifyPhoneNumberV1($packageName): policy=${extras?.getString(EXTRA_POLICY_ID)}")
+        Log.d(TAG, "verifyPhoneNumberV1($packageName): policy=${runCatching { extras?.getString(EXTRA_POLICY_ID) }.getOrNull()}")
+        if (!authorizeCaller()) {
+            Log.w(TAG, "verifyPhoneNumberV1($packageName): unauthorized caller")
+            runCatching { callbacks?.onPhoneNumberVerified(unauthorizedStatus(), emptyList(), ApiMetadata.DEFAULT) }
+                .onFailure { Log.w(TAG, "verifyPhoneNumberV1: callback failed", it) }
+            return
+        }
         lifecycleScope.launch {
             val (status, numbers) = operations.verifyPhoneNumberV1(extras, packageName)
             runCatching { callbacks?.onPhoneNumberVerified(status, numbers, ApiMetadata.DEFAULT) }
@@ -178,12 +202,19 @@ internal class ConstellationServiceImpl(
      */
     override fun verifyPhoneNumberSingleUse(callbacks: IConstellationCallbacks?, extras: Bundle?, apiMetadata: ApiMetadata?) {
         Log.d(TAG, "verifyPhoneNumberSingleUse($packageName): not supported")
-        runCatching { callbacks?.onPhoneNumberVerified(Status(ConstellationStatusCodes.API_DISABLED), emptyList(), ApiMetadata.DEFAULT) }
+        val status = if (authorizeCaller()) Status(ConstellationStatusCodes.API_DISABLED) else unauthorizedStatus()
+        runCatching { callbacks?.onPhoneNumberVerified(status, emptyList(), ApiMetadata.DEFAULT) }
             .onFailure { Log.w(TAG, "verifyPhoneNumberSingleUse: callback failed", it) }
     }
 
     override fun verifyPhoneNumber(callbacks: IConstellationCallbacks?, request: VerifyPhoneNumberRequest?, apiMetadata: ApiMetadata?) {
         Log.d(TAG, "verifyPhoneNumber($packageName): $request")
+        if (!authorizeCaller()) {
+            Log.w(TAG, "verifyPhoneNumber($packageName): unauthorized caller")
+            runCatching { callbacks?.onPhoneNumberVerificationsCompleted(unauthorizedStatus(), VerifyPhoneNumberResponse(emptyArray(), Bundle.EMPTY), ApiMetadata.DEFAULT) }
+                .onFailure { Log.w(TAG, "verifyPhoneNumber: callback failed", it) }
+            return
+        }
         lifecycleScope.launch {
             val (status, response) = operations.verifyPhoneNumber(request, packageName)
             runCatching { callbacks?.onPhoneNumberVerificationsCompleted(status, response, ApiMetadata.DEFAULT) }
@@ -193,6 +224,12 @@ internal class ConstellationServiceImpl(
 
     override fun getIidToken(callbacks: IConstellationCallbacks?, request: GetIidTokenRequest?, apiMetadata: ApiMetadata?) {
         Log.d(TAG, "getIidToken($packageName): $request")
+        if (!authorizeCaller()) {
+            Log.w(TAG, "getIidToken($packageName): unauthorized caller")
+            runCatching { callbacks?.onIidTokenGenerated(unauthorizedStatus(), null, ApiMetadata.DEFAULT) }
+                .onFailure { Log.w(TAG, "getIidToken: callback failed", it) }
+            return
+        }
         lifecycleScope.launch {
             val (status, response) = operations.getIidToken(request)
             runCatching { callbacks?.onIidTokenGenerated(status, response, ApiMetadata.DEFAULT) }
@@ -202,6 +239,12 @@ internal class ConstellationServiceImpl(
 
     override fun getPnvCapabilities(callbacks: IConstellationCallbacks?, request: GetPnvCapabilitiesRequest?, apiMetadata: ApiMetadata?) {
         Log.d(TAG, "getPnvCapabilities($packageName): $request")
+        if (!authorizeCaller()) {
+            Log.w(TAG, "getPnvCapabilities($packageName): unauthorized caller")
+            runCatching { callbacks?.onGetPnvCapabilitiesCompleted(unauthorizedStatus(), null, ApiMetadata.DEFAULT) }
+                .onFailure { Log.w(TAG, "getPnvCapabilities: callback failed", it) }
+            return
+        }
         lifecycleScope.launch {
             val (status, response) = operations.getPnvCapabilities(request)
             runCatching { callbacks?.onGetPnvCapabilitiesCompleted(status, response, ApiMetadata.DEFAULT) }

@@ -312,4 +312,36 @@ class Ts43ClientTest {
         assertEquals(12, Ts43Client.majorVersion("12.0"))
         assertEquals(0, Ts43Client.majorVersion(""))
     }
+
+    @Test
+    fun `a challenge with a tampered AT_MAC is rejected before sending AT_RES`() {
+        val raw = java.util.Base64.getDecoder().decode(AkaVectors.CHALLENGE)
+        val challenge = EapAka.parseChallenge(raw)
+        val tampered = raw.copyOf().apply { this[challenge.macOffset] = (this[challenge.macOffset].toInt() xor 0x01).toByte() }
+        val transport = FakeTransport(eapRelay(java.util.Base64.getEncoder().encodeToString(tampered)))
+        val error = assertThrows(Ts43Exception::class.java) { client(FakeSim(), transport).queryEntitlementStatus(parameters) }
+        assertEquals(Ts43Error.ICC_AUTHENTICATION_NOT_AVAILABLE, error.error)
+        assertEquals("must not POST AT_RES when server AT_MAC fails", 1, transport.requests.size)
+    }
+
+    @Test
+    fun `a failed POST upload still disconnects the HttpURLConnection`() {
+        var disconnected = false
+        val transport = UrlConnectionTransport { url ->
+            object : java.net.HttpURLConnection(url) {
+                override fun connect() {}
+                override fun disconnect() { disconnected = true }
+                override fun usingProxy() = false
+                override fun getOutputStream(): java.io.OutputStream = object : java.io.OutputStream() {
+                    override fun write(b: Int) { throw java.io.IOException("broken pipe") }
+                    override fun write(b: ByteArray, off: Int, len: Int) { throw java.io.IOException("broken pipe") }
+                }
+            }
+        }
+        val error = assertThrows(Ts43Exception::class.java) {
+            transport.execute(Ts43HttpRequest("POST", "https://es.example.test/ts43", emptyList(), body = "{}"))
+        }
+        assertEquals(Ts43Error.SERVER_NOT_CONNECTABLE, error.error)
+        assertTrue("connection must disconnect after failed POST write", disconnected)
+    }
 }

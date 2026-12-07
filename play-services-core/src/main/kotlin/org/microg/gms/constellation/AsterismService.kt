@@ -37,7 +37,8 @@ private const val TAG = "GmsAsterism"
  * numbers. Google Messages records its phone number verification consent here before it asks Constellation to
  * verify the number. Consents are kept on the phone; each answer carries Play services' token for the Asterism project.
  *
- * Unlike Play services, any app may call it (Play services allows Google-signed Messages, Tachyon, IMS and Pay apps).
+ * Only microG itself and Google-signed first-party apps may call it (matching Play services 26.45), and consent
+ * slots are scoped per authenticated calling package so one app cannot overwrite another app's consent state.
  */
 class AsterismService : BaseService(TAG, GmsService.ASTERISM) {
     override fun handleServiceRequest(callback: IGmsCallbacks, request: GetServiceRequest, service: GmsService) {
@@ -45,7 +46,12 @@ class AsterismService : BaseService(TAG, GmsService.ASTERISM) {
             ?: throw IllegalArgumentException("Missing package name")
         callback.onPostInitCompleteWithConnectionInfo(
             ConnectionResult.SUCCESS,
-            AsterismServiceImpl(AsterismOperations.create(this), packageName, lifecycle).asBinder(),
+            AsterismServiceImpl(
+                AsterismOperations.create(this),
+                packageName,
+                lifecycle,
+                authorizeCaller = { isFirstPartyConstellationCaller(this, packageName) },
+            ).asBinder(),
             ConnectionInfo().apply { features = ASTERISM_FEATURES }
         )
     }
@@ -56,22 +62,28 @@ internal class AsterismOperations(
     private val iidTokens: ConstellationIidTokens,
     private val store: AsterismConsentStore,
 ) {
-    suspend fun getConsent(request: GetAsterismConsentRequest?): Pair<Status, GetAsterismConsentResponse?> {
+    suspend fun getConsent(request: GetAsterismConsentRequest?, ownerPackage: String = ""): Pair<Status, GetAsterismConsentResponse?> = try {
         asterismProblemWith(request)?.let { return Status(AsterismStatusCodes.INVALID_ARGUMENT, it) to null }
         request!!
-        val consent = store.get(request.asterismClient)
+        val consent = store.get(request.asterismClient, ownerPackage)
         val token = asterismToken()
-        return Status.SUCCESS to GetAsterismConsentResponse(
+        Status.SUCCESS to GetAsterismConsentResponse(
             request.requestCode, consent?.value ?: AsterismClient.CONSENT_UNKNOWN, token?.token, token?.instanceId, consent?.version ?: 0
         )
+    } catch (e: Exception) {
+        Log.w(TAG, "getConsent failed: ${e.javaClass.simpleName}: ${e.message}")
+        Status(AsterismStatusCodes.INTERNAL_ERROR, e.message) to null
     }
 
-    suspend fun setConsent(request: SetAsterismConsentRequest?): Pair<Status, SetAsterismConsentResponse?> {
+    suspend fun setConsent(request: SetAsterismConsentRequest?, ownerPackage: String = ""): Pair<Status, SetAsterismConsentResponse?> = try {
         asterismProblemWith(request)?.let { return Status(AsterismStatusCodes.INVALID_ARGUMENT, it) to null }
         request!!
-        store.record(request)
+        store.record(request, ownerPackage)
         val token = asterismToken()
-        return Status.SUCCESS to SetAsterismConsentResponse(request.requestCode, token?.token, token?.instanceId)
+        Status.SUCCESS to SetAsterismConsentResponse(request.requestCode, token?.token, token?.instanceId)
+    } catch (e: Exception) {
+        Log.w(TAG, "setConsent failed: ${e.javaClass.simpleName}: ${e.message}")
+        Status(AsterismStatusCodes.INTERNAL_ERROR, e.message) to null
     }
 
     /**
@@ -97,12 +109,21 @@ internal class AsterismServiceImpl(
     private val operations: AsterismOperations,
     private val packageName: String,
     override val lifecycle: Lifecycle,
+    private val authorizeCaller: () -> Boolean = { true },
 ) : IAsterismApiService.Stub(), LifecycleOwner {
+
+    private fun unauthorizedStatus() = Status(AsterismStatusCodes.CALLER_NOT_ALLOWED, "Caller $packageName is not authorized")
 
     override fun getAsterismConsent(callbacks: IAsterismCallbacks?, request: GetAsterismConsentRequest?, apiMetadata: ApiMetadata?) {
         Log.d(TAG, "getAsterismConsent($packageName): $request")
+        if (!authorizeCaller()) {
+            Log.w(TAG, "getAsterismConsent($packageName): unauthorized caller")
+            runCatching { callbacks?.onConsentFetched(unauthorizedStatus(), null, ApiMetadata.DEFAULT) }
+                .onFailure { Log.w(TAG, "getAsterismConsent: callback failed", it) }
+            return
+        }
         lifecycleScope.launch {
-            val (status, response) = operations.getConsent(request)
+            val (status, response) = operations.getConsent(request, packageName)
             runCatching { callbacks?.onConsentFetched(status, response, ApiMetadata.DEFAULT) }
                 .onFailure { Log.w(TAG, "getAsterismConsent: callback failed", it) }
         }
@@ -110,8 +131,14 @@ internal class AsterismServiceImpl(
 
     override fun setAsterismConsent(callbacks: IAsterismCallbacks?, request: SetAsterismConsentRequest?, apiMetadata: ApiMetadata?) {
         Log.d(TAG, "setAsterismConsent($packageName): $request")
+        if (!authorizeCaller()) {
+            Log.w(TAG, "setAsterismConsent($packageName): unauthorized caller")
+            runCatching { callbacks?.onConsentRegistered(unauthorizedStatus(), null, ApiMetadata.DEFAULT) }
+                .onFailure { Log.w(TAG, "setAsterismConsent: callback failed", it) }
+            return
+        }
         lifecycleScope.launch {
-            val (status, response) = operations.setConsent(request)
+            val (status, response) = operations.setConsent(request, packageName)
             runCatching { callbacks?.onConsentRegistered(status, response, ApiMetadata.DEFAULT) }
                 .onFailure { Log.w(TAG, "setAsterismConsent: callback failed", it) }
         }
