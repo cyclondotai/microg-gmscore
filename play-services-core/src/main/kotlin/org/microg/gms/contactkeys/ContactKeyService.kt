@@ -376,7 +376,9 @@ internal class ContactKeyServiceImpl(
     }
 
     private fun requireIds(deviceId: String?, accountId: String?) {
-        requireText(deviceId, "deviceId")
+        // Empty deviceId is valid (matching AOSP E2eeContactKeysManager): Google Messages passes ""
+        // for self keys before a Tachyon device ID is assigned.
+        if (deviceId == null) throw InvalidRequest("Missing deviceId")
         requireText(accountId, "accountId")
     }
 

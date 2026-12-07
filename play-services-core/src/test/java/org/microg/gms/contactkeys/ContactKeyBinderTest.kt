@@ -198,7 +198,10 @@ class ContactKeyBinderTest {
     @Test
     fun badRequestsAreDeveloperErrors() {
         val tooLarge = ByteArray(ContactKeyServiceImpl.MAX_KEY_SIZE_BYTES + 1)
-        assertEquals(10, status { messages.updateOrInsertE2eeSelfKey(it, "", ALICE, key(1)) }.statusCode)
+        assertEquals(10, status { messages.updateOrInsertE2eeSelfKey(it, null, ALICE, key(1)) }.statusCode)
+        assertTrue("empty deviceId is valid (Messages sends empty deviceId for self keys)", status { messages.updateOrInsertE2eeSelfKey(it, "", ALICE, key(1)) }.isSuccess)
+        assertEquals("", selfKeys { messages.getOwnerE2eeSelfKeys(it) }.second!!.selfKeys.single().deviceId)
+        assertTrue(status { messages.removeE2eeSelfKey(it, "", ALICE) }.isSuccess)
         assertEquals(10, status { messages.updateOrInsertE2eeSelfKey(it, DEVICE, null, key(1)) }.statusCode)
         assertEquals(10, status { messages.updateOrInsertE2eeSelfKey(it, DEVICE, ALICE, tooLarge) }.statusCode)
         assertEquals(10, status { messages.updateOrInsertE2eeContactKey(it, null, DEVICE, ALICE, key(1), null, null, null) }.statusCode)
