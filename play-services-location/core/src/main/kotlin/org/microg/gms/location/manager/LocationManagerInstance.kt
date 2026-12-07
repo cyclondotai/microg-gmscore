@@ -304,6 +304,27 @@ class LocationManagerInstance(
         callback.onResult(Status(CommonStatusCodes.ERROR, "This API is not implemented"))
     }
 
+    override fun injectLocationWithCallback(mockLocation: Location?, injectionType: Int, callback: IStatusCallback?) {
+        Log.d(TAG, "injectLocationWithCallback by ${getClientIdentity().packageName} (type=$injectionType)")
+        checkHasAnyPermission(LOCATION_HARDWARE)
+        if (mockLocation == null) {
+            runCatching { callback?.onResult(Status(CommonStatusCodes.DEVELOPER_ERROR, "Location must not be null")) }
+            return
+        }
+        lifecycleScope.launchWhenStarted {
+            try {
+                locationManager.injectLocation(mockLocation)
+                callback?.onResult(Status.SUCCESS)
+            } catch (e: Exception) {
+                try {
+                    callback?.onResult(Status(CommonStatusCodes.ERROR, e.message))
+                } catch (e2: Exception) {
+                    Log.w(TAG, "Failed", e)
+                }
+            }
+        }
+    }
+
     // endregion
 
     // region Location updates

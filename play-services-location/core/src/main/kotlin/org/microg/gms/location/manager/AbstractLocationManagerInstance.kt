@@ -141,6 +141,16 @@ abstract class AbstractLocationManagerInstance : IGoogleLocationManagerService.S
         latch.await(30, TimeUnit.SECONDS)
     }
 
+    override fun injectLocation(mockLocation: Location?, injectionType: Int) {
+        val latch = CountDownLatch(1)
+        injectLocationWithCallback(mockLocation, injectionType, object : IStatusCallback.Stub() {
+            override fun onResult(status: Status?) {
+                latch.countDown()
+            }
+        })
+        latch.await(30, TimeUnit.SECONDS)
+    }
+
     // endregion
 
     // region Location updates

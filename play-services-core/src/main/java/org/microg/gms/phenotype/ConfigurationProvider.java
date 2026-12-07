@@ -44,6 +44,7 @@ public class ConfigurationProvider extends ContentProvider {
         MatrixCursor cursor = new MatrixCursor(new String[]{"key", "value"});
         Map<String, String> values = FolsomPhenotypeConfiguration.rows(getContext(), namespace(uri));
         if (values == null) values = SwitchFlags.rows(namespace(uri));
+        if (values == null) values = PhenotypeServiceKt.androidAutoProviderRows(namespace(uri));
         if (values != null) for (Map.Entry<String, String> entry : values.entrySet()) {
             cursor.addRow(new String[]{entry.getKey(), entry.getValue()});
         }

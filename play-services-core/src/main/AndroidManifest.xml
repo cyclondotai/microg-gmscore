@@ -115,8 +115,7 @@
         android:name="com.google.android.gms.permission.CAR_SPEED"
         android:label="@string/perm_car_speed_label"
         android:description="@string/perm_car_speed_description"
-        android:permissionGroup="android.permission-group.LOCATION"
-        android:protectionLevel="dangerous" />
+        android:protectionLevel="normal" />
 
     <permission-group
         android:name="com.google.android.gms.permission.CAR_INFORMATION"

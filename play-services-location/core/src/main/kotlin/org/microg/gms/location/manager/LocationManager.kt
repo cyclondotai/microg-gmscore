@@ -626,6 +626,21 @@ class LocationManager(private val context: Context, override val lifecycle: Life
         if (moved) updateLocationRequests()
     }
 
+    fun injectLocation(location: Location) {
+        val copy = Location(location)
+        if (copy.provider.isNullOrEmpty()) {
+            copy.provider = GPS_PROVIDER
+        }
+        if (copy.time <= 0L) {
+            copy.time = System.currentTimeMillis()
+        }
+        if (copy.elapsedRealtimeNanos <= 0L) {
+            copy.elapsedRealtimeNanos = SystemClock.elapsedRealtimeNanos()
+        }
+        lastLocationCapsule.updateFineLocation(copy)
+        sendNewLocation()
+    }
+
     private fun updateGpsLocation(location: Location) {
         if (location.provider != GPS_PROVIDER) return
         val now = SystemClock.elapsedRealtime()
