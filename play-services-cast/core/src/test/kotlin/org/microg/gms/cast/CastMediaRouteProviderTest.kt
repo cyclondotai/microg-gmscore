@@ -88,12 +88,18 @@ class CastMediaRouteProviderTest {
                     start.await()
                     val mine = services.indices.filter { it % THREADS == t }
                     repeat(ROUNDS) {
-                        for (i in mine) resolvers[i].onServiceResolved(services[i])
+                        for (i in mine) {
+                            val r = synchronized(shadowNsd) { resolveListener(discovery, services[i]) }
+                            r.onServiceResolved(services[i])
+                        }
                         for (i in mine) discovery.onServiceLost(services[i])
                         // Spread the callbacks over a few hundred milliseconds of main-thread publishing.
                         Thread.sleep(1)
                     }
-                    for (i in mine) if (i % 3 == 0) resolvers[i].onServiceResolved(services[i])
+                    for (i in mine) if (i % 3 == 0) {
+                        val r = synchronized(shadowNsd) { resolveListener(discovery, services[i]) }
+                        r.onServiceResolved(services[i])
+                    }
                 } catch (t: Throwable) {
                     errors += t
                 }
@@ -278,6 +284,66 @@ class CastMediaRouteProviderTest {
         idleMain()
 
         assertEquals(1, discoveryListeners().size)
+    }
+
+    @Test
+    fun stopDiscoveryFailureTreatsListenerAsStoppedAndAllowsRestart() {
+        val discovery = startDiscovery(APP_A)
+        provider.onDiscoveryRequestChanged(null)
+        // Simulate NsdManager removing the listener and calling onStopDiscoveryFailed instead of onDiscoveryStopped.
+        discovery.onStopDiscoveryFailed(CastMediaRouteProvider.SERVICE_TYPE, NsdManager.FAILURE_INTERNAL_ERROR)
+        idleMain()
+        assertEquals(0, discoveryListeners().size)
+
+        // Reopening the Cast chooser must start a fresh scan rather than staying stuck in DISCOVERING.
+        provider.onDiscoveryRequestChanged(request(APP_A))
+        idleMain()
+        assertEquals(1, discoveryListeners().size)
+    }
+
+    @Test
+    fun startDiscoveryFailureLeavesStateRecoverable() {
+        val discovery = startDiscovery(APP_A)
+        provider.onDiscoveryRequestChanged(null)
+        idleMain()
+        assertEquals(0, discoveryListeners().size)
+
+        // Deliver onStartDiscoveryFailed and verify a subsequent discovery request starts cleanly.
+        discovery.onStartDiscoveryFailed(CastMediaRouteProvider.SERVICE_TYPE, NsdManager.FAILURE_INTERNAL_ERROR)
+        idleMain()
+        provider.onDiscoveryRequestChanged(request(APP_A))
+        idleMain()
+        assertEquals(1, discoveryListeners().size)
+    }
+
+    @Test
+    fun lateResolveAfterServiceLostDoesNotResurrectOfflineRoute() {
+        val discovery = startDiscovery(APP_A)
+        val tv = service("Living-Room-TV", castRecords(TV_ID))
+        val resolve = resolveListener(discovery, tv)
+        discovery.onServiceLost(tv)
+        idleMain()
+
+        // The resolve completes after onServiceLost: must be ignored so offline device is not published.
+        resolve.onServiceResolved(tv)
+        idleMain()
+        assertEquals("offline device must not be resurrected", emptySet<String>(), routeIds())
+    }
+
+    @Test
+    fun staleResolveFromPreviousDiscoverySessionIsIgnored() {
+        val discovery = startDiscovery(APP_A)
+        val tv = service("Living-Room-TV", castRecords(TV_ID))
+        val oldResolve = resolveListener(discovery, tv)
+
+        // Stop discovery and start a fresh session before the old resolve returns.
+        provider.onDiscoveryRequestChanged(null)
+        idleMain()
+        startDiscovery(APP_A)
+
+        oldResolve.onServiceResolved(tv)
+        idleMain()
+        assertEquals("stale resolve from previous session must be ignored", emptySet<String>(), routeIds())
     }
 
     private fun startDiscovery(vararg appIds: String): NsdManager.DiscoveryListener {

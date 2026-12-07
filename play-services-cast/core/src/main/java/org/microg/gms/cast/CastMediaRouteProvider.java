@@ -49,10 +49,12 @@ import java.lang.Thread;
 import java.lang.Runnable;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.HashMap;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Publishes Cast devices found over DNS-SD as media routes.
@@ -78,6 +80,11 @@ public class CastMediaRouteProvider extends MediaRouteProvider {
     private final Map<String, String> serviceCastIds = new HashMap<String, String>();
     // Main thread only. Cast categories of the current discovery request, without duplicates.
     private final Set<String> customCategories = new LinkedHashSet<String>();
+    // Main thread only. Service names found in the current discovery session and not yet lost.
+    private final Set<String> activeServices = new HashSet<String>();
+    // Incremented on the main thread when a discovery session starts or ends; read from NSD callbacks
+    // to tie resolves to the session that requested them.
+    private final AtomicInteger discoverySession = new AtomicInteger(0);
 
     private NsdManager mNsdManager;
     private NsdManager.DiscoveryListener mDiscoveryListener;
@@ -219,6 +226,9 @@ public class CastMediaRouteProvider extends MediaRouteProvider {
 
             @Override
             public void onServiceFound(NsdServiceInfo service) {
+                final int session = discoverySession.get();
+                final String name = service.getServiceName();
+                mainHandler.post(() -> onServiceFoundOnMain(session, name));
                 mNsdManager.resolveService(service, new NsdManager.ResolveListener() {
                     @Override
                     public void onResolveFailed(NsdServiceInfo serviceInfo, int errorCode) {
@@ -230,7 +240,7 @@ public class CastMediaRouteProvider extends MediaRouteProvider {
 
                     @Override
                     public void onServiceResolved(NsdServiceInfo serviceInfo) {
-                        handleServiceResolved(serviceInfo);
+                        handleServiceResolved(session, serviceInfo);
                     }
                 });
             }
@@ -249,19 +259,25 @@ public class CastMediaRouteProvider extends MediaRouteProvider {
             @Override
             public void onStartDiscoveryFailed(String serviceType, int errorCode) {
                 Log.w(TAG, "Cast discovery failed to start. Error code " + errorCode);
-                mainHandler.post(() -> state = State.NOT_DISCOVERING);
+                mainHandler.post(() -> {
+                    discoverySession.incrementAndGet();
+                    activeServices.clear();
+                    state = State.NOT_DISCOVERING;
+                });
             }
 
             @Override
             public void onStopDiscoveryFailed(String serviceType, int errorCode) {
                 Log.w(TAG, "Cast discovery failed to stop. Error code " + errorCode);
-                mainHandler.post(() -> state = State.DISCOVERING);
+                // NsdManager unregisters the listener before reporting onStopDiscoveryFailed, so
+                // treat discovery as stopped and reconcile with discoveryWanted.
+                mainHandler.post(() -> onNsdDiscoveryStopped());
             }
         };
     }
 
     // NsdManager thread: parse the record here and hand only the finished device to the main thread.
-    private void handleServiceResolved(NsdServiceInfo serviceInfo) {
+    private void handleServiceResolved(int session, NsdServiceInfo serviceInfo) {
         final String name = serviceInfo.getServiceName();
         final CastDevice castDevice;
         try {
@@ -272,7 +288,7 @@ public class CastMediaRouteProvider extends MediaRouteProvider {
             return;
         }
         if (castDevice != null) {
-            mainHandler.post(() -> onChromeCastDiscovered(name, castDevice));
+            mainHandler.post(() -> onChromeCastDiscovered(session, name, castDevice));
         }
     }
 
@@ -336,7 +352,17 @@ public class CastMediaRouteProvider extends MediaRouteProvider {
     }
 
     // Main thread.
-    private void onChromeCastDiscovered(String name, CastDevice castDevice) {
+    private void onServiceFoundOnMain(int session, String name) {
+        if (session == this.discoverySession.get() && name != null) {
+            this.activeServices.add(name);
+        }
+    }
+
+    // Main thread.
+    private void onChromeCastDiscovered(int session, String name, CastDevice castDevice) {
+        if (session != this.discoverySession.get() || !this.activeServices.contains(name)) {
+            return;
+        }
         String id = castDevice.getDeviceId();
         if (!this.castDevices.containsKey(id)) {
             this.castDevices.put(id, castDevice);
@@ -348,6 +374,7 @@ public class CastMediaRouteProvider extends MediaRouteProvider {
 
     // Main thread.
     private void onChromeCastLost(String name) {
+        this.activeServices.remove(name);
         String id = this.serviceCastIds.remove(name);
         if (id != null) {
             this.castDevices.remove(id);
@@ -365,6 +392,8 @@ public class CastMediaRouteProvider extends MediaRouteProvider {
 
     // Main thread.
     private void onNsdDiscoveryStopped() {
+        this.discoverySession.incrementAndGet();
+        this.activeServices.clear();
         this.state = State.NOT_DISCOVERING;
         // The request may have come back while discovery was stopping.
         updateDiscovery();
@@ -410,6 +439,8 @@ public class CastMediaRouteProvider extends MediaRouteProvider {
         // Set the state before calling NsdManager: its callbacks are posted back to this thread,
         // so they always run after this method.
         if (this.discoveryWanted && this.state == State.NOT_DISCOVERING) {
+            this.discoverySession.incrementAndGet();
+            this.activeServices.clear();
             this.state = State.DISCOVERY_REQUESTED;
             mNsdManager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, mDiscoveryListener);
         } else if (!this.discoveryWanted && this.state == State.DISCOVERING) {

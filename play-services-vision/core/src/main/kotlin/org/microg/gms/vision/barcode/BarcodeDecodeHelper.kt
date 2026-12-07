@@ -115,24 +115,21 @@ class BarcodeDecodeHelper(formats: List<BarcodeFormat>, multi: Boolean = true) {
 
     internal fun decodeFromBitmap(bitmap: Bitmap, maxPixels: Int): List<Result> {
         // This runs inside the calling app's process (Google Messages in CYCLON-ANDROID-TX): skip
-        // the frame rather than crash the app.
-        val (source, pixels) = try {
+        // the frame rather than crash the app on OOM or concurrent bitmap recycling.
+        return try {
             val pixels = readBitmapPixels(bitmap, maxPixels) ?: return emptyList()
-            RGBLuminanceSource(pixels.width, pixels.height, pixels.argb) to pixels
+            val source = RGBLuminanceSource(pixels.width, pixels.height, pixels.argb)
+            val results = decodeFromSource(source)
+            if (!pixels.isScaled) results else results.map { it.withScaledPoints(pixels.scaleX, pixels.scaleY) }
         } catch (e: OutOfMemoryError) {
-            Log.w(TAG, "Out of memory reading ${bitmap.width}x${bitmap.height} ${bitmap.config} bitmap", e)
-            return emptyList()
-        } catch (e: IllegalStateException) {
-            // Recycled by its owner while we were reading it.
-            Log.w(TAG, "Cannot read pixels of bitmap: $e")
-            return emptyList()
-        } catch (e: IllegalArgumentException) {
-            Log.w(TAG, "Cannot read pixels of bitmap: $e")
-            return emptyList()
+            Log.w(TAG, "Out of memory decoding ${bitmap.width}x${bitmap.height} ${bitmap.config} bitmap", e)
+            emptyList()
+        } catch (e: RuntimeException) {
+            // Covers IllegalStateException/IllegalArgumentException and Canvas's plain
+            // RuntimeException if the owner recycles the bitmap mid-read.
+            Log.w(TAG, "Cannot decode bitmap: $e")
+            emptyList()
         }
-        val results = decodeFromSource(source)
-        if (!pixels.isScaled) return results
-        return results.map { it.withScaledPoints(pixels.scaleX, pixels.scaleY) }
     }
 
     companion object {
