@@ -13,8 +13,8 @@ import com.google.android.gms.common.api.Status
 import com.google.android.gms.phenotype.Configurations
 import com.google.android.gms.phenotype.Flag
 import com.google.android.gms.phenotype.internal.IPhenotypeCallbacks
-import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -79,12 +79,8 @@ class GearheadPhenotypeFlagsTest {
     }
 
     @Test
-    fun gearheadSnapshotPreservesHostApiLevel9AndClearsTtsRequirement() {
+    fun gearheadSnapshotClearsTtsRequirementWithoutPinningHostMaxApiLevel() {
         val binder = PhenotypeServiceImpl(gearheadNamespace).asBinder()
-        val gearheadEntry = "$gearheadNamespace:9".toByteArray()
-        val expectedHostMaxApiBytes =
-            byteArrayOf(0x0A, 0x09) + "DEFAULT:8".toByteArray() +
-                byteArrayOf(0x0A, gearheadEntry.size.toByte()) + gearheadEntry
 
         var snapshot: Configurations? = null
         transactSync(binder, txGetConfigurationSnapshotWithToken) { data ->
@@ -94,8 +90,10 @@ class GearheadPhenotypeFlagsTest {
             data.writeString(null)
         }
         val snapshotFlags = requireNotNull(snapshot).field4.flatMap { it.flags.toList() }.associateBy { it.name }
-        assertEquals(Flag.DATA_TYPE_BYTES, snapshotFlags.getValue("Watevra__host_max_api_level").dataType)
-        assertArrayEquals(expectedHostMaxApiBytes, snapshotFlags.getValue("Watevra__host_max_api_level").bytes)
+        assertFalse(
+            "Watevra__host_max_api_level should not be pinned so Gearhead 18.1+ uses its own built-in default",
+            "Watevra__host_max_api_level" in snapshotFlags,
+        )
         assertEquals(Flag.DATA_TYPE_STRING, snapshotFlags.getValue("LegacyFrx__frx_tts_package").dataType)
         assertEquals("", snapshotFlags.getValue("LegacyFrx__frx_tts_package").string)
 

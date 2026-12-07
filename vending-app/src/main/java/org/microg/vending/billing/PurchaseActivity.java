@@ -102,6 +102,9 @@ public class PurchaseActivity extends Activity {
         if (appPackage != null && openAppInAuroraStore(appPackage)) {
             // Gearhead's CarSetupActivityImpl launches PURCHASE via startActivityForResult and
             // treats RESULT_CANCELED (0) as EVENT_APPLICATION_INSTALLATION_FAILED -> ErrorState.
+            // Returning RESULT_OK keeps SetupFsm waiting on PackageInstaller.SessionCallback until
+            // Aurora finishes installing (trade-off: backing out of Aurora leaves setup waiting
+            // until the user disconnects the car).
             setResult(Activity.RESULT_OK);
             finish();
             return;

@@ -17,12 +17,11 @@ private const val TAG = "PhenotypeUpdateReceiver"
 /**
  * Prompts cached Phenotype clients (Gboard and Android Auto / Gearhead) to refresh their snapshots
  * after a zero-reboot microG update (`MY_PACKAGE_REPLACED`) or post-unlock boot (`BOOT_COMPLETED`,
- * covering direct-boot-aware Gboard and warming Gearhead's `.pb` cache before first car setup).
+ * covering direct-boot-aware Gboard and ensuring Gearhead refreshes cached snapshots after an OTA).
  *
  * `com.google.android.gms` declares `com.google.android.gms.permission.PHENOTYPE_UPDATE_BROADCAST`
  * (matching stock GMS) so Gearhead's static `PhenotypeUpdateBackgroundBroadcastReceiver` accepts
- * the broadcast even when Gearhead is not yet running, refreshing stale cached snapshots on
- * existing devices as well as pre-warming fresh installs.
+ * the broadcast and re-fetches its full snapshot (clearing stale cached flags on existing devices).
  *
  * On `MY_PACKAGE_REPLACED`, sends one immediate broadcast per target plus a single best-effort
  * follow-up after [FOLLOW_UP_DELAY_MS] via `goAsync()` to recover if a target was already running

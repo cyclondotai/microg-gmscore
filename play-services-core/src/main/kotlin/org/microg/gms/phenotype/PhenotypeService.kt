@@ -150,12 +150,12 @@ private val CONFIGURATION_OPTIONS = mapOf(
         Flag("45735699", true, 0),
         Flag("45709528", true, 0),
     ),
-    // Android Auto (Gearhead) — preserve Gearhead 18.1's Car App Library host API levels
-    // (DEFAULT:8 for third-party apps, gearhead:9 for Gearhead's own templated apps) and
-    // clear LegacyFrx__frx_tts_package so FRX does not hard-block when com.google.android.tts
-    // is absent.
+    // Android Auto (Gearhead) — clear LegacyFrx__frx_tts_package so FRX does not hard-block when
+    // com.google.android.tts is absent. Do not pin Watevra__host_max_api_level: Gearhead 18.1+
+    // already defaults to DEFAULT:8 / gearhead:9 built in, and pinning it would cap future
+    // Gearhead releases (and serving a full snapshot without it clears any stale DEFAULT:8 entry
+    // cached by earlier microG builds).
     GEARHEAD_PACKAGE to arrayOf(
-        Flag("Watevra__host_max_api_level", encodeRepeatedString(listOf("DEFAULT:8", "$GEARHEAD_PACKAGE:9")), 0),
         Flag("LegacyFrx__frx_tts_package", "", 0),
     ),
     "com.google.android.apps.translate" to arrayOf(
