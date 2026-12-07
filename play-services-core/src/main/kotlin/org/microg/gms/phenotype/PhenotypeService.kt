@@ -24,6 +24,7 @@ import org.microg.gms.utils.warnOnTransactionIssues
 private const val TAG = "PhenotypeService"
 internal const val GBOARD_PACKAGE = "com.google.android.inputmethod.latin"
 internal const val GBOARD_PHENOTYPE_PACKAGE = "$GBOARD_PACKAGE#$GBOARD_PACKAGE"
+internal const val GEARHEAD_PACKAGE = "com.google.android.projection.gearhead"
 
 class PhenotypeService : BaseService(TAG, GmsService.PHENOTYPE) {
     override fun handleServiceRequest(callback: IGmsCallbacks, request: GetServiceRequest?, service: GmsService?) {
@@ -149,20 +150,13 @@ private val CONFIGURATION_OPTIONS = mapOf(
         Flag("45735699", true, 0),
         Flag("45709528", true, 0),
     ),
-    // Android Auto (Gearhead) — lift Car App Library API max for third-party apps
-    // and clear the FRX Google TTS requirement. Without Watevra__host_max_api_level,
-    // AA falls back to baked-in default "DEFAULT:7, gearhead:8" which blocks Spotify /
-    // YouTube Music (require minCarAppApiLevel=8). Without empty frx_tts_package flags,
-    // FRX hard-blocks first-time car projection when com.google.android.tts is absent.
-    "com.google.android.projection.gearhead" to arrayOf(
-        Flag("Watevra__host_max_api_level", encodeRepeatedString(listOf("DEFAULT:8")), 0),
+    // Android Auto (Gearhead) — preserve Gearhead 18.1's Car App Library host API levels
+    // (DEFAULT:8 for third-party apps, gearhead:9 for Gearhead's own templated apps) and
+    // clear LegacyFrx__frx_tts_package so FRX does not hard-block when com.google.android.tts
+    // is absent.
+    GEARHEAD_PACKAGE to arrayOf(
+        Flag("Watevra__host_max_api_level", encodeRepeatedString(listOf("DEFAULT:8", "$GEARHEAD_PACKAGE:9")), 0),
         Flag("LegacyFrx__frx_tts_package", "", 0),
-        Flag("frx_tts_package", "", 0),
-    ),
-    // Legacy CarSetup Phenotype namespace queried by Android Auto via both PhenotypeService
-    // and content://com.google.android.gms.phenotype/com.google.android.gms.car.
-    "com.google.android.gms.car" to arrayOf(
-        Flag("frx_tts_package", "", 0),
     ),
     "com.google.android.apps.translate" to arrayOf(
         // Enable the RecyclerView language picker and allow languages to be pinned by swiping.
@@ -197,27 +191,8 @@ private val CONFIGURATION_OPTIONS = mapOf(
     ),
 )
 
-fun androidAutoProviderRows(namespace: String?): Map<String, String>? = when (namespace) {
-    "com.google.android.gms.car" -> mapOf("frx_tts_package" to "")
-    "com.google.android.projection.gearhead" -> mapOf(
-        "LegacyFrx__frx_tts_package" to "",
-        "frx_tts_package" to "",
-    )
-    else -> null
-}
-
-private fun androidAutoCommittedFlags(namespace: String?): Array<Flag>? =
-    if (namespace == "com.google.android.projection.gearhead" || namespace == "com.google.android.gms.car") {
-        CONFIGURATION_OPTIONS[namespace]
-    } else {
-        null
-    }
-
 class PhenotypeServiceImpl(val packageName: String?, private val context: Context? = null) : IPhenotypeService.Stub() {
-    private fun localFolsomFlags(namespace: String?): Array<Flag>? =
-        context?.let { FolsomPhenotypeConfiguration.flags(it, namespace) } ?: SwitchFlags.flags(namespace)
-    private fun localCommittedFlags(namespace: String?): Array<Flag>? =
-        localFolsomFlags(namespace) ?: androidAutoCommittedFlags(namespace)
+    private fun localFolsomFlags(namespace: String?): Array<Flag>? = context?.let { FolsomPhenotypeConfiguration.flags(it, namespace) } ?: SwitchFlags.flags(namespace)
     override fun register(callbacks: IPhenotypeCallbacks, packageName: String?, version: Int, p3: Array<out String>?, p4: ByteArray?) {
         Log.d(TAG, "register($packageName, $version, $p3, $p4)")
         callbacks.onRegistered(if (version != 0) Status.SUCCESS else Status.CANCELED)
@@ -258,12 +233,12 @@ class PhenotypeServiceImpl(val packageName: String?, private val context: Contex
 
     override fun getFlag(callbacks: IPhenotypeCallbacks, packageName: String?, name: String?, type: Int) {
         Log.d(TAG, "getFlag($packageName, $name, $type)")
-        callbacks.onFlag(Status.SUCCESS, localCommittedFlags(packageName)?.singleOrNull { it.name == name })
+        callbacks.onFlag(Status.SUCCESS, localFolsomFlags(packageName)?.singleOrNull { it.name == name })
     }
 
     override fun getCommitedConfiguration(callbacks: IPhenotypeCallbacks, packageName: String?) {
         Log.d(TAG, "getCommitedConfiguration($packageName)")
-        val resolvedFlags = localCommittedFlags(packageName)
+        val resolvedFlags = localFolsomFlags(packageName)
         callbacks.onCommittedConfiguration(Status.SUCCESS, if (resolvedFlags == null) configurationsResult() else configurationsResult(arrayOf(Configuration().apply {
             id = 0; flags = resolvedFlags; removeNames = emptyArray()
         })))

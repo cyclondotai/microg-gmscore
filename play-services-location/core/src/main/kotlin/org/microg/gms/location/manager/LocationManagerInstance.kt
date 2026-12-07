@@ -305,15 +305,18 @@ class LocationManagerInstance(
     }
 
     override fun injectLocationWithCallback(mockLocation: Location?, injectionType: Int, callback: IStatusCallback?) {
-        Log.d(TAG, "injectLocationWithCallback by ${getClientIdentity().packageName} (type=$injectionType)")
-        checkHasAnyPermission(LOCATION_HARDWARE)
-        if (mockLocation == null) {
-            runCatching { callback?.onResult(Status(CommonStatusCodes.DEVELOPER_ERROR, "Location must not be null")) }
+        val clientIdentity = getClientIdentity()
+        Log.d(TAG, "injectLocationWithCallback by ${clientIdentity.packageName} (type=$injectionType)")
+        checkCanInjectLocation(clientIdentity)
+        val validationError = validateInjectedLocation(mockLocation, injectionType)
+        if (validationError != null) {
+            runCatching { callback?.onResult(Status(CommonStatusCodes.DEVELOPER_ERROR, validationError)) }
             return
         }
+        val location = mockLocation!!
         lifecycleScope.launchWhenStarted {
             try {
-                locationManager.injectLocation(mockLocation)
+                locationManager.injectLocation(location)
                 callback?.onResult(Status.SUCCESS)
             } catch (e: Exception) {
                 try {
@@ -438,6 +441,19 @@ class LocationManagerInstance(
 
     private fun checkHasAnyLocationPermission() = checkHasAnyPermission(ACCESS_COARSE_LOCATION, ACCESS_FINE_LOCATION)
 
+    private fun checkCanInjectLocation(clientIdentity: ClientIdentity) {
+        if (context.packageManager.checkPermission(LOCATION_HARDWARE, packageName) == PERMISSION_GRANTED) {
+            return
+        }
+        // Match stock GMS (ClientIdentity.j + ClientIdentity.k): Google-signed callers holding location
+        // permission (such as Aurora-installed Gearhead prior to OS promotion) may inject car GPS fixes.
+        if (clientIdentity.isGoogle(context)) {
+            checkHasAnyLocationPermission()
+            return
+        }
+        throw SecurityException("$packageName is not allowed to inject location")
+    }
+
     private fun checkHasAnyPermission(vararg permissions: String) {
         for (permission in permissions) {
             if (context.packageManager.checkPermission(permission, packageName) == PERMISSION_GRANTED) {
@@ -449,4 +465,49 @@ class LocationManagerInstance(
 
     override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean =
         warnOnTransactionIssues(code, reply, flags, TAG) { super.onTransact(code, data, reply, flags) }
+
+    companion object {
+        internal const val INJECTION_TYPE_HARDWARE = 1
+        private const val MAX_INJECTED_ACCURACY_METERS = 1_000_000f
+
+        internal fun validateInjectedLocation(
+            location: Location?,
+            injectionType: Int,
+            nowElapsedRealtimeNanos: Long = SystemClock.elapsedRealtimeNanos(),
+        ): String? {
+            if (injectionType != INJECTION_TYPE_HARDWARE) {
+                return "Unsupported injectionType: $injectionType"
+            }
+            if (location == null) {
+                return "Location must not be null"
+            }
+            if (location.provider == null) {
+                return "Location provider must not be null"
+            }
+            if (!location.latitude.isFinite() || location.latitude < -90.0 || location.latitude > 90.0) {
+                return "Invalid latitude"
+            }
+            if (!location.longitude.isFinite() || location.longitude < -180.0 || location.longitude > 180.0) {
+                return "Invalid longitude"
+            }
+            if (location.latitude == 0.0 && location.longitude == 0.0) {
+                return "Location must not be at (0, 0)"
+            }
+            if (!location.hasAccuracy() || !location.accuracy.isFinite() ||
+                location.accuracy <= 0f || location.accuracy > MAX_INJECTED_ACCURACY_METERS
+            ) {
+                return "Invalid accuracy"
+            }
+            if (location.time < 0L) {
+                return "Invalid timestamp"
+            }
+            if (location.hasSpeed() && (!location.speed.isFinite() || location.speed < 0f)) {
+                return "Invalid speed"
+            }
+            if (location.elapsedRealtimeNanos > nowElapsedRealtimeNanos) {
+                return "Elapsed realtime is in the future"
+            }
+            return null
+        }
+    }
 }

@@ -5,7 +5,7 @@
 
 package org.microg.gms.phenotype
 
-import android.net.Uri
+import android.content.Intent
 import android.os.Binder
 import android.os.IBinder
 import android.os.Parcel
@@ -15,15 +15,17 @@ import com.google.android.gms.phenotype.Flag
 import com.google.android.gms.phenotype.internal.IPhenotypeCallbacks
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLooper
 import org.w3c.dom.Element
 import java.io.File
+import java.util.concurrent.TimeUnit
 import javax.xml.parsers.DocumentBuilderFactory
 
 @RunWith(RobolectricTestRunner::class)
@@ -32,34 +34,20 @@ class GearheadPhenotypeFlagsTest {
     private val serviceDescriptor = "com.google.android.gms.phenotype.internal.IPhenotypeService"
     private val callbacksDescriptor = "com.google.android.gms.phenotype.internal.IPhenotypeCallbacks"
     private val gearheadNamespace = "com.google.android.projection.gearhead"
-    private val carNamespace = "com.google.android.gms.car"
 
     private val txGetConfigurationSnapshotWithToken = IBinder.FIRST_CALL_TRANSACTION + 10 // tx 11
     private val txRegisterSync = IBinder.FIRST_CALL_TRANSACTION + 12 // tx 13
 
-    private fun configurationCallback(expectedCode: Int = 4, read: (Configurations) -> Unit): IPhenotypeCallbacks =
+    private fun configurationCallback(read: (Configurations) -> Unit): IPhenotypeCallbacks =
         IPhenotypeCallbacks.Stub.asInterface(object : Binder() {
             override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
                 data.enforceInterface(callbacksDescriptor)
-                assertEquals(expectedCode, code)
+                assertEquals(4, code)
                 assertEquals(IBinder.FLAG_ONEWAY, flags)
                 assertEquals(1, data.readInt())
                 assertEquals(0, Status.CREATOR.createFromParcel(data).statusCode)
                 assertEquals(1, data.readInt())
                 read(Configurations.CREATOR.createFromParcel(data))
-                assertEquals(0, data.dataAvail())
-                return true
-            }
-        })
-
-    private fun flagCallback(read: (Flag?) -> Unit): IPhenotypeCallbacks =
-        IPhenotypeCallbacks.Stub.asInterface(object : Binder() {
-            override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
-                data.enforceInterface(callbacksDescriptor)
-                assertEquals(9, code)
-                assertEquals(1, data.readInt())
-                assertEquals(0, Status.CREATOR.createFromParcel(data).statusCode)
-                read(if (data.readInt() != 0) Flag.CREATOR.createFromParcel(data) else null)
                 assertEquals(0, data.dataAvail())
                 return true
             }
@@ -81,22 +69,22 @@ class GearheadPhenotypeFlagsTest {
         }
     }
 
-    private fun providerRows(namespace: String): Map<String, String> {
-        val provider = Robolectric.buildContentProvider(ConfigurationProvider::class.java).create().get()
-        val uri = Uri.parse("content://com.google.android.gms.phenotype/$namespace")
-        val cursor = requireNotNull(provider.query(uri, null, null, null, null))
-        return cursor.use {
-            buildMap {
-                while (it.moveToNext()) {
-                    put(it.getString(0), it.getString(1))
-                }
-            }
-        }
+    private fun parseManifest(): org.w3c.dom.Document {
+        val manifestFile = listOf(
+            File("src/main/AndroidManifest.xml"),
+            File("play-services-core/src/main/AndroidManifest.xml"),
+        ).first { it.isFile }
+        return DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+            .newDocumentBuilder().parse(manifestFile)
     }
 
     @Test
-    fun gearheadSnapshotAndRegisterSyncIncludeCarAppApiLevelAndEmptyTtsRequirement() {
+    fun gearheadSnapshotPreservesHostApiLevel9AndClearsTtsRequirement() {
         val binder = PhenotypeServiceImpl(gearheadNamespace).asBinder()
+        val gearheadEntry = "$gearheadNamespace:9".toByteArray()
+        val expectedHostMaxApiBytes =
+            byteArrayOf(0x0A, 0x09) + "DEFAULT:8".toByteArray() +
+                byteArrayOf(0x0A, gearheadEntry.size.toByte()) + gearheadEntry
 
         var snapshot: Configurations? = null
         transactSync(binder, txGetConfigurationSnapshotWithToken) { data ->
@@ -107,14 +95,9 @@ class GearheadPhenotypeFlagsTest {
         }
         val snapshotFlags = requireNotNull(snapshot).field4.flatMap { it.flags.toList() }.associateBy { it.name }
         assertEquals(Flag.DATA_TYPE_BYTES, snapshotFlags.getValue("Watevra__host_max_api_level").dataType)
-        assertArrayEquals(
-            byteArrayOf(0x0A, 0x09) + "DEFAULT:8".toByteArray(),
-            snapshotFlags.getValue("Watevra__host_max_api_level").bytes,
-        )
+        assertArrayEquals(expectedHostMaxApiBytes, snapshotFlags.getValue("Watevra__host_max_api_level").bytes)
         assertEquals(Flag.DATA_TYPE_STRING, snapshotFlags.getValue("LegacyFrx__frx_tts_package").dataType)
         assertEquals("", snapshotFlags.getValue("LegacyFrx__frx_tts_package").string)
-        assertEquals(Flag.DATA_TYPE_STRING, snapshotFlags.getValue("frx_tts_package").dataType)
-        assertEquals("", snapshotFlags.getValue("frx_tts_package").string)
 
         var registerSync: Configurations? = null
         transactSync(binder, txRegisterSync) { data ->
@@ -128,48 +111,56 @@ class GearheadPhenotypeFlagsTest {
         }
         val syncFlags = requireNotNull(registerSync).field4.flatMap { it.flags.toList() }.associateBy { it.name }
         assertEquals("", syncFlags.getValue("LegacyFrx__frx_tts_package").string)
-        assertEquals("", syncFlags.getValue("frx_tts_package").string)
     }
 
     @Test
-    fun legacyCarNamespaceExposesEmptyTtsRequirementViaServiceAndContentProvider() {
-        val service = PhenotypeServiceImpl(gearheadNamespace)
+    fun phenotypeUpdateReceiverNotifiesGearheadOnBootAndMicroGUpgrade() {
+        val app = RuntimeEnvironment.getApplication()
+        val shadowApp = shadowOf(app)
 
-        var committed: Configurations? = null
-        service.getCommitedConfiguration(configurationCallback(expectedCode = 10) { committed = it }, carNamespace)
-        val committedFlags = requireNotNull(committed).field4.flatMap { it.flags.toList() }.associateBy { it.name }
-        assertEquals("", committedFlags.getValue("frx_tts_package").string)
+        shadowApp.clearBroadcastIntents()
+        PhenotypeUpdateReceiver().onReceive(app, Intent(Intent.ACTION_BOOT_COMPLETED))
+        ShadowLooper.idleMainLooper(10, TimeUnit.SECONDS)
+        val bootUpdates = shadowApp.broadcastIntents.filter {
+            it.action == PhenotypeUpdateReceiver.ACTION_PHENOTYPE_UPDATE && it.`package` == gearheadNamespace
+        }
+        assertEquals(1, bootUpdates.size)
+        assertEquals(gearheadNamespace, bootUpdates[0].getStringExtra(PhenotypeUpdateReceiver.EXTRA_PACKAGE_NAME))
+        assertTrue(bootUpdates[0].getBooleanExtra(PhenotypeUpdateReceiver.EXTRA_URGENT, false))
 
-        var singleFlag: Flag? = null
-        service.getFlag(flagCallback { singleFlag = it }, carNamespace, "frx_tts_package", 0)
-        assertNotNull(singleFlag)
-        assertEquals(Flag.DATA_TYPE_STRING, singleFlag!!.dataType)
-        assertEquals("", singleFlag!!.string)
-
-        assertEquals(mapOf("frx_tts_package" to ""), providerRows(carNamespace))
+        shadowApp.clearBroadcastIntents()
+        PhenotypeUpdateReceiver().onReceive(app, Intent(Intent.ACTION_MY_PACKAGE_REPLACED))
+        ShadowLooper.idleMainLooper()
         assertEquals(
-            mapOf("LegacyFrx__frx_tts_package" to "", "frx_tts_package" to ""),
-            providerRows(gearheadNamespace),
+            1,
+            shadowApp.broadcastIntents.count {
+                it.action == PhenotypeUpdateReceiver.ACTION_PHENOTYPE_UPDATE && it.`package` == gearheadNamespace
+            },
+        )
+        ShadowLooper.idleMainLooper(1_500, TimeUnit.MILLISECONDS)
+        assertEquals(
+            2,
+            shadowApp.broadcastIntents.count {
+                it.action == PhenotypeUpdateReceiver.ACTION_PHENOTYPE_UPDATE && it.`package` == gearheadNamespace
+            },
         )
     }
 
     @Test
-    fun carSpeedPermissionIsDeclaredNormalInManifest() {
-        val manifestFile = listOf(
-            File("src/main/AndroidManifest.xml"),
-            File("play-services-core/src/main/AndroidManifest.xml"),
-        ).first { it.isFile }
-        val doc = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
-            .newDocumentBuilder().parse(manifestFile)
-        val permissions = doc.getElementsByTagName("permission")
-        var protectionLevel: String? = null
-        for (i in 0 until permissions.length) {
-            val element = permissions.item(i) as Element
-            if (element.getAttributeNS("http://schemas.android.com/apk/res/android", "name") == "com.google.android.gms.permission.CAR_SPEED") {
-                protectionLevel = element.getAttributeNS("http://schemas.android.com/apk/res/android", "protectionLevel")
-                break
-            }
+    fun manifestDeclaresCarSpeedNormalAndPhenotypeUpdateBroadcastSignature() {
+        val androidNs = "http://schemas.android.com/apk/res/android"
+        val doc = parseManifest()
+        val permissions = mutableMapOf<String, String>()
+        val nodes = doc.getElementsByTagName("permission")
+        for (i in 0 until nodes.length) {
+            val el = nodes.item(i) as Element
+            permissions[el.getAttributeNS(androidNs, "name")] = el.getAttributeNS(androidNs, "protectionLevel")
         }
-        assertEquals("normal", protectionLevel)
+        assertEquals("normal", permissions["com.google.android.gms.permission.CAR_SPEED"])
+        assertEquals("signature", permissions["com.google.android.gms.permission.PHENOTYPE_UPDATE_BROADCAST"])
+
+        val usesNodes = doc.getElementsByTagName("uses-permission")
+        val uses = (0 until usesNodes.length).map { (usesNodes.item(it) as Element).getAttributeNS(androidNs, "name") }.toSet()
+        assertTrue("com.google.android.gms.permission.PHENOTYPE_UPDATE_BROADCAST" in uses)
     }
 }

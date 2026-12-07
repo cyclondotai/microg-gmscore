@@ -225,7 +225,7 @@ class GboardPhenotypeFlagsTest {
             )
             ShadowLooper.idleMainLooper()
 
-            val updatesNow = shadowApp.broadcastIntents.filter { it.action == updateAction }
+            val updatesNow = shadowApp.broadcastIntents.filter { it.action == updateAction && it.`package` == gboardPackage }
             assertEquals("Expected immediate broadcast", 1, updatesNow.size)
             assertValidUpdateIntent(updatesNow[0])
             assertFalse("Expected goAsync() to hold PendingResult before follow-up", orderedComplete)
@@ -234,12 +234,12 @@ class GboardPhenotypeFlagsTest {
             assertEquals(
                 "Follow-up must not fire before 1500 ms",
                 1,
-                shadowApp.broadcastIntents.count { it.action == updateAction },
+                shadowApp.broadcastIntents.count { it.action == updateAction && it.`package` == gboardPackage },
             )
             assertFalse("PendingResult must still be open at 1499 ms", orderedComplete)
 
             ShadowLooper.idleMainLooper(1, TimeUnit.MILLISECONDS)
-            val updatesAfter = shadowApp.broadcastIntents.filter { it.action == updateAction }
+            val updatesAfter = shadowApp.broadcastIntents.filter { it.action == updateAction && it.`package` == gboardPackage }
             assertEquals("Expected one follow-up broadcast at 1500 ms", 2, updatesAfter.size)
             assertValidUpdateIntent(updatesAfter[1])
             assertTrue("Expected PendingResult.finish() after follow-up", orderedComplete)
@@ -248,7 +248,7 @@ class GboardPhenotypeFlagsTest {
             assertEquals(
                 "Expected no extra broadcasts after follow-up",
                 2,
-                shadowApp.broadcastIntents.count { it.action == updateAction },
+                shadowApp.broadcastIntents.count { it.action == updateAction && it.`package` == gboardPackage },
             )
         } finally {
             app.unregisterReceiver(receiver)
@@ -279,7 +279,7 @@ class GboardPhenotypeFlagsTest {
             )
             ShadowLooper.idleMainLooper()
 
-            val updates = shadowApp.broadcastIntents.filter { it.action == updateAction }
+            val updates = shadowApp.broadcastIntents.filter { it.action == updateAction && it.`package` == gboardPackage }
             assertEquals("Expected one immediate broadcast on boot", 1, updates.size)
             assertValidUpdateIntent(updates[0])
             assertTrue("BOOT_COMPLETED must not hold ordered broadcast with goAsync()", orderedComplete)
@@ -288,7 +288,7 @@ class GboardPhenotypeFlagsTest {
             assertEquals(
                 "Expected no follow-up broadcast on BOOT_COMPLETED",
                 1,
-                shadowApp.broadcastIntents.count { it.action == updateAction },
+                shadowApp.broadcastIntents.count { it.action == updateAction && it.`package` == gboardPackage },
             )
         } finally {
             app.unregisterReceiver(receiver)

@@ -34,6 +34,8 @@ import java.util.regex.Pattern;
 public class PurchaseActivity extends Activity {
     private static final String TAG = "PurchaseActivity";
     static final String AURORA_STORE_PACKAGE = "com.aurora.store";
+    private static final int BACKEND_APPS = 3;
+    private static final int DOCUMENT_TYPE_ANDROID_APP = 1;
     private static final Pattern ANDROID_PACKAGE_PATTERN =
             Pattern.compile("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+$");
 
@@ -41,6 +43,12 @@ public class PurchaseActivity extends Activity {
     @Nullable
     static String extractAppInstallPackageName(@Nullable Intent intent) {
         if (intent == null) {
+            return null;
+        }
+        if (intent.hasExtra("backend") && intent.getIntExtra("backend", -1) != BACKEND_APPS) {
+            return null;
+        }
+        if (intent.hasExtra("document_type") && intent.getIntExtra("document_type", -1) != DOCUMENT_TYPE_ANDROID_APP) {
             return null;
         }
         String docId = intent.getStringExtra("full_docid");
@@ -57,7 +65,7 @@ public class PurchaseActivity extends Activity {
         return ANDROID_PACKAGE_PATTERN.matcher(docId).matches() ? docId : null;
     }
 
-    private boolean openAppInStore(String packageName) {
+    private boolean openAppInAuroraStore(String packageName) {
         Uri marketUri = Uri.parse("market://details?id=" + Uri.encode(packageName));
         Intent auroraIntent = new Intent(Intent.ACTION_VIEW, marketUri);
         auroraIntent.setPackage(AURORA_STORE_PACKAGE);
@@ -69,6 +77,11 @@ public class PurchaseActivity extends Activity {
                 Log.w(TAG, "Failed opening Aurora Store for " + packageName, e);
             }
         }
+        return false;
+    }
+
+    private boolean openAppInMarketRedirect(String packageName) {
+        Uri marketUri = Uri.parse("market://details?id=" + Uri.encode(packageName));
         Intent redirectIntent = new Intent(this, MarketIntentRedirect.class);
         redirectIntent.setAction(Intent.ACTION_VIEW);
         redirectIntent.setData(marketUri);
@@ -86,7 +99,10 @@ public class PurchaseActivity extends Activity {
         super.onCreate(savedInstanceState);
         Intent incoming = getIntent();
         String appPackage = extractAppInstallPackageName(incoming);
-        if (appPackage != null && openAppInStore(appPackage)) {
+        if (appPackage != null && openAppInAuroraStore(appPackage)) {
+            // Gearhead's CarSetupActivityImpl launches PURCHASE via startActivityForResult and
+            // treats RESULT_CANCELED (0) as EVENT_APPLICATION_INSTALLATION_FAILED -> ErrorState.
+            setResult(Activity.RESULT_OK);
             finish();
             return;
         }
@@ -94,6 +110,13 @@ public class PurchaseActivity extends Activity {
         AccountManager accountManager = AccountManager.get(this);
         Account[] accounts = accountManager.getAccountsByType(AuthConstants.DEFAULT_ACCOUNT_TYPE);
         String referralUrl = incoming != null ? incoming.getStringExtra("referral_url") : null;
+        if (appPackage != null && (TextUtils.isEmpty(referralUrl) || accounts.length == 0)) {
+            if (openAppInMarketRedirect(appPackage)) {
+                // Keep default RESULT_CANCELED when Aurora is absent and fallback opens a browser.
+                finish();
+                return;
+            }
+        }
         if (!TextUtils.isEmpty(referralUrl) && accounts.length > 0) {
             Account currAccount = null;
             for (Account account : accounts) {

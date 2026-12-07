@@ -7,11 +7,10 @@ package org.microg.gms.location.manager
 
 import android.Manifest
 import android.content.pm.PackageInfo
-import android.content.pm.PackageManager
+import android.content.pm.Signature
 import android.location.Location
 import android.location.LocationManager.GPS_PROVIDER
 import android.os.Binder
-import android.os.Looper
 import android.os.SystemClock
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -26,11 +25,13 @@ import com.google.android.gms.location.LocationAvailability
 import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationResult
 import com.google.android.gms.location.Priority
+import com.google.android.gms.location.internal.IGoogleLocationManagerService
 import com.google.android.gms.location.internal.ILocationStatusCallback
 import com.google.android.gms.location.internal.LocationReceiver
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -58,11 +59,19 @@ class InjectLocationTest {
         override val lifecycle: Lifecycle get() = registry
     }
 
-    private fun installPackageWithPermissions(pkg: String, vararg perms: String) {
+    private fun installPackageWithPermissions(
+        pkg: String,
+        vararg perms: String,
+        signature: Signature? = null,
+    ) {
         val info = PackageInfo().apply {
             packageName = pkg
             requestedPermissions = perms
             requestedPermissionsFlags = IntArray(perms.size) { PackageInfo.REQUESTED_PERMISSION_GRANTED }
+            if (signature != null) {
+                @Suppress("DEPRECATION")
+                signatures = arrayOf(signature)
+            }
         }
         shadowOf(context.packageManager).installPackage(info)
     }
@@ -103,7 +112,13 @@ class InjectLocationTest {
     }
 
     @Test
-    fun advertisesInjectLocationWithCallbackFeature() {
+    fun pinsWireTransactionCodesAndFeatureToMatchStockGmsAndGearhead() {
+        val stubClass = IGoogleLocationManagerService.Stub::class.java
+        val txInject = stubClass.getDeclaredField("TRANSACTION_injectLocation").apply { isAccessible = true }.getInt(null)
+        val txInjectWithCallback =
+            stubClass.getDeclaredField("TRANSACTION_injectLocationWithCallback").apply { isAccessible = true }.getInt(null)
+        assertEquals(26, txInject)
+        assertEquals(86, txInjectWithCallback)
         assertTrue(
             "Expected inject_location_with_callback feature to be advertised",
             FEATURES.any { it.name == "inject_location_with_callback" && it.version >= 1L },
@@ -111,34 +126,143 @@ class InjectLocationTest {
     }
 
     @Test
-    fun rejectsCallerWithoutLocationHardwarePermission() {
-        val instance = LocationManagerInstance(context, locationManager, "com.example.unprivileged", owner.lifecycle)
-        val loc = Location(GPS_PROVIDER).apply {
-            latitude = 37.422
-            longitude = -122.084
-            accuracy = 5f
-        }
+    fun allowsSignedCallerWithLocationPermissionEvenWithoutLocationHardware() {
+        val trustedCert = Signature(ByteArray(32) { it.toByte() })
+        installPackageWithPermissions("android", signature = trustedCert)
+        installPackageWithPermissions(
+            "com.google.android.projection.gearhead.unpromoted",
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            signature = trustedCert,
+        )
+        installPackageWithPermissions(
+            "com.google.android.projection.gearhead.noloc",
+            signature = trustedCert,
+        )
+
+        val unpromoted = LocationManagerInstance(
+            context,
+            locationManager,
+            "com.google.android.projection.gearhead.unpromoted",
+            owner.lifecycle,
+        )
+        var status: Status? = null
+        unpromoted.injectLocationWithCallback(
+            Location("Car-GPS").apply {
+                latitude = 37.422
+                longitude = -122.084
+                accuracy = 5f
+            },
+            1,
+            object : IStatusCallback.Stub() {
+                override fun onResult(s: Status?) {
+                    status = s
+                }
+            },
+        )
+        ShadowLooper.idleMainLooper()
+        assertEquals(CommonStatusCodes.SUCCESS, status?.statusCode)
+
+        val noLocation = LocationManagerInstance(
+            context,
+            locationManager,
+            "com.google.android.projection.gearhead.noloc",
+            owner.lifecycle,
+        )
         try {
-            instance.injectLocationWithCallback(loc, 0, object : IStatusCallback.Stub() {
-                override fun onResult(status: Status?) = Unit
-            })
-            fail("Expected SecurityException for caller lacking LOCATION_HARDWARE")
+            noLocation.injectLocationWithCallback(
+                Location("Car-GPS").apply {
+                    latitude = 37.422
+                    longitude = -122.084
+                    accuracy = 5f
+                },
+                1,
+                object : IStatusCallback.Stub() {
+                    override fun onResult(s: Status?) = Unit
+                },
+            )
+            fail("Expected SecurityException when caller lacks both LOCATION_HARDWARE and location permissions")
         } catch (_: SecurityException) {
             // Expected
         }
     }
 
     @Test
-    fun nullLocationReturnsDeveloperError() {
+    fun rejectsUnprivilegedNonGoogleCallerWithoutLocationHardware() {
+        val instance = LocationManagerInstance(context, locationManager, "com.example.unprivileged", owner.lifecycle)
+        val loc = Location("Car-GPS").apply {
+            latitude = 37.422
+            longitude = -122.084
+            accuracy = 5f
+        }
+        try {
+            instance.injectLocationWithCallback(loc, 1, object : IStatusCallback.Stub() {
+                override fun onResult(status: Status?) = Unit
+            })
+            fail("Expected SecurityException for non-Google caller lacking LOCATION_HARDWARE")
+        } catch (_: SecurityException) {
+            // Expected
+        }
+    }
+
+    @Test
+    fun rejectsNullNullIslandBadAccuracyFutureTimestampAndUnsupportedInjectionType() {
         val instance = LocationManagerInstance(context, locationManager, gearheadPackage, owner.lifecycle)
-        var captured: Status? = null
-        instance.injectLocationWithCallback(null, 0, object : IStatusCallback.Stub() {
-            override fun onResult(status: Status?) {
-                captured = status
-            }
+
+        fun callAndExpectDeveloperError(loc: Location?, type: Int = 1) {
+            var captured: Status? = null
+            instance.injectLocationWithCallback(loc, type, object : IStatusCallback.Stub() {
+                override fun onResult(status: Status?) {
+                    captured = status
+                }
+            })
+            assertNotNull("Expected status callback for loc=$loc type=$type", captured)
+            assertEquals("Expected DEVELOPER_ERROR for loc=$loc type=$type", CommonStatusCodes.DEVELOPER_ERROR, captured!!.statusCode)
+        }
+
+        // Null location
+        callAndExpectDeveloperError(null, 1)
+        // Unsupported injectionType (stock only accepts 1)
+        callAndExpectDeveloperError(Location("Car-GPS").apply {
+            latitude = 37.422; longitude = -122.084; accuracy = 5f
+        }, 0)
+        // Null Island (0, 0) — reachable when a head unit sends CarSensorEvent without lat/lon bits
+        callAndExpectDeveloperError(Location("Car-GPS").apply {
+            latitude = 0.0; longitude = 0.0; accuracy = 5.67f
         })
-        assertNotNull(captured)
-        assertEquals(CommonStatusCodes.DEVELOPER_ERROR, captured!!.statusCode)
+        // Out-of-range coordinates
+        callAndExpectDeveloperError(Location("Car-GPS").apply {
+            latitude = 95.0; longitude = -122.0; accuracy = 5f
+        })
+        // Missing accuracy
+        callAndExpectDeveloperError(Location("Car-GPS").apply {
+            latitude = 37.422; longitude = -122.084
+        })
+        // Negative speed
+        callAndExpectDeveloperError(Location("Car-GPS").apply {
+            latitude = 37.422; longitude = -122.084; accuracy = 5f; speed = -1f
+        })
+        // Future elapsedRealtimeNanos
+        callAndExpectDeveloperError(Location("Car-GPS").apply {
+            latitude = 37.422; longitude = -122.084; accuracy = 5f
+            elapsedRealtimeNanos = SystemClock.elapsedRealtimeNanos() + TimeUnit.SECONDS.toNanos(60)
+        })
+
+        // None of the rejected fixes should have polluted LastLocationCapsule.
+        val navClient = LocationManagerInstance(context, locationManager, navPackage, owner.lifecycle)
+        var lastLocation: Location? = null
+        navClient.getLastLocationWithReceiver(
+            LastLocationRequest.Builder()
+                .setMaxUpdateAgeMillis(TimeUnit.MINUTES.toMillis(5))
+                .setGranularity(Granularity.GRANULARITY_FINE)
+                .build(),
+            LocationReceiver(object : ILocationStatusCallback.Stub() {
+                override fun onLocationStatus(status: Status, location: Location?) {
+                    if (status.isSuccess) lastLocation = location
+                }
+            }),
+        )
+        ShadowLooper.idleMainLooper()
+        assertNull(lastLocation)
     }
 
     @Test
@@ -173,10 +297,10 @@ class InjectLocationTest {
         ShadowLooper.idleMainLooper()
         assertEquals(CommonStatusCodes.SUCCESS, registerStatus?.statusCode)
 
-        val injected = Location(GPS_PROVIDER).apply {
+        val injected = Location("Car-GPS").apply {
             latitude = 37.7749
             longitude = -122.4194
-            accuracy = 3.5f
+            accuracy = 5.67f
             speed = 22.0f
             bearing = 180.0f
             time = System.currentTimeMillis()
@@ -225,7 +349,7 @@ class InjectLocationTest {
             time = 0L
             elapsedRealtimeNanos = 0L
         }
-        gearhead.injectLocation(bareLocation, 0)
+        gearhead.injectLocation(bareLocation, 1)
         ShadowLooper.idleMainLooper()
 
         var lastLocation: Location? = null
