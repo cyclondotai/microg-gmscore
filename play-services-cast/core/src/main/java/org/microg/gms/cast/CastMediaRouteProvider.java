@@ -25,6 +25,7 @@ import android.net.nsd.NsdServiceInfo;
 import android.os.Bundle;
 import android.os.AsyncTask;
 import android.os.Handler;
+import android.text.TextUtils;
 import android.util.Log;
 
 import androidx.mediarouter.media.MediaControlIntent;
@@ -32,6 +33,7 @@ import androidx.mediarouter.media.MediaRouteDescriptor;
 import androidx.mediarouter.media.MediaRouteDiscoveryRequest;
 import androidx.mediarouter.media.MediaRouteProvider;
 import androidx.mediarouter.media.MediaRouteProviderDescriptor;
+import androidx.mediarouter.media.MediaRouteSelector;
 import androidx.mediarouter.media.MediaRouter;
 
 import com.google.android.gms.common.images.WebImage;
@@ -43,24 +45,42 @@ import java.net.InetSocketAddress;
 import java.net.Inet4Address;
 import java.net.UnknownHostException;
 import java.io.IOException;
-import java.io.UnsupportedEncodingException;
 import java.lang.Thread;
 import java.lang.Runnable;
-import java.util.List;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.HashMap;
+import java.util.Set;
 
+/**
+ * Publishes Cast devices found over DNS-SD as media routes.
+ * <p>
+ * Threading: {@link NsdManager} delivers {@link NsdManager.DiscoveryListener} and
+ * {@link NsdManager.ResolveListener} callbacks on its own background thread, while
+ * {@link MediaRouteProvider} callbacks and {@link #setDescriptor} run on the main thread.
+ * All mutable state below is confined to the main thread: the NSD callbacks only parse their
+ * arguments into immutable values and hand them to {@link #mainHandler}. Never read or write
+ * these fields from an NSD callback directly.
+ */
 public class CastMediaRouteProvider extends MediaRouteProvider {
     private static final String TAG = CastMediaRouteProvider.class.getSimpleName();
 
-    private Map<String, CastDevice> castDevices = new HashMap<String, CastDevice>();
-    private Map<String, String> serviceCastIds = new HashMap<String, String>();
+    static final String SERVICE_TYPE = "_googlecast._tcp.";
+
+    /** Posts NSD results onto the main thread, which owns all fields below. */
+    private final Handler mainHandler;
+
+    // Main thread only.
+    private final Map<String, CastDevice> castDevices = new HashMap<String, CastDevice>();
+    // Main thread only. Service name -> cast device id, so a lost service can drop its device.
+    private final Map<String, String> serviceCastIds = new HashMap<String, String>();
+    // Main thread only. Cast categories of the current discovery request, without duplicates.
+    private final Set<String> customCategories = new LinkedHashSet<String>();
 
     private NsdManager mNsdManager;
     private NsdManager.DiscoveryListener mDiscoveryListener;
-
-    private List<String> customCategories = new ArrayList<String>();
 
     private enum State {
         NOT_DISCOVERING,
@@ -68,7 +88,10 @@ public class CastMediaRouteProvider extends MediaRouteProvider {
         DISCOVERING,
         DISCOVERY_STOP_REQUESTED,
     }
+    // Main thread only.
     private State state = State.NOT_DISCOVERING;
+    // Main thread only. Whether the current discovery request asks for an active scan.
+    private boolean discoveryWanted = false;
 
     private static final ArrayList<IntentFilter> BASE_CONTROL_FILTERS = new ArrayList<IntentFilter>();
     static {
@@ -177,6 +200,7 @@ public class CastMediaRouteProvider extends MediaRouteProvider {
     @SuppressLint("NewApi")
     public CastMediaRouteProvider(Context context) {
         super(context);
+        mainHandler = new Handler(context.getMainLooper());
 
         if (android.os.Build.VERSION.SDK_INT < 16) {
             Log.i(TAG, "Cast discovery disabled. Android SDK version 16 or higher required.");
@@ -185,11 +209,12 @@ public class CastMediaRouteProvider extends MediaRouteProvider {
 
         mNsdManager = (NsdManager)context.getApplicationContext().getSystemService(Context.NSD_SERVICE);
 
+        // NsdManager thread: every callback below only posts to mainHandler.
         mDiscoveryListener = new NsdManager.DiscoveryListener() {
 
             @Override
             public void onDiscoveryStarted(String regType) {
-                CastMediaRouteProvider.this.state = State.DISCOVERING;
+                mainHandler.post(() -> onNsdDiscoveryStarted());
             }
 
             @Override
@@ -205,77 +230,144 @@ public class CastMediaRouteProvider extends MediaRouteProvider {
 
                     @Override
                     public void onServiceResolved(NsdServiceInfo serviceInfo) {
-                        String name = serviceInfo.getServiceName();
-                        InetAddress host = serviceInfo.getHost();
-                        int port = serviceInfo.getPort();
-                        Map<String, byte[]> attributes = serviceInfo.getAttributes();
-                        if (attributes == null) {
-                            Log.e(TAG, "Error getting service attributes from DNS-SD response");
-                            return;
-                        }
-                        try {
-                            String id = new String(attributes.get("id"), "UTF-8");
-                            String deviceVersion = new String(attributes.get("ve"), "UTF-8");
-                            String friendlyName = new String(attributes.get("fn"), "UTF-8");
-                            String modelName = new String(attributes.get("md"), "UTF-8");
-                            String iconPath = new String(attributes.get("ic"), "UTF-8");
-                            int status = Integer.parseInt(new String(attributes.get("st"), "UTF-8"));
-
-                            onChromeCastDiscovered(id, name, host, port, deviceVersion, friendlyName, modelName, iconPath, status);
-                        } catch (UnsupportedEncodingException | NullPointerException ex) {
-                            Log.e(TAG, "Error getting cast details from DNS-SD response", ex);
-                            return;
-                        }
+                        handleServiceResolved(serviceInfo);
                     }
                 });
             }
 
             @Override
             public void onServiceLost(NsdServiceInfo serviceInfo) {
-                String name = serviceInfo.getServiceName();
-                onChromeCastLost(name);
+                final String name = serviceInfo.getServiceName();
+                mainHandler.post(() -> onChromeCastLost(name));
             }
 
             @Override
             public void onDiscoveryStopped(String serviceType) {
-                CastMediaRouteProvider.this.state = State.NOT_DISCOVERING;
+                mainHandler.post(() -> onNsdDiscoveryStopped());
             }
 
             @Override
             public void onStartDiscoveryFailed(String serviceType, int errorCode) {
-                CastMediaRouteProvider.this.state = State.NOT_DISCOVERING;
+                Log.w(TAG, "Cast discovery failed to start. Error code " + errorCode);
+                mainHandler.post(() -> state = State.NOT_DISCOVERING);
             }
 
             @Override
             public void onStopDiscoveryFailed(String serviceType, int errorCode) {
-                CastMediaRouteProvider.this.state = State.DISCOVERING;
+                Log.w(TAG, "Cast discovery failed to stop. Error code " + errorCode);
+                mainHandler.post(() -> state = State.DISCOVERING);
             }
         };
     }
 
-    private void onChromeCastDiscovered(
-            String id, String name, InetAddress host, int port, String
-            deviceVersion, String friendlyName, String modelName, String
-            iconPath, int status) {
-        if (!this.castDevices.containsKey(id)) {
-            // TODO: Capabilities
-            int capabilities = CastDevice.CAPABILITY_VIDEO_OUT | CastDevice.CAPABILITY_AUDIO_OUT;
+    // NsdManager thread: parse the record here and hand only the finished device to the main thread.
+    private void handleServiceResolved(NsdServiceInfo serviceInfo) {
+        final String name = serviceInfo.getServiceName();
+        final CastDevice castDevice;
+        try {
+            castDevice = parseCastDevice(serviceInfo);
+        } catch (RuntimeException ex) {
+            // Anything thrown out of an NsdManager callback takes down the whole process.
+            Log.e(TAG, "Error getting cast details from DNS-SD response", ex);
+            return;
+        }
+        if (castDevice != null) {
+            mainHandler.post(() -> onChromeCastDiscovered(name, castDevice));
+        }
+    }
 
-            CastDevice castDevice = new CastDevice(id, name, host, port, deviceVersion, friendlyName, modelName, iconPath, status, capabilities);
+    /**
+     * Builds the device a resolved DNS-SD record describes, or returns null when the record has no
+     * id or no address. Optional TXT records that are missing or malformed fall back to defaults
+     * instead of dropping the device.
+     */
+    static CastDevice parseCastDevice(NsdServiceInfo serviceInfo) {
+        String name = serviceInfo.getServiceName();
+        Map<String, byte[]> attributes = serviceInfo.getAttributes();
+        if (attributes == null) {
+            Log.e(TAG, "Error getting service attributes from DNS-SD response");
+            return null;
+        }
+        String id = txtRecord(attributes, "id");
+        if (TextUtils.isEmpty(id)) {
+            Log.w(TAG, "Ignoring cast service " + name + " without an id record");
+            return null;
+        }
+        InetAddress host = serviceInfo.getHost();
+        if (host == null) {
+            Log.w(TAG, "Ignoring cast service " + name + " without a host address");
+            return null;
+        }
+        String friendlyName = txtRecord(attributes, "fn");
+        if (TextUtils.isEmpty(friendlyName)) {
+            friendlyName = name;
+        }
+        String deviceVersion = orEmpty(txtRecord(attributes, "ve"));
+        String modelName = orEmpty(txtRecord(attributes, "md"));
+        String iconPath = orEmpty(txtRecord(attributes, "ic"));
+        int status = parseStatus(txtRecord(attributes, "st"));
+
+        // TODO: Capabilities
+        int capabilities = CastDevice.CAPABILITY_VIDEO_OUT | CastDevice.CAPABILITY_AUDIO_OUT;
+        return new CastDevice(id, name, host, serviceInfo.getPort(), deviceVersion, friendlyName, modelName, iconPath, status, capabilities);
+    }
+
+    /** The "st" record is a decimal status; a missing or malformed one counts as 0 (idle). */
+    static int parseStatus(String value) {
+        if (value == null) {
+            return 0;
+        }
+        try {
+            return Integer.parseInt(value.trim());
+        } catch (NumberFormatException ex) {
+            Log.w(TAG, "Ignoring malformed cast status record \"" + value + "\"");
+            return 0;
+        }
+    }
+
+    private static String txtRecord(Map<String, byte[]> attributes, String key) {
+        // A key without "=" has a null value.
+        byte[] value = attributes.get(key);
+        return value == null ? null : new String(value, StandardCharsets.UTF_8);
+    }
+
+    private static String orEmpty(String value) {
+        return value == null ? "" : value;
+    }
+
+    // Main thread.
+    private void onChromeCastDiscovered(String name, CastDevice castDevice) {
+        String id = castDevice.getDeviceId();
+        if (!this.castDevices.containsKey(id)) {
             this.castDevices.put(id, castDevice);
             this.serviceCastIds.put(name, id);
         }
 
-        publishRoutesInMainThread();
+        publishRoutes();
     }
 
+    // Main thread.
     private void onChromeCastLost(String name) {
         String id = this.serviceCastIds.remove(name);
         if (id != null) {
             this.castDevices.remove(id);
         }
 
-        publishRoutesInMainThread();
+        publishRoutes();
+    }
+
+    // Main thread.
+    private void onNsdDiscoveryStarted() {
+        this.state = State.DISCOVERING;
+        // The request may have been withdrawn while discovery was starting.
+        updateDiscovery();
+    }
+
+    // Main thread.
+    private void onNsdDiscoveryStopped() {
+        this.state = State.NOT_DISCOVERING;
+        // The request may have come back while discovery was stopping.
+        updateDiscovery();
     }
 
     @SuppressLint("NewApi")
@@ -285,23 +377,44 @@ public class CastMediaRouteProvider extends MediaRouteProvider {
             return;
         }
 
-        if (request != null && request.isValid() && request.isActiveScan()) {
-            if (request.getSelector() != null) {
-                for (String category : request.getSelector().getControlCategories()) {
-                    if (CastMediaControlIntent.isCategoryForCast(category)) {
-                        this.customCategories.add(category);
-                    }
+        this.discoveryWanted = request != null && request.isValid() && request.isActiveScan();
+        if (this.discoveryWanted && updateCustomCategories(request.getSelector()) && !this.castDevices.isEmpty()) {
+            publishRoutes();
+        }
+        updateDiscovery();
+    }
+
+    // Main thread. Replaces the cast categories with the request's; returns whether they changed.
+    private boolean updateCustomCategories(MediaRouteSelector selector) {
+        Set<String> categories = new LinkedHashSet<String>();
+        if (selector != null) {
+            for (String category : selector.getControlCategories()) {
+                if (CastMediaControlIntent.isCategoryForCast(category)) {
+                    categories.add(category);
                 }
             }
-            if (this.state == State.NOT_DISCOVERING) {
-                mNsdManager.discoverServices("_googlecast._tcp.", NsdManager.PROTOCOL_DNS_SD, mDiscoveryListener);
-                this.state = State.DISCOVERY_REQUESTED;
-            }
-        } else {
-            if (this.state == State.DISCOVERING) {
-                mNsdManager.stopServiceDiscovery(mDiscoveryListener);
-                this.state = State.DISCOVERY_STOP_REQUESTED;
-            }
+        }
+        if (categories.equals(this.customCategories)) {
+            return false;
+        }
+        this.customCategories.clear();
+        this.customCategories.addAll(categories);
+        return true;
+    }
+
+    // Main thread. Takes one step towards discoveryWanted; the listener's callbacks take the next.
+    private void updateDiscovery() {
+        if (mNsdManager == null || mDiscoveryListener == null) {
+            return;
+        }
+        // Set the state before calling NsdManager: its callbacks are posted back to this thread,
+        // so they always run after this method.
+        if (this.discoveryWanted && this.state == State.NOT_DISCOVERING) {
+            this.state = State.DISCOVERY_REQUESTED;
+            mNsdManager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, mDiscoveryListener);
+        } else if (!this.discoveryWanted && this.state == State.DISCOVERING) {
+            this.state = State.DISCOVERY_STOP_REQUESTED;
+            mNsdManager.stopServiceDiscovery(mDiscoveryListener);
         }
     }
 
@@ -314,28 +427,19 @@ public class CastMediaRouteProvider extends MediaRouteProvider {
         return new CastMediaRouteController(this, routeId, castDevice.getAddress());
     }
 
-    private void publishRoutesInMainThread() {
-        Handler mainHandler = new Handler(this.getContext().getMainLooper());
-        mainHandler.post(new Runnable() {
-            @Override
-            public void run() {
-                publishRoutes();
-            }
-        });
-    }
-
+    // Main thread.
     private void publishRoutes() {
+        // Include any app-specific control filters that have been requested.
+        // TODO: Do we need to check with the device?
+        ArrayList<IntentFilter> controlFilters = new ArrayList<IntentFilter>(BASE_CONTROL_FILTERS);
+        for (String category : this.customCategories) {
+            IntentFilter filter = new IntentFilter();
+            filter.addCategory(category);
+            controlFilters.add(filter);
+        }
+
         MediaRouteProviderDescriptor.Builder builder = new MediaRouteProviderDescriptor.Builder();
         for (CastDevice castDevice : this.castDevices.values()) {
-            ArrayList<IntentFilter> controlFilters = new ArrayList<IntentFilter>(BASE_CONTROL_FILTERS);
-            // Include any app-specific control filters that have been requested.
-            // TODO: Do we need to check with the device?
-            for (String category : this.customCategories) {
-                IntentFilter filter = new IntentFilter();
-                filter.addCategory(category);
-                controlFilters.add(filter);
-            }
-
             Bundle extras = new Bundle();
             castDevice.putInBundle(extras);
             MediaRouteDescriptor route = new MediaRouteDescriptor.Builder(
