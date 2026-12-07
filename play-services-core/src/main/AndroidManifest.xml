@@ -150,6 +150,12 @@
         android:protectionLevel="signature"/>
     <uses-permission android:name="com.google.android.gms.auth.permission.GOOGLE_ACCOUNT_CHANGE" />
 
+    <!-- Apps register their TrustedTime receiver with this permission as the sender's; only microG holds it. -->
+    <permission
+        android:name="com.google.android.gms.time.permission.SEND_TRUSTED_TIME_SIGNAL"
+        android:protectionLevel="signature"/>
+    <uses-permission android:name="com.google.android.gms.time.permission.SEND_TRUSTED_TIME_SIGNAL" />
+
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Explicit owner opt-in Wi-Fi sync requires the matching privileged image allowlist. -->
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
@@ -460,6 +466,24 @@
             android:process=":persistent">
             <intent-filter>
                 <action android:name="com.google.android.gms.asterism.service.START" />
+            </intent-filter>
+        </service>
+
+        <!-- TrustedTime service 326: an SNTP time signal anchored to elapsed realtime (Google Messages' MLS keys). -->
+        <service
+            android:name="org.microg.gms.time.TrustedTimeService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.gms.time.trustedtime.service.START" />
+            </intent-filter>
+        </service>
+
+        <!-- ContactKeys service 382: end-to-end encryption keys and their verification states (Key Verifier). -->
+        <service
+            android:name="org.microg.gms.contactkeys.ContactKeyService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.gms.contactkeys.service.ContactKeyApiService.START" />
             </intent-filter>
         </service>
 
