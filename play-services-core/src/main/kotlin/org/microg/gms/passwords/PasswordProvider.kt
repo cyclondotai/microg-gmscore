@@ -12,17 +12,22 @@ object PasswordProvider {
     fun get(context: Context, option: BeginGetPasswordOption, request: BeginGetCredentialRequest): List<CredentialEntry> {
         val caller = PasswordCaller.from(request.callingAppInfo ?: return emptyList())
         val tickets = PasswordRequestTickets(context)
+        val budget = NetworkBudget(elapsedRealtime = android.os.SystemClock::elapsedRealtime)
+        val links = PasswordAssetLinks(context.applicationContext)
         return vaults(context).flatMap { (account, repo) ->
             runCatching {
-                val matcher = PasswordAffiliationMatcher(context, repo)
-                if (!repo.enabled) emptyList() else repo.list().filter { entry ->
-                    caller.realms.any { matcher.canFill(entry.data, it) } &&
-                        (option.allowedUserIds.isEmpty() || entry.data.username in option.allowedUserIds)
-                }.take(100).map { entry ->
-                    PasswordCredentialEntry(context = context, username = entry.data.username,
-                        displayName = entry.data.displayName.takeIf { it.isNotEmpty() },
-                        pendingIntent = tickets.issue(account, entry.id, caller.realms.single(), caller.identity, false),
-                        beginGetPasswordOption = option, isAutoSelectAllowed = false)
+                if (!repo.enabled) emptyList() else {
+                    val lookup = repo.readLookupSnapshot()
+                    val matcher = PasswordAffiliationMatcher(context, repo, lookup.snapshot, budget, links)
+                    lookup.entries.filter { (_, data) ->
+                        caller.realms.any { matcher.canFill(data, it) } &&
+                            (option.allowedUserIds.isEmpty() || data.username in option.allowedUserIds)
+                    }.take(100).map { (tag, data) ->
+                        PasswordCredentialEntry(context = context, username = data.username,
+                            displayName = data.displayName.takeIf { it.isNotEmpty() },
+                            pendingIntent = tickets.issue(account, tag, caller.realms.single(), caller.identity, false),
+                            beginGetPasswordOption = option, isAutoSelectAllowed = false)
+                    }
                 }
             }.getOrDefault(emptyList())
         }

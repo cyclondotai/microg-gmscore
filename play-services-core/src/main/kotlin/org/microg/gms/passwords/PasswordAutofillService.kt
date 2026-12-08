@@ -30,17 +30,19 @@ class PasswordAutofillService : AutofillService() {
                     DeviceAccount.visible(this@PasswordAutofillService, AccountManager.get(this@PasswordAutofillService).getAccountsByType("com.google")).mapNotNull { account ->
                         runCatching { account to PasswordRepository(this@PasswordAutofillService, account) }.getOrNull()
                     }
+                val budget = NetworkBudget(elapsedRealtime = android.os.SystemClock::elapsedRealtime)
+                val links = PasswordAssetLinks(applicationContext)
                 vaults.forEach { (account, repo) ->
                     try {
                         if (repo.enabled) {
-                            val entries = repo.list()
-                            val matcher = PasswordAffiliationMatcher(this@PasswordAutofillService, repo)
-                            if (entries.none { it.data.blocked && it.data.realm == target.realm }) canSave = true
-                            entries.filter { matcher.canFill(it.data, target.realm) }.take(100).forEach { entry ->
+                            val lookup = repo.readLookupSnapshot()
+                            val matcher = PasswordAffiliationMatcher(this@PasswordAutofillService, repo, lookup.snapshot, budget, links)
+                            if (lookup.entries.none { it.second.blocked && it.second.realm == target.realm }) canSave = true
+                            lookup.entries.filter { matcher.canFill(it.second, target.realm) }.take(100).forEach { (tag, _) ->
                                 val presentation = RemoteViews(packageName, android.R.layout.simple_list_item_1).apply {
                                     setTextViewText(android.R.id.text1, getString(R.string.passwords_fill))
                                 }
-                                val auth = tickets.issueAutofill(account, entry.id, target.realm, target.caller, false, target.payload(false))
+                                val auth = tickets.issueAutofill(account, tag, target.realm, target.caller, false, target.payload(false))
                                 @Suppress("DEPRECATION")
                                 val dataset = Dataset.Builder(presentation).setValue(target.passwordId, null).apply {
                                     target.usernameId?.let { setValue(it, null) }

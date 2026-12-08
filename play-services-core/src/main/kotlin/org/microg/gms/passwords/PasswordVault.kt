@@ -18,3 +18,17 @@ interface PasswordVault {
 }
 
 class PasswordSaveBlockedException : Exception("Automatic password saving is disabled for this site")
+
+/** Single lock-free read of decrypted entries plus the underlying [VaultSnapshot] for matching (CYC-4290). */
+internal class VaultLookupSnapshot(
+    val snapshot: VaultSnapshot?,
+    val entries: List<Pair<String, PasswordData>>
+) {
+    override fun toString() = "VaultLookupSnapshot[redacted]"
+}
+
+internal fun PasswordVault.readLookupSnapshot(): VaultLookupSnapshot = when (this) {
+    is PasswordRepository -> readLookupSnapshot()
+    is DevicePasswordVault -> readLookupSnapshot()
+    else -> VaultLookupSnapshot(null, list().map { it.id to it.data })
+}

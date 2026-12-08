@@ -42,12 +42,22 @@ class AndroidVaultStore private constructor(context: Context, identity: String, 
 
     val enabled: Boolean get() = database.readableDatabase.query("accounts", arrayOf("enabled"), "account_id=?",
         arrayOf(id), null, null, null).use { it.moveToFirst() && it.getInt(0) == 1 }
-    fun registerAccount() = locked {
-        verifyAccess()
-        it.load()
-        val values = ContentValues().apply { put("account_id", id); put("enabled", 0) }
-        database.writableDatabase.insertWithOnConflict("accounts", null, values, SQLiteDatabase.CONFLICT_IGNORE)
-        Unit
+    private val registered: Boolean get() = database.readableDatabase.query("accounts", arrayOf("1"), "account_id=?",
+        arrayOf(id), null, null, null).use { it.moveToFirst() }
+    fun registerAccount() {
+        if (Build.VERSION.SDK_INT < 23) throw VaultLockedException()
+        // Fast lock-free path once the account row exists: still checks account access and state fence.
+        if (registered) {
+            readSnapshot()
+            return
+        }
+        locked {
+            verifyAccess()
+            it.load()
+            val values = ContentValues().apply { put("account_id", id); put("enabled", 0) }
+            database.writableDatabase.insertWithOnConflict("accounts", null, values, SQLiteDatabase.CONFLICT_IGNORE)
+            Unit
+        }
     }
     fun setEnabled(value: Boolean) = locked {
         verifyAccess()
@@ -55,6 +65,23 @@ class AndroidVaultStore private constructor(context: Context, identity: String, 
         val values = ContentValues().apply { put("account_id", id); put("enabled", if (value) 1 else 0) }
         if (database.writableDatabase.insertWithOnConflict("accounts", null, values, SQLiteDatabase.CONFLICT_REPLACE) < 0) throw VaultLockedException()
         Unit
+    }
+
+    /** Lock-free read-only snapshot; never blocks behind VaultSync network I/O (CYC-4290). */
+    override fun readSnapshot(): VaultSnapshot {
+        if (Build.VERSION.SDK_INT < 23) throw VaultLockedException()
+        verifyAccess()
+        val state = readUnlocked()
+        verifyAccess()
+        return VaultSnapshot(state)
+    }
+
+    private fun readUnlocked(): VaultState {
+        val ciphertext = database.readableDatabase.query("vaults", arrayOf("ciphertext"), "account_id=?",
+            arrayOf(id), null, null, null).use { cursor -> if (cursor.moveToFirst()) cursor.getBlob(0) else null }
+        if (ciphertext == null) return VaultState().also(verifyState)
+        val plain = decrypt(ciphertext)
+        return try { VaultState.decode(plain).also(verifyState) } finally { plain.fill(0) }
     }
 
     override fun <T> locked(action: (VaultSession) -> T): T = synchronized(LOCKS.getOrPut(id) { Any() }) {
@@ -66,11 +93,7 @@ class AndroidVaultStore private constructor(context: Context, identity: String, 
                 action(object : VaultSession {
                     override fun load(): VaultState {
                         verifyAccess()
-                        val ciphertext = database.readableDatabase.query("vaults", arrayOf("ciphertext"), "account_id=?",
-                            arrayOf(id), null, null, null).use { cursor -> if (cursor.moveToFirst()) cursor.getBlob(0) else null }
-                        if (ciphertext == null) return VaultState().also(verifyState)
-                        val plain = decrypt(ciphertext)
-                        return try { VaultState.decode(plain).also(verifyState) } finally { plain.fill(0) }
+                        return readUnlocked()
                     }
 
                     override fun save(state: VaultState) {

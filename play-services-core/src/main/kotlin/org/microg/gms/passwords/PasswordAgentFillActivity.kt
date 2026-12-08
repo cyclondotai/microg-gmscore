@@ -71,16 +71,20 @@ class PasswordAgentFillActivity : PasswordOwnerActivity() {
                 val available = withContext(Dispatchers.IO) {
                     if (!selected.valid(this@PasswordAgentFillActivity)) throw SecurityException()
                     val accounts: List<Account?> = listOf(null) + DeviceAccount.visible(this@PasswordAgentFillActivity, AccountManager.get(this@PasswordAgentFillActivity).getAccountsByType("com.google")).take(20)
+                    val budget = NetworkBudget(elapsedRealtime = android.os.SystemClock::elapsedRealtime)
+                    val links = PasswordAssetLinks(applicationContext)
                     accounts.flatMap { account -> runCatching {
                         val stableId = stableUserId(account)
                         val vault = vault(account)
-                        val matcher = PasswordAffiliationMatcher(this@PasswordAgentFillActivity, vault)
-                        if (!vault.enabled) emptyList() else vault.list().filter { matcher.canFill(it.data, selected.realm) }
-                            .take(100).mapNotNull { entry -> withEntry(vault, entry.id) { current ->
-                                if (current.realm != entry.data.realm || current.username != entry.data.username) return@withEntry null
-                                val state = AgentSignInAccess(this@PasswordAgentFillActivity).get(AgentSignInAccess.vaultKey(stableId), entry.id)
-                                Choice(account, NativePasswordSelection(account?.name, stableId, entry.id), current.username, state.incarnation)
-                            } }
+                        if (!vault.enabled) emptyList() else {
+                            val lookup = vault.readLookupSnapshot()
+                            val matcher = PasswordAffiliationMatcher(this@PasswordAgentFillActivity, vault, lookup.snapshot, budget, links)
+                            lookup.entries.filter { (_, data) -> !data.blocked && data.password.isNotEmpty() && matcher.canFill(data, selected.realm) }
+                                .take(100).map { (tag, data) ->
+                                    val state = AgentSignInAccess(this@PasswordAgentFillActivity).get(AgentSignInAccess.vaultKey(stableId), tag)
+                                    Choice(account, NativePasswordSelection(account?.name, stableId, tag), data.username, state.incarnation)
+                                }
+                        }
                     }.getOrDefault(emptyList()) }.take(200)
                 }
                 requireOwner()
