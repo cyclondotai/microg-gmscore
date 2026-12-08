@@ -111,6 +111,7 @@ internal class ConstellationIidTokens(
     private val versionName: String = BuildConfig.VERSION_NAME,
     private val sdkInt: Int = Build.VERSION.SDK_INT,
     private val now: () -> Long = System::currentTimeMillis,
+    private val onIdentityReset: () -> Unit = {},
 ) {
     private val lock = Mutex()
 
@@ -184,6 +185,7 @@ internal class ConstellationIidTokens(
     private fun resetIdentity(reason: String) {
         Log.i(TAG, "Making a new Instance ID: $reason")
         newKeyPair()
+        onIdentityReset()
     }
 
     private fun keyPair(): KeyPair {
@@ -262,9 +264,11 @@ internal class ConstellationIidTokens(
             )
 
         fun get(context: Context): ConstellationIidTokens = instance ?: synchronized(this) {
+            val app = context.applicationContext
             instance ?: ConstellationIidTokens(
-                context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
-                CheckinIidRegistrar(context.applicationContext),
+                app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
+                CheckinIidRegistrar(app),
+                onIdentityReset = { ConstellationDeviceKey.get(app).clearAck() },
             ).also { instance = it }
         }
 

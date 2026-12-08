@@ -19,8 +19,10 @@ import com.google.android.gms.droidguard.DroidGuardClient
 import com.google.android.gms.tasks.await
 import com.squareup.wire.GrpcCall
 import com.squareup.wire.GrpcException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okio.ByteString.Companion.toByteString
 import org.microg.gms.checkin.LastCheckinInfo
 import org.microg.gms.constellation.proto.ClientAuth
@@ -149,6 +151,7 @@ internal class ConstellationDroidGuard(
     private val prefs: SharedPreferences,
     private val runner: DroidGuardRunner,
     private val now: () -> Long = System::currentTimeMillis,
+    private val timeoutMillis: Long = DROIDGUARD_TIMEOUT_MILLIS,
 ) {
     /** The stored token while it is valid. */
     fun storedToken(): String? {
@@ -160,7 +163,11 @@ internal class ConstellationDroidGuard(
     suspend fun signals(iidToken: String, rpc: String): DeviceSignals {
         storedToken()?.let { return DeviceSignals(droidguard_token = it) }
         val result = try {
-            runner.run(DROIDGUARD_FLOW, mapOf("iidHash" to constellationIidHash(iidToken), "rpc" to rpc))
+            withTimeoutOrNull(timeoutMillis) {
+                runner.run(DROIDGUARD_FLOW, mapOf("iidHash" to constellationIidHash(iidToken), "rpc" to rpc))
+            }.also { if (it == null) Log.w(TAG, "DroidGuard for $rpc timed out after ${timeoutMillis}ms") }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             // The request still goes out; the server decides what an attempt without a result gets.
             Log.w(TAG, "DroidGuard for $rpc failed: ${e.javaClass.simpleName}: ${e.message}")
@@ -185,6 +192,7 @@ internal class ConstellationDroidGuard(
     companion object {
         private const val KEY_TOKEN = "droidguard_token"
         private const val KEY_TOKEN_EXPIRY = "droidguard_token_expiry"
+        internal const val DROIDGUARD_TIMEOUT_MILLIS = 30_000L
     }
 }
 

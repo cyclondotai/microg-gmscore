@@ -97,9 +97,9 @@ internal data class SimSnapshot(
     private fun capability(value: Boolean) = if (value) Capability.CAPABILITY_YES else Capability.CAPABILITY_NO
 }
 
-/** Play services' SMS capability: it reports missing permissions before the radio's own capability. */
-internal fun smsCapability(hasReadSms: Boolean, hasSendSms: Boolean, smsRestricted: Boolean, smsCapable: Boolean): SmsCapability = when {
-    !hasReadSms || !hasSendSms -> SmsCapability.SMS_CAPABILITY_NO_PERMISSION
+/** SMS capability reported to the backend: checks RECEIVE_SMS and SEND_SMS permissions before the radio's capability. */
+internal fun smsCapability(hasReceiveSms: Boolean, hasSendSms: Boolean, smsRestricted: Boolean, smsCapable: Boolean): SmsCapability = when {
+    !hasReceiveSms || !hasSendSms -> SmsCapability.SMS_CAPABILITY_NO_PERMISSION
     smsRestricted -> SmsCapability.SMS_CAPABILITY_RESTRICTED
     smsCapable -> SmsCapability.SMS_CAPABILITY_CAPABLE
     else -> SmsCapability.SMS_CAPABILITY_NOT_CAPABLE
@@ -124,7 +124,7 @@ internal fun readSimSnapshots(context: Context): List<SimSnapshot> {
     val telephony = context.getSystemService(TelephonyManager::class.java) ?: return emptyList()
     val infos: List<SubscriptionInfo> = readOrNull("active subscriptions") { subscriptions.activeSubscriptionInfoList }.orEmpty()
     val sms = smsCapability(
-        context.holds(Manifest.permission.READ_SMS),
+        context.holds(Manifest.permission.RECEIVE_SMS),
         context.holds(Manifest.permission.SEND_SMS),
         context.getSystemService(UserManager::class.java)?.hasUserRestriction(UserManager.DISALLOW_SMS) == true,
         readOrNull("SMS capability") { telephony.isSmsCapable } ?: false,

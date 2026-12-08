@@ -11,8 +11,12 @@ import android.util.Log
 import com.google.android.gms.asterism.AsterismClient
 import com.google.android.gms.constellation.PhoneNumberVerification
 import com.google.android.gms.constellation.VerifyPhoneNumberRequest
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.microg.gms.constellation.proto.ApiRequestInfo
 import org.microg.gms.constellation.proto.AppSmsToken
 import org.microg.gms.constellation.proto.ChallengeResponse
@@ -41,6 +45,9 @@ private const val TAG = "ConstellationVerify"
 
 /** Play services' attempts at one SIM's verification (`max_verification_attempt_count`). */
 internal const val MAX_VERIFICATION_ATTEMPTS = 3
+
+/** Overall wall-clock cap for a single full verification run so the process mutex is never held indefinitely. */
+internal const val VERIFICATION_RUN_TIMEOUT_MILLIS = 300_000L
 
 /** The extra that makes Play services check the RCS consent instead of Constellation's. */
 internal const val EXTRA_REQUIRED_CONSUMER_CONSENT = "required_consumer_consent"
@@ -92,17 +99,17 @@ internal fun interface LocalPnvConsents {
     fun pnvConsent(callingPackage: String): PnvConsent?
 }
 
-/** Consents Google Messages recorded (`is_pnv_consent`, e.g. source AM_PROFILES); only a given consent is returned. */
+/** Consents Google Messages recorded (`is_pnv_consent`, e.g. source AM_PROFILES); only a given PNV consent is returned. */
 internal class AsterismPnvConsents(private val store: AsterismConsentStore) : LocalPnvConsents {
     override fun pnvConsent(callingPackage: String): PnvConsent? {
         for (owner in listOf(callingPackage, "")) {
             for (client in listOf(AsterismClient.MESSAGES, AsterismClient.CLIENT_2)) {
-                val consent = store.get(client, owner) ?: continue
+                val consent = store.getPnvConsent(client, owner) ?: continue
                 if (consent.value != AsterismClient.CONSENT_CONSENTED) continue
                 return PnvConsent(
                     value_ = ConsentValue.CONSENT_VALUE_CONSENTED,
                     source = pnvConsentSource(consent.source) ?: PnvConsentSource.PNV_CONSENT_SOURCE_AM_PROFILES,
-                    version = pnvConsentVersion(store.pnvConsentVersion(client, owner))
+                    version = pnvConsentVersion(consent.version)
                         ?: PnvConsentVersion.PNV_CONSENT_VERSION_PHONE_VERIFICATION_INTL_SMS_CALLS,
                 )
             }
@@ -118,7 +125,7 @@ internal fun pnvConsentSource(value: String?): PnvConsentSource? {
     val normalized = value.trim().uppercase().replace('-', '_')
     PnvConsentSource.values().firstOrNull { it.name == "PNV_CONSENT_SOURCE_$normalized" }?.let { return it }
     return when {
-        normalized.startsWith("AM_PROFILES") -> PnvConsentSource.PNV_CONSENT_SOURCE_AM_PROFILES
+        normalized == "AM_PROFILES" || normalized.startsWith("AM_PROFILES_PNV") -> PnvConsentSource.PNV_CONSENT_SOURCE_AM_PROFILES
         normalized.startsWith("MEET") -> PnvConsentSource.PNV_CONSENT_SOURCE_MEET_ON_DEMAND_CONSENT
         normalized.startsWith("GPAY") -> PnvConsentSource.PNV_CONSENT_SOURCE_GPAY_ON_DEMAND_CONSENT
         else -> null
@@ -153,11 +160,15 @@ internal fun proposedVerification(sim: SimSnapshot, request: FullVerificationReq
     state = VerificationState.VERIFICATION_STATE_NONE,
     telephony = sim.toTelephonyInfo(),
     params = request.extras.toKeyValues(),
-    capabilities = ClientCapabilities(app_sms_token = AppSmsToken(token = appSmsToken.orEmpty())),
+    capabilities = ClientCapabilities(
+        app_sms_token = appSmsToken?.takeIf { it.isNotEmpty() }?.let { AppSmsToken(token = it) }
+    ),
     api_request = ApiRequestInfo(
         policy_id = request.policyId.orEmpty(),
         request_value = request.requestValue,
-        id_token_request = IdTokenRequestInfo(certificate_hash = request.certificateHash.orEmpty(), token_nonce = request.tokenNonce.orEmpty()),
+        id_token_request = if (!request.certificateHash.isNullOrEmpty() || !request.tokenNonce.isNullOrEmpty()) {
+            IdTokenRequestInfo(certificate_hash = request.certificateHash.orEmpty(), token_nonce = request.tokenNonce.orEmpty())
+        } else null,
         calling_package = request.callingPackage,
         imsi_requests = request.imsiRequests.map { (imsi, value) -> ImsiRequestInfo(imsi = imsi, value_ = value) },
     ),
@@ -213,10 +224,23 @@ internal class ConstellationVerifier(
     private val handlers: Map<ChallengeType, ChallengeHandler>,
     private val now: () -> Long = System::currentTimeMillis,
     private val newSessionId: () -> String = { UUID.randomUUID().toString() },
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val runTimeoutMillis: Long = VERIFICATION_RUN_TIMEOUT_MILLIS,
 ) : FullVerifier {
     private val lock = Mutex()
 
-    override suspend fun verify(request: FullVerificationRequest): List<VerifiedNumber> = lock.withLock {
+    override suspend fun verify(request: FullVerificationRequest): List<VerifiedNumber> = withContext(ioDispatcher) {
+        lock.withLock {
+            withTimeoutOrNull(runTimeoutMillis) {
+                verifyLocked(request)
+            } ?: run {
+                Log.w(TAG, "Phone number verification timed out after ${runTimeoutMillis}ms")
+                emptyList()
+            }
+        }
+    }
+
+    private suspend fun verifyLocked(request: FullVerificationRequest): List<VerifiedNumber> {
         val sims = sims()
         if (sims.isEmpty()) {
             Log.i(TAG, "No active SIM to verify")
@@ -244,7 +268,7 @@ internal class ConstellationVerifier(
                     Log.i(TAG, "SIM in slot ${sim?.slotIndex} not verified: ${final.state} ${final.unverified?.reason}")
                 }
             }
-            verified
+            return verified
         } finally {
             inbox.close()
         }
@@ -253,8 +277,9 @@ internal class ConstellationVerifier(
     private suspend fun runChallenges(session: VerificationSession, sim: SimSnapshot, pending: Verification): Verification {
         var current = pending
         var attempts = 0
-        // A challenge's deadline is fixed when it first arrives; the server may send the same one again.
+        // A challenge's deadline and per-challenge budgets are kept for this SIM so sends and retries never repeat.
         val deadlines = mutableMapOf<String, Long>()
+        val challengeState = ChallengeSessionState()
         while (current.state == VerificationState.VERIFICATION_STATE_PENDING && attempts < MAX_VERIFICATION_ATTEMPTS) {
             val challenge = current.pending?.challenge ?: break
             val deadline = deadlines.getOrPut(challenge.challenge_id?.id.orEmpty()) { challengeDeadline(challenge, now()) }
@@ -268,7 +293,9 @@ internal class ConstellationVerifier(
                 break
             }
             Log.i(TAG, "Running challenge ${challenge.type} for slot ${sim.slotIndex}")
-            val context = ChallengeContext(sim, current, challenge, deadline) { response -> proceed(session, current, response).also { current = it } }
+            val context = ChallengeContext(sim, current, challenge, deadline, challengeState) { response ->
+                proceed(session, current, response).also { current = it }
+            }
             val result = try {
                 handler.run(context)
             } catch (e: PdvRpcException) {
@@ -285,13 +312,15 @@ internal class ConstellationVerifier(
         suspend fun attempt() = transport.sync(
             SyncRequest(verifications = proposals, header_ = headers.build(session, DroidGuardRpc.SYNC, withClientAuth = true, withDroidGuard = true))
         )
+        val hadAck = deviceKey.isPublicKeyAcked
         val response = try {
             attempt()
         } catch (e: PdvRpcException) {
             droidGuard.onRejected(e.code)
-            if (e.code != GrpcCodes.UNAUTHENTICATED) throw e
+            val shouldResetKey = e.code == GrpcCodes.UNAUTHENTICATED || (hadAck && e.code == GrpcCodes.INVALID_ARGUMENT)
+            if (!shouldResetKey) throw e
             // Play services re-signs with the server's time when the error carries it, else starts over with a new key.
-            Log.w(TAG, "Sync rejected as unauthenticated, registering a new device key")
+            Log.w(TAG, "Sync rejected (code=${e.code}), registering a new device key")
             deviceKey.reset()
             try {
                 attempt()

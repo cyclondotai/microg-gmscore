@@ -27,6 +27,7 @@ import com.google.android.gms.constellation.VerifyPhoneNumberRequest
 import com.google.android.gms.constellation.VerifyPhoneNumberResponse
 import com.google.android.gms.constellation.internal.IConstellationApiService
 import com.google.android.gms.constellation.internal.IConstellationCallbacks
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -140,6 +141,8 @@ internal class ConstellationOperations(
         if (route == VerifyRoute.LOCAL_READ) return Status.SUCCESS to store.load()
         val numbers = try {
             reader.read(request).also { store.save(it) }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w(TAG, "Read of verified numbers failed: ${e.javaClass.simpleName}: ${e.message}")
             if (route == VerifyRoute.READ_ONLY) return Status(ConstellationStatusCodes.READ_FAILED, e.message) to emptyList()
@@ -153,6 +156,8 @@ internal class ConstellationOperations(
         val verifier = fullVerifier ?: return fullVerificationUnavailable()
         val verified = try {
             verifier.verify(request)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w(TAG, "Phone number verification failed: ${e.javaClass.simpleName}: ${e.message}")
             return fullVerificationUnavailable()
@@ -199,7 +204,7 @@ internal class ConstellationServiceImpl(
                 .onFailure { Log.w(TAG, "verifyPhoneNumberV1: callback failed", it) }
             return
         }
-        lifecycleScope.launch {
+        lifecycleScope.launch(Dispatchers.IO) {
             val (status, numbers) = operations.verifyPhoneNumberV1(extras, packageName)
             runCatching { callbacks?.onPhoneNumberVerified(status, numbers, ApiMetadata.DEFAULT) }
                 .onFailure { Log.w(TAG, "verifyPhoneNumberV1: callback failed", it) }
@@ -225,7 +230,7 @@ internal class ConstellationServiceImpl(
                 .onFailure { Log.w(TAG, "verifyPhoneNumber: callback failed", it) }
             return
         }
-        lifecycleScope.launch {
+        lifecycleScope.launch(Dispatchers.IO) {
             val (status, response) = operations.verifyPhoneNumber(request, packageName)
             runCatching { callbacks?.onPhoneNumberVerificationsCompleted(status, response, ApiMetadata.DEFAULT) }
                 .onFailure { Log.w(TAG, "verifyPhoneNumber: callback failed", it) }
@@ -240,7 +245,7 @@ internal class ConstellationServiceImpl(
                 .onFailure { Log.w(TAG, "getIidToken: callback failed", it) }
             return
         }
-        lifecycleScope.launch {
+        lifecycleScope.launch(Dispatchers.IO) {
             val (status, response) = operations.getIidToken(request)
             runCatching { callbacks?.onIidTokenGenerated(status, response, ApiMetadata.DEFAULT) }
                 .onFailure { Log.w(TAG, "getIidToken: callback failed", it) }
@@ -255,7 +260,7 @@ internal class ConstellationServiceImpl(
                 .onFailure { Log.w(TAG, "getPnvCapabilities: callback failed", it) }
             return
         }
-        lifecycleScope.launch {
+        lifecycleScope.launch(Dispatchers.IO) {
             val (status, response) = operations.getPnvCapabilities(request)
             runCatching { callbacks?.onGetPnvCapabilitiesCompleted(status, response, ApiMetadata.DEFAULT) }
                 .onFailure { Log.w(TAG, "getPnvCapabilities: callback failed", it) }

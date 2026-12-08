@@ -42,6 +42,9 @@ private const val TAG = "ConstellationChallenge"
 /** Play services' longest wait for an MT challenge SMS (`mt_verification_timeout_secs`). */
 internal const val MT_MAX_WAIT_MILLIS = 1_800_000L
 
+/** Shorter MT wait when only an app-specific SMS token is armed (no RECEIVE_SMS), so Messages falls back promptly. */
+internal const val MT_TOKEN_ONLY_MAX_WAIT_MILLIS = 120_000L
+
 /** Play services' default polling of an MO challenge after the SMS is sent (`mo_ping_intervals`). */
 internal val DEFAULT_MO_PING_INTERVALS = listOf(4000L, 1000L, 1000L, 3000L, 5000L, 5000L, 5000L, 5000L, 30000L, 30000L, 30000L, 240000L, 600000L, 300000L)
 
@@ -54,6 +57,12 @@ internal const val CARRIER_ID_MAX_ATTEMPTS = 2
 /** The TS.43 marker of a carrier ID challenge; Play services 26.45 has TS.43 verification off by default. */
 internal const val TS43_CHALLENGE_PREFIX = "[ts43]"
 
+/** Per-SIM challenge state carried across iterations of one verification run so SMS sends and budgets never repeat. */
+internal class ChallengeSessionState {
+    val sentMoResults = mutableMapOf<String, MoChallengeResponse>()
+    val carrierIdAttempts = mutableMapOf<String, Int>()
+}
+
 /** What a challenge handler works with; [proceed] sends one answer and returns the server's updated verification. */
 internal class ChallengeContext(
     val sim: SimSnapshot,
@@ -61,6 +70,7 @@ internal class ChallengeContext(
     val challenge: Challenge,
     /** Local time after which the server no longer accepts an answer. */
     val deadlineMillis: Long,
+    val state: ChallengeSessionState = ChallengeSessionState(),
     val proceed: suspend (ChallengeResponse) -> Verification,
 )
 
@@ -87,7 +97,7 @@ internal fun challengeDeadline(challenge: Challenge, nowMillis: Long, maxMillis:
 // MT SMS
 
 /** An SMS that reached Play services during a verification. Bodies hold one-time codes and are never logged. */
-internal data class IncomingSms(val subscriptionId: Int, val body: String, val sender: String?)
+internal data class IncomingSms(val subscriptionId: Int, val body: String, val sender: String?, val viaAppToken: Boolean = false)
 
 /**
  * Incoming SMS for one verification run. [open] runs before Sync, so a challenge SMS that arrives before its Proceed
@@ -103,7 +113,10 @@ internal interface SmsInbox {
     /** Whether an SMS to [subscriptionId] can reach Play services at all. */
     fun canReceive(subscriptionId: Int): Boolean
 
-    /** The first SMS to [subscriptionId] (or of unknown subscription) whose body contains [match]. */
+    /** Whether [subscriptionId] relies exclusively on the app-specific SMS token (no RECEIVE_SMS broadcast). */
+    fun isTokenOnly(subscriptionId: Int): Boolean = false
+
+    /** The first unconsumed SMS to [subscriptionId] (or of unknown subscription) matching [match]. */
     suspend fun await(subscriptionId: Int, match: String, timeoutMillis: Long): IncomingSms?
 }
 
@@ -112,11 +125,21 @@ internal class MtSmsChallengeHandler(private val inbox: SmsInbox, private val no
     override suspend fun run(context: ChallengeContext): Verification {
         val match = context.challenge.mt?.match_text.orEmpty()
         val subscriptionId = context.sim.subscriptionId
-        val sms = if (inbox.canReceive(subscriptionId)) {
-            inbox.await(subscriptionId, match, (context.deadlineMillis - now()).coerceAtLeast(0L))
-        } else {
-            Log.i(TAG, "No way to receive the challenge SMS on subscription $subscriptionId (no app SMS token, no RECEIVE_SMS)")
-            null
+        val hasAppToken = inbox.appSmsToken(subscriptionId) != null
+        val sms = when {
+            !inbox.canReceive(subscriptionId) -> {
+                Log.i(TAG, "No way to receive the challenge SMS on subscription $subscriptionId (no app SMS token, no RECEIVE_SMS)")
+                null
+            }
+            match.isBlank() && !hasAppToken -> {
+                Log.i(TAG, "MT challenge has blank match_text without an app SMS token; skipping ordinary SMS match")
+                null
+            }
+            else -> {
+                val maxWait = if (inbox.isTokenOnly(subscriptionId)) MT_TOKEN_ONLY_MAX_WAIT_MILLIS else MT_MAX_WAIT_MILLIS
+                val waitMillis = (context.deadlineMillis - now()).coerceIn(0L, maxWait)
+                inbox.await(subscriptionId, match, waitMillis)
+            }
         }
         Log.i(TAG, if (sms != null) "Challenge SMS received" else "No challenge SMS before the deadline")
         return context.proceed(ChallengeResponse(mt = MtChallengeResponse(body = sms?.body, sender = sms?.sender)))
@@ -130,17 +153,20 @@ internal class MtSmsChallengeHandler(private val inbox: SmsInbox, private val no
 internal class AndroidSmsInbox(private val context: Context) : SmsInbox {
     private val received = MutableStateFlow<List<IncomingSms>>(emptyList())
     private val tokens = mutableMapOf<Int, String>()
+    private val pendingIntents = mutableListOf<PendingIntent>()
     private var receivers = emptyList<BroadcastReceiver>()
     private var noisy = false
 
-    private val receiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
-            val messages = runCatching { Telephony.Sms.Intents.getMessagesFromIntent(intent) }.getOrNull()?.filterNotNull().orEmpty()
-            if (messages.isEmpty()) return
-            val subscriptionId = intent.getIntExtra(EXTRA_SUBSCRIPTION, intent.getIntExtra(SubscriptionManager.EXTRA_SUBSCRIPTION_INDEX, -1))
-            val sms = IncomingSms(subscriptionId, messages.joinToString("") { it.messageBody.orEmpty() }, messages.first().originatingAddress)
-            received.update { it + sms }
-        }
+    private fun onSmsIntent(intent: Intent, viaAppToken: Boolean) {
+        val messages = runCatching { Telephony.Sms.Intents.getMessagesFromIntent(intent) }.getOrNull()?.filterNotNull().orEmpty()
+        if (messages.isEmpty()) return
+        val subscriptionId = intent.getIntExtra(EXTRA_SUBSCRIPTION, intent.getIntExtra(SubscriptionManager.EXTRA_SUBSCRIPTION_INDEX, -1))
+        val sms = IncomingSms(subscriptionId, messages.joinToString("") { it.messageBody.orEmpty() }, messages.first().originatingAddress, viaAppToken)
+        received.update { it + sms }
+    }
+
+    private val silentReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) = onSmsIntent(intent, viaAppToken = true)
     }
 
     @SuppressLint("UnspecifiedRegisterReceiverFlag")
@@ -148,13 +174,13 @@ internal class AndroidSmsInbox(private val context: Context) : SmsInbox {
         close()
         received.value = emptyList()
         val registered = mutableListOf<BroadcastReceiver>()
-        context.registerReceiver(receiver, IntentFilter(ACTION_SILENT_SMS), Context.RECEIVER_NOT_EXPORTED)
-        registered += receiver
+        context.registerReceiver(silentReceiver, IntentFilter(ACTION_SILENT_SMS), Context.RECEIVER_NOT_EXPORTED)
+        registered += silentReceiver
         noisy = context.checkSelfPermission(Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED
         if (noisy) {
             // SMS_RECEIVED is a protected broadcast: only the system sends it.
             val noisyReceiver = object : BroadcastReceiver() {
-                override fun onReceive(context: Context, intent: Intent) = receiver.onReceive(context, intent)
+                override fun onReceive(context: Context, intent: Intent) = onSmsIntent(intent, viaAppToken = false)
             }
             context.registerReceiver(noisyReceiver, IntentFilter(Telephony.Sms.Intents.SMS_RECEIVED_ACTION), Context.RECEIVER_EXPORTED)
             registered += noisyReceiver
@@ -165,6 +191,7 @@ internal class AndroidSmsInbox(private val context: Context) : SmsInbox {
             val pendingIntent = PendingIntent.getBroadcast(
                 context, REQUEST_CODES.incrementAndGet(), intent, PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_MUTABLE
             )
+            pendingIntents += pendingIntent
             runCatching { smsManager(context, sim.subscriptionId).createAppSpecificSmsToken(pendingIntent) }
                 .onFailure { Log.w(TAG, "No app SMS token for subscription ${sim.subscriptionId}: ${it.javaClass.simpleName}") }
                 .getOrNull()?.takeIf { it.isNotEmpty() }?.let { tokens[sim.subscriptionId] = it }
@@ -174,19 +201,38 @@ internal class AndroidSmsInbox(private val context: Context) : SmsInbox {
     override fun close() {
         receivers.forEach { runCatching { context.unregisterReceiver(it) } }
         receivers = emptyList()
+        pendingIntents.forEach { runCatching { it.cancel() } }
+        pendingIntents.clear()
         tokens.clear()
+        received.value = emptyList()
     }
 
     override fun appSmsToken(subscriptionId: Int): String? = tokens[subscriptionId]
 
     override fun canReceive(subscriptionId: Int): Boolean = noisy || tokens.containsKey(subscriptionId)
 
+    override fun isTokenOnly(subscriptionId: Int): Boolean = !noisy && tokens.containsKey(subscriptionId)
+
     override suspend fun await(subscriptionId: Int, match: String, timeoutMillis: Long): IncomingSms? = withTimeoutOrNull(timeoutMillis) {
-        received.first { list -> list.any { it.matches(subscriptionId, match) } }.first { it.matches(subscriptionId, match) }
+        var matched: IncomingSms? = null
+        while (matched == null) {
+            received.first { list -> list.any { it.matches(subscriptionId, match) } }
+            received.update { list ->
+                val index = list.indexOfFirst { it.matches(subscriptionId, match) }
+                if (index >= 0 && matched == null) {
+                    matched = list[index]
+                    list.filterIndexed { i, _ -> i != index }
+                } else list
+            }
+        }
+        matched
     }
 
-    private fun IncomingSms.matches(subscription: Int, match: String) =
-        (this.subscriptionId == subscription || this.subscriptionId < 0) && body.contains(match)
+    private fun IncomingSms.matches(subscription: Int, match: String): Boolean {
+        if (this.subscriptionId != subscription && this.subscriptionId >= 0) return false
+        if (match.isBlank()) return viaAppToken
+        return body.contains(match)
+    }
 
     companion object {
         const val ACTION_SILENT_SMS = "org.microg.gms.constellation.SILENT_SMS_RECEIVED"
@@ -225,11 +271,22 @@ internal class MoSmsChallengeHandler(
         val mo = context.challenge.mo ?: return null
         val destination = mo.destination?.takeIf { it.isNotEmpty() } ?: return null
         val body = mo.body?.takeIf { it.isNotEmpty() } ?: mo.body_without_persisting.orEmpty()
+        val challengeKey = context.challenge.challenge_id?.id.orEmpty()
+        // Never re-send an MO SMS for a challenge we already attempted (including UNKNOWN send timeout).
+        val prior = context.state.sentMoResults[challengeKey]
+        if (prior != null) {
+            Log.i(TAG, "MO challenge $challengeKey already attempted (${prior.status}); not re-sending SMS")
+            return null
+        }
         val timeout = (context.deadlineMillis - now()).coerceIn(0L, MO_SEND_TIMEOUT_MILLIS)
         val result = sender.send(context.sim.subscriptionId, destination, mo.data_port?.port, body, timeout)
+        context.state.sentMoResults[challengeKey] = result
         Log.i(TAG, "Challenge SMS send result: ${result.status}")
         val response = ChallengeResponse(mo = result)
-        if (result.status != MoSmsStatus.MO_SMS_STATUS_SENT) return context.proceed(response)
+        if (result.status != MoSmsStatus.MO_SMS_STATUS_SENT) {
+            val answer = context.proceed(response)
+            return if (answer.isPendingOn(context.challenge)) null else answer
+        }
         var latest = context.verification
         for (interval in moPingIntervals(mo.ping_intervals)) {
             val remaining = context.deadlineMillis - now()
@@ -238,7 +295,8 @@ internal class MoSmsChallengeHandler(
             latest = context.proceed(response)
             if (!latest.isPendingOn(context.challenge)) return latest
         }
-        return latest
+        // Polling schedule ended while still pending on the same challenge; return null so the outer loop stops instead of re-sending.
+        return null
     }
 }
 
@@ -312,16 +370,22 @@ internal class AndroidIccAuthenticator(private val context: Context) : IccAuthen
  * server asks again with the same ID) is answered up to [CARRIER_ID_MAX_ATTEMPTS] times.
  */
 internal class CarrierIdChallengeHandler(private val authenticator: IccAuthenticator) : ChallengeHandler {
-    override suspend fun run(context: ChallengeContext): Verification {
+    override suspend fun run(context: ChallengeContext): Verification? {
         var challenge = context.challenge
         var latest = context.verification
-        repeat(CARRIER_ID_MAX_ATTEMPTS) {
+        val challengeKey = challenge.challenge_id?.id.orEmpty()
+        var used = context.state.carrierIdAttempts[challengeKey] ?: 0
+        if (used >= CARRIER_ID_MAX_ATTEMPTS) return null
+        while (used < CARRIER_ID_MAX_ATTEMPTS) {
+            used++
+            context.state.carrierIdAttempts[challengeKey] = used
             val response = respond(context.sim, challenge.carrier_id)
             latest = context.proceed(ChallengeResponse(carrier_id = response))
             if (response.error != null || !latest.isPendingOn(challenge)) return latest
             challenge = latest.pending?.challenge ?: return latest
         }
-        return context.proceed(ChallengeResponse(carrier_id = CarrierIdChallengeResponse(error = CarrierIdError.CARRIER_ID_ERROR_MAX_ATTEMPTS)))
+        val exhausted = context.proceed(ChallengeResponse(carrier_id = CarrierIdChallengeResponse(error = CarrierIdError.CARRIER_ID_ERROR_MAX_ATTEMPTS)))
+        return if (exhausted.isPendingOn(challenge)) null else exhausted
     }
 
     private fun respond(sim: SimSnapshot, challenge: CarrierIdChallenge?): CarrierIdChallengeResponse {

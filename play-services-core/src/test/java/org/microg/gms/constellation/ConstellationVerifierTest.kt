@@ -121,7 +121,7 @@ class ConstellationVerifierTest {
         assertTrue(h.inbox.waits.isEmpty())
         val response = h.transport.proceeds.single().challenge_response!!.mt!!
         assertNull(response.body)
-        assertEquals("", h.transport.syncs.single().verifications.single().capabilities!!.app_sms_token!!.token)
+        assertNull(h.transport.syncs.single().verifications.single().capabilities!!.app_sms_token)
     }
 
     @Test
@@ -411,8 +411,103 @@ class ConstellationVerifierTest {
         assertNull("a declined consent is never sent as given", consents.pnvConsent(messages))
         assertEquals(PnvConsentSource.PNV_CONSENT_SOURCE_AM_PROFILES, pnvConsentSource("6"))
         assertEquals(PnvConsentSource.PNV_CONSENT_SOURCE_AM_PROFILES, pnvConsentSource("am-profiles-pnvr"))
+        assertNull(pnvConsentSource("am-profiles-tos"))
         assertNull(pnvConsentSource("unknown-source"))
         assertEquals(PnvConsentVersion.PNV_CONSENT_VERSION_PHONE_VERIFICATION_DEFAULT, pnvConsentVersion("phone_verification_default"))
+    }
+
+    @Test
+    fun accountTermsConsentNeverBecomesOrOverwritesPnvConsent() {
+        val store = AsterismConsentStore(testPrefs())
+        val consents = AsterismPnvConsents(store)
+        // Accepting non-PNV account terms alone must not become a PNV consent.
+        val terms = com.google.android.gms.asterism.SetAsterismConsentRequest(
+            5, com.google.android.gms.asterism.AsterismClient.MESSAGES, 3, null, TEST_NOW, 1,
+            android.os.Bundle().apply { putBoolean(EXTRA_IS_PNV_CONSENT, false) },
+            0, null, "msg-1", "s11", null, null, "user@example.com", "am-profiles-tos", messages, 0, 0, 0,
+        )
+        store.record(terms, messages)
+        assertNull("non-PNV account terms must not be reported as PNV consent", consents.pnvConsent(messages))
+        // Recording PNV consent and then recording account terms keeps the PNV consent intact.
+        store.record(asterismPnvConsent(value = 1), messages)
+        store.record(terms, messages)
+        assertEquals(PnvConsentSource.PNV_CONSENT_SOURCE_AM_PROFILES, consents.pnvConsent(messages)?.source)
+    }
+
+    @Test
+    fun moChallengeNeverResendsSmsAfterPingScheduleEnds() = runBlocking {
+        pendingSync(challenge(ChallengeType.CHALLENGE_TYPE_MO_SMS, id = "mo-1") {
+            it.copy(mo = MoChallenge(destination = "+18005550000", body = "verify abc", ping_intervals = "1000,1000"))
+        })
+        h.transport.onProceed = { ProceedResponse(verification = it.verification!!) }
+        assertTrue(h.verifier.verify(amProfiles).isEmpty())
+        assertEquals("MO SMS must be sent at most once for the same challenge", 1, h.sent.size)
+        assertEquals(2, h.transport.proceeds.size)
+    }
+
+    @Test
+    fun carrierIdNeverRestartsBudgetWhenServerStaysPendingAfterMaxAttempts() = runBlocking {
+        val ch = challenge(ChallengeType.CHALLENGE_TYPE_CARRIER_ID, id = "cid-1") {
+            it.copy(carrier_id = CarrierIdChallenge(challenge = "c1"))
+        }
+        pendingSync(ch)
+        h.transport.onProceed = { ProceedResponse(verification = it.verification!!) }
+        assertTrue(h.verifier.verify(amProfiles).isEmpty())
+        assertEquals(CARRIER_ID_MAX_ATTEMPTS, h.authentications.size)
+        assertEquals(CARRIER_ID_MAX_ATTEMPTS + 1, h.transport.proceeds.size)
+        assertEquals(CarrierIdError.CARRIER_ID_ERROR_MAX_ATTEMPTS, h.transport.proceeds.last().challenge_response!!.carrier_id!!.error)
+    }
+
+    @Test
+    fun invalidArgumentWithAckedKeyResetsAndRetriesOnce() = runBlocking {
+        h.deviceKey.markPublicKeyAcked()
+        h.transport.syncErrors += rpcError(GrpcCodes.INVALID_ARGUMENT)
+        assertEquals(1, h.verifier.verify(amProfiles).size)
+        assertEquals(2, h.transport.syncs.size)
+        assertNotNull(h.transport.syncs[0].header_!!.client_auth)
+        assertNull("retry after INVALID_ARGUMENT registers fresh key unsigned", h.transport.syncs[1].header_!!.client_auth)
+    }
+
+    @Test
+    fun mtBlankMatchDoesNotMatchOrdinarySmsAndConsumesMatchesOnce() = runBlocking {
+        val fakeInbox = object : SmsInbox {
+            val msgs = mutableListOf(IncomingSms(1, "unrelated bank code", "+1999", viaAppToken = false))
+            override fun open(sims: List<SimSnapshot>) {}
+            override fun close() {}
+            override fun appSmsToken(subscriptionId: Int): String? = null
+            override fun canReceive(subscriptionId: Int): Boolean = true
+            override suspend fun await(subscriptionId: Int, match: String, timeoutMillis: Long): IncomingSms? =
+                msgs.firstOrNull { it.body.contains(match) }
+        }
+        val handler = MtSmsChallengeHandler(fakeInbox, now = { TEST_NOW })
+        val ch = challenge(ChallengeType.CHALLENGE_TYPE_MT_SMS) { it.copy(mt = MtChallenge(match_text = "")) }
+        var sentBody: String? = "unexpected"
+        handler.run(ChallengeContext(testSim(), proposedVerification(testSim(), amProfiles, null).pendingWith(ch), ch, TEST_NOW + 60_000L) { resp ->
+            sentBody = resp.mt?.body
+            proposedVerification(testSim(), amProfiles, null).unverifiedFor(UnverifiedReason.UNVERIFIED_REASON_FAILED)
+        })
+        assertNull("blank match_text without app token must not submit unrelated SMS", sentBody)
+    }
+
+    @Test
+    fun iidResetClearsDeviceKeyAck() = runBlocking {
+        val deviceKey = ConstellationDeviceKey(testPrefs())
+        deviceKey.markPublicKeyAcked()
+        assertTrue(deviceKey.isPublicKeyAcked)
+        var calls = 0
+        val tokens = ConstellationIidTokens(
+            prefs = testPrefs(),
+            registrar = object : IidRegistrar {
+                override suspend fun androidId(): Long = 1234L
+                override suspend fun register(sender: String, extras: Map<String, String>): String {
+                    calls++
+                    return if (calls == 1) "RST" else "${extras["appid"]}:fresh-token"
+                }
+            },
+            onIdentityReset = { deviceKey.clearAck() },
+        )
+        tokens.token(ConstellationProjects.DEFAULT)
+        assertEquals(false, deviceKey.isPublicKeyAcked)
     }
 
     private fun asterismPnvConsent(value: Int) = com.google.android.gms.asterism.SetAsterismConsentRequest(

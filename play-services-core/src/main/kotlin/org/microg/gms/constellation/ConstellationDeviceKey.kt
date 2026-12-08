@@ -53,6 +53,11 @@ internal class ConstellationDeviceKey(private val prefs: SharedPreferences, priv
         prefs.edit().putBoolean(KEY_PUBLIC_KEY_ACKED, true).apply()
     }
 
+    /** Clears the ack flag so the next Sync registers the public key without ClientAuth (e.g. after an IID reset). */
+    fun clearAck() = synchronized(this) {
+        prefs.edit().putBoolean(KEY_PUBLIC_KEY_ACKED, false).apply()
+    }
+
     /**
      * Replaces the key pair, as Play services does when Sync is rejected as unauthenticated without a clock-skew
      * detail: the next Sync registers the new public half.

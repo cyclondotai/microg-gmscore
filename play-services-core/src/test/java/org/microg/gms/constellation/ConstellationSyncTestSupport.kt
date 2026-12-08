@@ -162,7 +162,7 @@ internal class VerifierHarness(
     var now = TEST_NOW
     val deviceKey = ConstellationDeviceKey(testPrefs()) { now }
     val droidGuardRunner = FakeDroidGuardRunner()
-    val droidGuard = ConstellationDroidGuard(testPrefs(), droidGuardRunner) { now }
+    val droidGuard = ConstellationDroidGuard(testPrefs(), droidGuardRunner, now = { now })
     val headers = RequestHeaderFactory(deviceKey, droidGuard, { TEST_ENVIRONMENT }) { now }
     val sleeps = mutableListOf<Long>()
     val sent = mutableListOf<Triple<String, Int?, String>>()
