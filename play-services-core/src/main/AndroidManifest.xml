@@ -115,8 +115,7 @@
         android:name="com.google.android.gms.permission.CAR_SPEED"
         android:label="@string/perm_car_speed_label"
         android:description="@string/perm_car_speed_description"
-        android:permissionGroup="android.permission-group.LOCATION"
-        android:protectionLevel="dangerous" />
+        android:protectionLevel="normal" />
 
     <permission-group
         android:name="com.google.android.gms.permission.CAR_INFORMATION"
@@ -149,6 +148,11 @@
         android:name="com.google.android.gms.auth.permission.GOOGLE_ACCOUNT_CHANGE"
         android:protectionLevel="signature"/>
     <uses-permission android:name="com.google.android.gms.auth.permission.GOOGLE_ACCOUNT_CHANGE" />
+
+    <permission
+        android:name="com.google.android.gms.permission.PHENOTYPE_UPDATE_BROADCAST"
+        android:protectionLevel="signature" />
+    <uses-permission android:name="com.google.android.gms.permission.PHENOTYPE_UPDATE_BROADCAST" />
 
     <!-- Apps register their TrustedTime receiver with this permission as the sender's; only microG holds it. -->
     <permission

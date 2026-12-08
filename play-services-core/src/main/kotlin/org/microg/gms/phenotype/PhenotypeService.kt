@@ -24,6 +24,7 @@ import org.microg.gms.utils.warnOnTransactionIssues
 private const val TAG = "PhenotypeService"
 internal const val GBOARD_PACKAGE = "com.google.android.inputmethod.latin"
 internal const val GBOARD_PHENOTYPE_PACKAGE = "$GBOARD_PACKAGE#$GBOARD_PACKAGE"
+internal const val GEARHEAD_PACKAGE = "com.google.android.projection.gearhead"
 
 class PhenotypeService : BaseService(TAG, GmsService.PHENOTYPE) {
     override fun handleServiceRequest(callback: IGmsCallbacks, request: GetServiceRequest?, service: GmsService?) {
@@ -149,11 +150,13 @@ private val CONFIGURATION_OPTIONS = mapOf(
         Flag("45735699", true, 0),
         Flag("45709528", true, 0),
     ),
-    // Android Auto (Gearhead) — lift Car App Library API max for third-party apps.
-    // Without this, AA falls back to baked-in default "DEFAULT:7, gearhead:8" which
-    // blocks Spotify / YouTube Music (require minCarAppApiLevel=8).
-    "com.google.android.projection.gearhead" to arrayOf(
-        Flag("Watevra__host_max_api_level", encodeRepeatedString(listOf("DEFAULT:8")), 0),
+    // Android Auto (Gearhead) — clear LegacyFrx__frx_tts_package so FRX does not hard-block when
+    // com.google.android.tts is absent. Do not pin Watevra__host_max_api_level: Gearhead 18.1+
+    // already defaults to DEFAULT:8 / gearhead:9 built in, and pinning it would cap future
+    // Gearhead releases (and serving a full snapshot without it clears any stale DEFAULT:8 entry
+    // cached by earlier microG builds).
+    GEARHEAD_PACKAGE to arrayOf(
+        Flag("LegacyFrx__frx_tts_package", "", 0),
     ),
     "com.google.android.apps.translate" to arrayOf(
         // Enable the RecyclerView language picker and allow languages to be pinned by swiping.
