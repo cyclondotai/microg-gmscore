@@ -89,7 +89,7 @@ suspend fun HttpClient.requestDownloadUrls(
         headers = headers,
         adapter = GoogleApiResponse.ADAPTER
     )
-    Log.d(TAG, "requestDownloadUrls end response -> $response")
+    Log.d(TAG, "requestDownloadUrls end status=${response.payload?.deliveryResponse?.status}")
 
     val basePackage = response.payload!!.deliveryResponse!!.deliveryData?.let {
         if (it.baseUrl != null && it.baseBytes != null) {
@@ -118,7 +118,7 @@ suspend fun HttpClient.requestDownloadUrls(
         listOf(basePackage) + splitComponents
     }.filterNotNull()
 
-    Log.d(TAG, "requestDownloadUrls end -> $components")
+    Log.d(TAG, "requestDownloadUrls end -> ${components.size} component(s)")
 
     return components
 }

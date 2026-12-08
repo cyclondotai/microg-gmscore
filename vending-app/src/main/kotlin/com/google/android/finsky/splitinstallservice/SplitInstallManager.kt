@@ -68,7 +68,7 @@ class SplitInstallManager(val context: Context) {
             val authData = runCatching { withContext(Dispatchers.IO) {
                 AuthManager.getAuthData(context)
             } }.getOrNull()
-            Log.v(TAG, "splitInstallFlow oauthToken: $authData")
+            Log.v(TAG, "splitInstallFlow auth available=${!authData?.authToken.isNullOrEmpty()}")
             if (authData?.authToken.isNullOrEmpty()) return false
             authData!!
 
@@ -88,7 +88,7 @@ class SplitInstallManager(val context: Context) {
                 )
             }.getOrNull()
 
-            Log.v(TAG, "splitInstallFlow requestDownloadUrls returned these components: $components")
+            Log.v(TAG, "splitInstallFlow requestDownloadUrls returned ${components?.size ?: 0} component(s)")
             if (components.isNullOrEmpty()) {
                 return false
             }

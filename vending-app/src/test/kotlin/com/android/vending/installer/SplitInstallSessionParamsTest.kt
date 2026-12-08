@@ -5,7 +5,9 @@
 
 package com.android.vending.installer
 
+import android.content.pm.PackageInstaller
 import android.content.pm.PackageInstaller.SessionParams
+import android.os.Process
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -76,5 +78,30 @@ class SplitInstallSessionParamsTest {
             updateOwnerResolver = { app.packageName },
         )
         assertNull(readField(selfOwnerParams, "installerPackageName"))
+    }
+
+    @Test
+    fun findReusableSessionFindsActiveSessionOwnedByCallingUidEvenWithExternalInstaller() {
+        val app = RuntimeEnvironment.getApplication()
+        val installer = app.packageManager.packageInstaller
+        val key = "com.google.android.googlequicksearchbox_301844502_tclib_native_feature_module"
+        val params = SessionParams(SessionParams.MODE_INHERIT_EXISTING).apply {
+            setAppPackageName("com.google.android.googlequicksearchbox")
+            setAppLabel(key)
+            setInstallerPackageName("com.aurora.store")
+        }
+        val sessionId = installer.createSession(params)
+        val info = installer.getSessionInfo(sessionId)!!
+        PackageInstaller.SessionInfo::class.java.getDeclaredField("installerUid").apply {
+            isAccessible = true
+            setInt(info, Process.myUid())
+        }
+        PackageInstaller.SessionInfo::class.java.getDeclaredField("active").apply {
+            isAccessible = true
+            setBoolean(info, true)
+        }
+
+        assertEquals(sessionId, installer.findReusableSession(key, callingUid = Process.myUid())?.sessionId)
+        assertNull(installer.findReusableSession(key, callingUid = Process.myUid() + 1))
     }
 }

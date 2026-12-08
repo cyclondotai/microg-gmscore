@@ -14,6 +14,7 @@ import android.content.pm.PackageInstaller
 import android.content.pm.PackageInstaller.SessionParams
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Process
 import android.util.Log
 import androidx.annotation.RequiresApi
 import androidx.core.app.PendingIntentCompat
@@ -132,8 +133,9 @@ private suspend fun Context.installPackagesInternal(
     }
     var sessionId: Int
     var session: PackageInstaller.Session? = null
+    var committed = false
     try {
-        val sessionInfo = packageInstaller.mySessions.firstOrNull{ it.appLabel == key }
+        val sessionInfo = packageInstaller.findReusableSession(key)
         // This needs to be handled to prevent reusing sessions that are not in the active state,
         // which could cause `openRead` to throw an error.
         val existingSessionId = if (sessionInfo != null && sessionInfo.isActive) {
@@ -209,6 +211,7 @@ private suspend fun Context.installPackagesInternal(
 
         emitProgress(notifyId, CommitingSession)
         session!!.commit(pendingIntent.intentSender)
+        committed = true
         // don't abandon if `finally` step is reached after this point
         //session.close()
 
@@ -216,6 +219,9 @@ private suspend fun Context.installPackagesInternal(
         return deferred.await()
     } catch (e: Exception) {
         Log.w(TAG, "Error installing packages", e)
+        if (!committed) {
+            runCatching { session?.abandon() }
+        }
         emitProgress(notifyId, InstallError(e.message ?: "UNKNOWN"))
         throw e
     } finally {
@@ -280,4 +286,21 @@ internal fun Context.configureSplitInstallSessionParams(
             params.setInstallerPackageName(updateOwner)
         }
     }
+}
+
+/**
+ * Look up an active reusable session created by this process for [key].
+ * `mySessions` filters by `installerPackageName == callingPackage`, which omits sessions attributed
+ * to an external update owner (e.g. `com.aurora.store`), so fall back to `allSessions` matched by
+ * [callingUid] (`installerUid` is available on API 33+, matching `vending-app`'s `minSdkVersion`).
+ */
+@RequiresApi(21)
+internal fun PackageInstaller.findReusableSession(
+        key: String,
+        callingUid: Int = Process.myUid(),
+): PackageInstaller.SessionInfo? {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        return allSessions.firstOrNull { it.appLabel == key && it.installerUid == callingUid && it.isActive }
+    }
+    return mySessions.firstOrNull { it.appLabel == key && it.isActive }
 }

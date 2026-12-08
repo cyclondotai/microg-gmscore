@@ -23,6 +23,9 @@ import org.microg.gms.common.PackageUtils
 import org.microg.gms.profile.ProfileManager
 
 private const val TAG = "SplitInstallService"
+private const val KEY_ERROR_CODE = "error_code"
+private const val SPLIT_INSTALL_ERROR_API_NOT_AVAILABLE = -5
+private const val SPLIT_INSTALL_ERROR_INTERNAL = -100
 
 class SplitInstallService : LifecycleService() {
 
@@ -45,21 +48,38 @@ class SplitInstallService : LifecycleService() {
     }
 }
 
-class SplitInstallServiceImpl(private val installManager: SplitInstallManager, private val context: Context, override val lifecycle: Lifecycle) : ISplitInstallService.Stub(),
+class SplitInstallServiceImpl(
+    private val installManager: SplitInstallManager,
+    private val context: Context,
+    override val lifecycle: Lifecycle,
+    private val isSplitInstallEnabled: (Context) -> Boolean = VendingPreferences::isSplitInstallEnabled,
+    private val resolveCallingPackage: (Context, String) -> String = { ctx, target ->
+        PackageUtils.getAndCheckCallingPackage(ctx, target)!!
+    },
+    private val runSplitInstall: suspend (String, List<Bundle>) -> Boolean = installManager::splitInstallFlow,
+) : ISplitInstallService.Stub(),
     LifecycleOwner {
 
     override fun startInstall(targetPackage: String, splits: List<Bundle>, bundle0: Bundle, callback: ISplitInstallServiceCallback) {
-        val packageName = PackageUtils.getAndCheckCallingPackage(context, targetPackage)!!
+        val packageName = resolveCallingPackage(context, targetPackage)
         Log.d(TAG, "startInstall(${splits.joinToString()}) called for $targetPackage")
-        if (VendingPreferences.isSplitInstallEnabled(context)) {
+        if (isSplitInstallEnabled(context)) {
             lifecycleScope.launch {
-                val installStatus = installManager.splitInstallFlow(packageName, splits)
+                val installStatus = runSplitInstall(packageName, splits)
                 Log.d(TAG, "startInstall result $installStatus for $targetPackage")
-                runCatching { callback.onStartInstall(CommonStatusCodes.SUCCESS, Bundle()) }
+                if (installStatus) {
+                    runCatching { callback.onStartInstall(CommonStatusCodes.SUCCESS, Bundle()) }
+                } else {
+                    runCatching {
+                        callback.onError(Bundle().apply { putInt(KEY_ERROR_CODE, SPLIT_INSTALL_ERROR_INTERNAL) })
+                    }
+                }
             }
         } else {
             Log.w(TAG, "startInstall rejected for $packageName, service is disabled")
-            runCatching { callback.onStartInstall(CommonStatusCodes.ERROR, Bundle()) }
+            runCatching {
+                callback.onError(Bundle().apply { putInt(KEY_ERROR_CODE, SPLIT_INSTALL_ERROR_API_NOT_AVAILABLE) })
+            }
         }
     }
 

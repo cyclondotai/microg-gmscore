@@ -60,7 +60,6 @@
             android:key="vending_split_install"
             android:summary="@string/pref_vending_licensing_split_install_summary"
             android:persistent="false"
-            android:dependency="vending_licensing"
             app:iconSpaceReserved="false" />
     </PreferenceCategory>
 
