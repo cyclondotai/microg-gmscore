@@ -33,12 +33,14 @@ class ShowQrCodeActivity : ComponentActivity() {
     private var pages: List<QrCodePage> = emptyList()
     private var page = 0
 
+    private var preferred: String? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         environment = KeyVerifierEnvironment.get(this)
         title = KeyVerifierText.SHOW_TITLE
         page = savedInstanceState?.getInt(STATE_PAGE) ?: 0
-        val preferred = KeyVerifierRoutes.param(intent?.data, PARAM_PACKAGE_NAME) ?: intent?.getStringExtra(EXTRA_CALLING_PACKAGE)
+        preferred = KeyVerifierRoutes.param(intent?.data, PARAM_PACKAGE_NAME) ?: intent?.getStringExtra(EXTRA_CALLING_PACKAGE)
 
         val column = screenColumn()
         column.title(KeyVerifierText.SHOW_TITLE)
@@ -59,12 +61,22 @@ class ShowQrCodeActivity : ComponentActivity() {
         apps = column.label("", KeyVerifierTags.APPS).apply { visibility = View.GONE }
         column.action(KeyVerifierText.SCAN_A_CODE, KeyVerifierTags.SCAN_A_CODE) {
             startActivity(KeyVerifierRoutes.scanIntent(this, null, null, null))
+            finish()
         }
         column.action(KeyVerifierText.DONE, KeyVerifierTags.DONE) { finish() }
+        loadPages()
+    }
 
+    override fun onStart() {
+        super.onStart()
+        loadPages()
+    }
+
+    private fun loadPages() {
+        val preferredPackage = preferred
         environment.background.execute {
             val result = runCatching {
-                ContactKeyQrCodec.encode(environment.store.selfKeys(null).sortedBy { it.ownerPackageName != preferred })
+                ContactKeyQrCodec.encode(environment.store.selfKeys(null).sortedBy { it.ownerPackageName != preferredPackage })
             }
             runOnUiThread { if (!isDestroyed) onPages(result) }
         }
@@ -73,15 +85,25 @@ class ShowQrCodeActivity : ComponentActivity() {
     private fun onPages(result: Result<List<QrCodePage>>) {
         result.onFailure {
             Log.w(TAG, "Verification code failed", it)
+            qr.visibility = View.GONE
+            pageLabel.visibility = View.GONE
+            nextCode.visibility = View.GONE
+            apps.visibility = View.GONE
             noKeys.text = KeyVerifierText.SHOW_ERROR
             noKeys.visibility = View.VISIBLE
         }
         val loaded = result.getOrNull() ?: return
         pages = loaded
         if (loaded.isEmpty()) {
+            qr.visibility = View.GONE
+            pageLabel.visibility = View.GONE
+            nextCode.visibility = View.GONE
+            apps.visibility = View.GONE
+            noKeys.text = KeyVerifierText.SHOW_NO_KEYS
             noKeys.visibility = View.VISIBLE
             return
         }
+        noKeys.visibility = View.GONE
         showPage(page.coerceIn(0, loaded.size - 1))
     }
 

@@ -87,6 +87,7 @@ class ScanQrCodeActivity : ComponentActivity() {
         column.addView(comparisons, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         column.action(KeyVerifierText.SHOW_MY_CODE, KeyVerifierTags.SHOW_MY_CODE) {
             startActivity(KeyVerifierRoutes.showIntent(this, (target as? VerificationTarget.Account)?.packageName))
+            finish()
         }
         column.action(KeyVerifierText.DONE, KeyVerifierTags.DONE) { finish() }
 
