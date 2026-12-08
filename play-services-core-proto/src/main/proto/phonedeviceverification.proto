@@ -1,0 +1,80 @@
+// SPDX-FileCopyrightText: 2026 Cyclon
+// SPDX-License-Identifier: Apache-2.0
+//
+// The read-only part of Google's phone device verification service ("Constellation" backend), which Play services
+// calls on phonedeviceverification-pa.googleapis.com to read numbers the server already verified for this device.
+// Field numbers and types come from Play services 26.45; field and enum names are ours.
+//
+// The full verification RPCs (PhoneDeviceVerification.Sync/Proceed/GetConsent/SetConsent and
+// DeviceGatewayService.Execute) need a DroidGuard result for flow "constellation_verify" and are documented in
+// SPEC.md, not implemented.
+
+syntax = "proto2";
+
+package google.internal.communications.phonedeviceverification.v1;
+
+option java_package = "org.microg.gms.constellation.proto";
+
+service PhoneNumber {
+  rpc GetVerifiedPhoneNumbers(GetVerifiedPhoneNumbersRequest) returns (GetVerifiedPhoneNumbersResponse);
+}
+
+// google.protobuf.Timestamp on the wire.
+message Timestamp {
+  optional int64 seconds = 1;
+  optional int32 nanos = 2;
+}
+
+// Which verified numbers to return; Play services sends [VERIFIED] unless the caller asks otherwise.
+enum PhoneNumberSelection {
+  PHONE_NUMBER_SELECTION_UNSPECIFIED = 0;
+  // Numbers verified for this device.
+  PHONE_NUMBER_SELECTION_VERIFIED = 1;
+  // Numbers provisioned for RCS (rcs_read_option READ_PROVISIONED adds it, READ_PROVISIONED_ONLY sends only it).
+  PHONE_NUMBER_SELECTION_RCS_PROVISIONED = 2;
+}
+
+enum RcsState {
+  RCS_STATE_UNSPECIFIED = 0;
+  RCS_STATE_PROVISIONED = 1;
+}
+
+// Proves the request comes from the Play services instance that owns the Instance ID token.
+message IidTokenAuth {
+  // Play services' Instance ID token for project 745476177629.
+  optional string iid_token = 1;
+  // SHA256withECDSA over "<iid_token>:<seconds>:<nanos>" by Constellation's device key.
+  optional bytes client_signature = 2;
+  // The time the signature covers.
+  optional Timestamp signature_time = 3;
+}
+
+// The app the numbers are read for, so the server can mint an ID token bound to it.
+message RequestInfo {
+  optional string certificate_hash = 1;
+  optional string calling_package = 2;
+  optional string token_nonce = 3;
+}
+
+message GetVerifiedPhoneNumbersRequest {
+  // A random UUID per request.
+  optional string session_id = 1;
+  optional IidTokenAuth iid_token_auth = 2;
+  repeated PhoneNumberSelection selections = 3 [packed = true];
+  optional RequestInfo request_info = 4;
+  // A DroidGuard result for flow "constellation_verify"; Play services 26.45 leaves it out of this RPC by default.
+  optional string droidguard_result = 5;
+}
+
+message VerifiedPhoneNumber {
+  // E.164.
+  optional string phone_number = 1;
+  optional Timestamp verification_time = 2;
+  // A signed statement of the number for RequestInfo's app, when one was asked for.
+  optional string id_token = 3;
+  optional RcsState rcs_state = 4;
+}
+
+message GetVerifiedPhoneNumbersResponse {
+  repeated VerifiedPhoneNumber phone_numbers = 2;
+}
