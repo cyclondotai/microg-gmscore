@@ -10,6 +10,7 @@ import com.google.android.gms.common.api.internal.IStatusCallback
 import com.google.android.gms.credential.manager.common.IBooleanCallback
 import com.google.android.gms.credential.manager.common.IPendingIntentCallback
 import com.google.android.gms.credential.manager.common.ISettingsCallback
+import com.google.android.gms.credential.manager.common.IStringCallback
 import com.google.android.gms.credential.manager.firstparty.internal.ICredentialManagerService
 import com.google.android.gms.credential.manager.invocationparams.CredentialManagerInvocationParams
 import org.junit.Assert.assertEquals
@@ -33,9 +34,10 @@ class ReauthBeforeAutofillingTest {
     private class Recording : ICredentialManagerService.Stub() {
         var asked = false
         var set: Boolean? = null
-        override fun getCredentialManagerIntent(callback: IPendingIntentCallback?, params: CredentialManagerInvocationParams?) = Unit
-        override fun getSetting(callback: ISettingsCallback?, key: String?) = Unit
-        override fun setSetting(callback: IStatusCallback?, key: String?, value: ByteArray?) = Unit
+        override fun getCredentialManagerIntent(callback: IPendingIntentCallback?, params: CredentialManagerInvocationParams?, apiMetadata: ApiMetadata?) = Unit
+        override fun getSetting(callback: ISettingsCallback?, key: String?, apiMetadata: ApiMetadata?) = Unit
+        override fun setSetting(callback: IStatusCallback?, key: String?, value: ByteArray?, apiMetadata: ApiMetadata?) = Unit
+        override fun retrieveSmsOtp(callback: IStringCallback?, apiMetadata: ApiMetadata?) = Unit
         override fun isBiometricReauthBeforeAutofillingRequired(callback: IBooleanCallback?, apiMetadata: ApiMetadata?) { asked = true }
         override fun setIsReauthBeforeAutofillingRequired(callback: IStatusCallback?, required: Boolean, apiMetadata: ApiMetadata?) { set = required }
     }
