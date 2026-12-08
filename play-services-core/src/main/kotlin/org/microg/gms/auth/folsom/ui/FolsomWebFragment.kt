@@ -152,7 +152,10 @@ class FolsomWebFragment : Fragment(), FolsomBridgeHost {
         val context = requireContext().applicationContext
         lifecycleScope.launch {
             when (val outcome = withContext(Dispatchers.IO) { FolsomWebViewHelper.signIn(context, accountName, target) }) {
-                is FolsomSignIn.Load -> webView?.loadUrl(outcome.url)
+                is FolsomSignIn.Load -> {
+                    FolsomWebViewHelper.applyCookies(outcome.cookies)
+                    webView?.loadUrl(outcome.url)
+                }
                 is FolsomSignIn.Resolve -> try { reauthenticate.launch(outcome.intent) }
                     catch (_: Exception) { finish(Activity.RESULT_CANCELED, FolsomJsBridge.ERROR_INVALID_DATA) }
                 FolsomSignIn.Failed -> finish(Activity.RESULT_CANCELED, FolsomJsBridge.ERROR_INVALID_DATA)
