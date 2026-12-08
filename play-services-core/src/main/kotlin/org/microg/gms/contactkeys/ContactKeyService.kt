@@ -119,14 +119,18 @@ internal class ContactKeyServiceImpl(
     override fun updateOrInsertE2eeSelfKey(callback: IContactKeyStatusCallback?, deviceId: String?, accountId: String?, keyValue: ByteArray?) =
         answerStatus("updateOrInsertE2eeSelfKey", callback) {
             requireIds(deviceId, accountId)
-            store.upsertSelfKey(packageName, deviceId!!, accountId!!, requireKey(keyValue))
+            if (store.upsertSelfKey(packageName, deviceId!!, accountId!!, requireKey(keyValue))) {
+                listeners.onSelfKeysChanged(packageName)
+            }
             Status.SUCCESS
         }
 
     override fun removeE2eeSelfKey(callback: IContactKeyStatusCallback?, deviceId: String?, accountId: String?) =
         answerStatus("removeE2eeSelfKey", callback) {
             requireIds(deviceId, accountId)
-            store.removeSelfKey(packageName, deviceId!!, accountId!!)
+            if (store.removeSelfKey(packageName, deviceId!!, accountId!!)) {
+                listeners.onSelfKeysChanged(packageName)
+            }
             Status.SUCCESS
         }
 

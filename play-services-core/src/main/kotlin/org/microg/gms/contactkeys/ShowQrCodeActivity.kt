@@ -34,6 +34,9 @@ class ShowQrCodeActivity : ComponentActivity() {
     private var page = 0
 
     private var preferred: String? = null
+    private val keyObserver: (String, Collection<String>) -> Unit = { _, _ ->
+        runOnUiThread { if (!isDestroyed) loadPages() }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -69,7 +72,13 @@ class ShowQrCodeActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        environment.listeners.addLocalObserver(keyObserver)
         loadPages()
+    }
+
+    override fun onStop() {
+        environment.listeners.removeLocalObserver(keyObserver)
+        super.onStop()
     }
 
     private fun loadPages() {

@@ -67,6 +67,12 @@ internal class AccountKeyListeners(private val store: ContactKeyStore) {
         observers.forEach { runCatching { it(owner, accountIds) } }
     }
 
+    /** Notifies in-process Key Verifier screens when an app updates or removes its own self keys. */
+    fun onSelfKeysChanged(owner: String) {
+        val observers = synchronized(localObservers) { localObservers.toList() }
+        observers.forEach { runCatching { it(owner, emptyList()) } }
+    }
+
     val size: Int get() = synchronized(registrations) { registrations.size }
 
     private fun deliver(registration: Registration) {

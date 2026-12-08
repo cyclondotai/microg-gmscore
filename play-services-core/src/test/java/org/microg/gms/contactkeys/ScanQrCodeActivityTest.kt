@@ -184,6 +184,26 @@ class ScanQrCodeActivityTest {
     }
 
     @Test
+    fun refreshedSelfKeysUpdateComparisonDigitsLive() {
+        store.upsertSelfKey(MESSAGES, "", ALICE, key(10))
+        storeBob(DEVICE, key(20))
+        val activity = launch().get()
+        val before = activity.viewWithTag<TextView>("${KeyVerifierTags.CODE}:0").text.toString()
+        // Messages removes its stale blank-deviceId self key and adds the current device self key after ACTION_LAUNCH.
+        store.removeSelfKey(MESSAGES, "", ALICE)
+        store.upsertSelfKey(MESSAGES, "google_messages_v2", ALICE, key(11))
+        environment.listeners.onSelfKeysChanged(MESSAGES)
+        shadowOf(Looper.getMainLooper()).idle()
+        val expected = ContactKeyNumbers.compute(
+            listOf(ComparedKey(MESSAGES, "google_messages_v2", ALICE, key(11))),
+            listOf(ComparedKey(MESSAGES, DEVICE, BOB, key(20))),
+        )!!
+        val after = activity.viewWithTag<TextView>("${KeyVerifierTags.CODE}:0").text.toString()
+        assertEquals(ContactKeyNumbers.format(expected), after)
+        assertFalse("comparison digits must refresh when self keys change", before == after)
+    }
+
+    @Test
     fun cameraInitFailureFallsBackWithoutCrashing() {
         val activity = launch().get()
         environment.scanners.single().fail(IllegalStateException("CameraX init failed"))
