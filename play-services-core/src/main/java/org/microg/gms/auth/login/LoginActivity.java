@@ -180,7 +180,17 @@ public class LoginActivity extends AssistantActivity {
             reAuthAccount = getIntent().getParcelableExtra(EXTRA_RE_AUTH_ACCOUNT);
             // Cyclon's device account is never signed in again through this exported screen (CYC-927).
             if (reAuthAccount != null && !DeviceAccount.INSTANCE.mayShow(this, reAuthAccount)) reAuthAccount = null;
-            isReAuth = reAuthAccount != null;
+            if (reAuthAccount != null && !java.util.Arrays.asList(AccountManager.get(this).getAccountsByType(reAuthAccount.type)).contains(reAuthAccount)) {
+                reAuthAccount = null;
+            }
+            if (reAuthAccount == null) {
+                // updateCredentials for an account this phone does not have is a bad request.
+                if (response != null) response.onError(AccountManager.ERROR_CODE_BAD_REQUEST, "Account not found");
+                setResult(RESULT_CANCELED);
+                finish();
+                return;
+            }
+            isReAuth = true;
         }
         if (getIntent().hasExtra(EXTRA_TOKEN)) {
             if (getIntent().hasExtra(EXTRA_EMAIL)) {
@@ -372,7 +382,7 @@ public class LoginActivity extends AssistantActivity {
                     public void onResponse(AuthResponse response) {
                         Account account = new Account(response.email, accountType);
                         if (isReAuth && reAuthAccount != null && reAuthAccount.name.equals(account.name)) {
-                            accountManager.removeAccount(account, future -> saveAccount(account, response), null);
+                            updateAccount(account, response);
                         } else {
                             saveAccount(account, response);
                         }
@@ -390,21 +400,24 @@ public class LoginActivity extends AssistantActivity {
                 });
     }
 
+    /**
+     * Re-authentication replaces the account's credentials in place, like Google's updateCredentials. Removing and
+     * re-adding it would run account-removal cleanup on its synced data.
+     */
+    private void updateAccount(Account account, AuthResponse response) {
+        String existingId = accountManager.getUserData(account, "GoogleUserId");
+        if (!TextUtils.isEmpty(existingId) && !TextUtils.isEmpty(response.accountId) && !existingId.equals(response.accountId)) {
+            // Another Google identity now signs in with this address: it is a different account.
+            accountManager.removeAccount(account, future -> saveAccount(account, response), null);
+            return;
+        }
+        accountManager.setPassword(account, response.token);
+        storeAccountData(account, response);
+    }
+
     private void saveAccount(Account account, AuthResponse response) {
         if (accountManager.addAccountExplicitly(account, response.token, null)) {
-            accountManager.setAuthToken(account, "SID", response.Sid);
-            accountManager.setAuthToken(account, "LSID", response.LSid);
-            accountManager.setUserData(account, "flags", "1");
-            accountManager.setUserData(account, "services", response.services);
-            accountManager.setUserData(account, "oauthAccessToken", "1");
-            accountManager.setUserData(account, "firstName", response.firstName);
-            accountManager.setUserData(account, "lastName", response.lastName);
-            if (!TextUtils.isEmpty(response.accountId))
-                accountManager.setUserData(account, "GoogleUserId", response.accountId);
-            org.microg.gms.auth.loginservice.AccountAuthenticator.grantImageStoreAccountVisibility(this, accountManager, account);
-
-            retrieveGmsToken(account);
-            setResult(RESULT_OK);
+            storeAccountData(account, response);
         } else {
             Log.w(TAG, "Account NOT created!");
             runOnUiThread(() -> {
@@ -413,6 +426,22 @@ public class LoginActivity extends AssistantActivity {
             });
             state = -2;
         }
+    }
+
+    private void storeAccountData(Account account, AuthResponse response) {
+        accountManager.setAuthToken(account, "SID", response.Sid);
+        accountManager.setAuthToken(account, "LSID", response.LSid);
+        accountManager.setUserData(account, "flags", "1");
+        accountManager.setUserData(account, "services", response.services);
+        accountManager.setUserData(account, "oauthAccessToken", "1");
+        accountManager.setUserData(account, "firstName", response.firstName);
+        accountManager.setUserData(account, "lastName", response.lastName);
+        if (!TextUtils.isEmpty(response.accountId))
+            accountManager.setUserData(account, "GoogleUserId", response.accountId);
+        org.microg.gms.auth.loginservice.AccountAuthenticator.grantImageStoreAccountVisibility(this, accountManager, account);
+
+        retrieveGmsToken(account);
+        setResult(RESULT_OK);
     }
 
     private void returnSuccessResponse(Account account){
