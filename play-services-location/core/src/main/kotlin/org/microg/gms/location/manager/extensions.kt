@@ -35,6 +35,7 @@ internal val FEATURES = arrayOf(
     Feature("user_service_developer_features", 1),
     Feature("user_service_safety_and_emergency", 1),
     Feature("geofences_with_callback", 1),
+    Feature("inject_location_with_callback", 1),
     Feature("use_safe_parcelable_in_intents", 1)
 )
 

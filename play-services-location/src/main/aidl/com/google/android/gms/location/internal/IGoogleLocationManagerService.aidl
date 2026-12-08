@@ -112,8 +112,8 @@ interface IGoogleLocationManagerService {
     void removeLocationUpdatesWithListener(ILocationListener listener) = 9;
     void removeLocationUpdatesWithIntent(in PendingIntent callbackIntent) = 10;
 
-//    void injectLocation(in Location mockLocation, int injectionType) = 25;
-//    void injectLocationWithCallback(in Location mockLocation, int injectionType, IStatusCallback callback) = 85;
+    void injectLocation(in Location mockLocation, int injectionType) = 25;
+    void injectLocationWithCallback(in Location mockLocation, int injectionType, IStatusCallback callback) = 85;
 
     void setGoogleLocationAccuracy(in SetGoogleLocationAccuracyRequest request, IStatusCallback callback) = 95;
 

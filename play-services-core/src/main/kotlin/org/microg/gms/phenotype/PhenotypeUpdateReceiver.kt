@@ -15,27 +15,26 @@ import android.util.Log
 private const val TAG = "PhenotypeUpdateReceiver"
 
 /**
- * Prompts a running Gboard process to refresh its cached Phenotype configuration after a
- * zero-reboot microG update (`MY_PACKAGE_REPLACED`) or post-unlock boot (`BOOT_COMPLETED`, in
- * case direct-boot-aware Gboard initialized before microG unlocked).
+ * Prompts cached Phenotype clients (Gboard and Android Auto / Gearhead) to refresh their snapshots
+ * after a zero-reboot microG update (`MY_PACKAGE_REPLACED`) or post-unlock boot (`BOOT_COMPLETED`,
+ * covering direct-boot-aware Gboard and ensuring Gearhead refreshes cached snapshots after an OTA).
  *
- * Targets Gboard's dynamically registered runtime receiver (`PhenotypeModule`), which is exported
- * without a sender permission and checks `URGENT`; Gboard's static manifest receiver requires
- * `com.google.android.gms.permission.PHENOTYPE_UPDATE_BROADCAST`, which microG intentionally does
- * not declare (a cold Gboard process fetches flags on `ON_CREATE` at startup anyway).
+ * `com.google.android.gms` declares `com.google.android.gms.permission.PHENOTYPE_UPDATE_BROADCAST`
+ * (matching stock GMS) so Gearhead's static `PhenotypeUpdateBackgroundBroadcastReceiver` accepts
+ * the broadcast and re-fetches its full snapshot (clearing stale cached flags on existing devices).
  *
- * On `MY_PACKAGE_REPLACED`, sends one immediate broadcast plus a single best-effort follow-up
- * after [FOLLOW_UP_DELAY_MS] via `goAsync()` to recover if Gboard's `PhenotypeModule` was already
- * running a fetch against the prior APK and coalesced the immediate trigger. On `BOOT_COMPLETED`,
- * sends only the immediate broadcast with no `goAsync()` hold so Android's ordered boot broadcast
- * is not delayed for downstream receivers.
+ * On `MY_PACKAGE_REPLACED`, sends one immediate broadcast per target plus a single best-effort
+ * follow-up after [FOLLOW_UP_DELAY_MS] via `goAsync()` to recover if a target was already running
+ * a fetch against the prior APK and coalesced the immediate trigger. On `BOOT_COMPLETED`, sends
+ * only the immediate broadcasts with no `goAsync()` hold so Android's ordered boot broadcast is
+ * not delayed for downstream receivers.
  */
 class PhenotypeUpdateReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return
         if (action !in TRIGGER_ACTIONS) return
         val appContext = context.applicationContext ?: context
-        sendGboardUpdate(appContext, action)
+        sendUpdates(appContext, action)
         if (action == Intent.ACTION_MY_PACKAGE_REPLACED) {
             scheduleFollowUp(appContext, action)
         }
@@ -45,7 +44,7 @@ class PhenotypeUpdateReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         val posted = Handler(Looper.getMainLooper()).postDelayed({
             try {
-                sendGboardUpdate(context, "$action/follow-up")
+                sendUpdates(context, "$action/follow-up")
             } finally {
                 pendingResult?.finish()
             }
@@ -55,17 +54,23 @@ class PhenotypeUpdateReceiver : BroadcastReceiver() {
         }
     }
 
-    private fun sendGboardUpdate(context: Context, reason: String) {
+    private fun sendUpdates(context: Context, reason: String) {
+        for ((targetPackage, phenotypeNamespace) in TARGETS) {
+            sendUpdate(context, targetPackage, phenotypeNamespace, reason)
+        }
+    }
+
+    private fun sendUpdate(context: Context, targetPackage: String, phenotypeNamespace: String, reason: String) {
         val update = Intent(ACTION_PHENOTYPE_UPDATE).apply {
-            setPackage(GBOARD_PACKAGE)
-            putExtra(EXTRA_PACKAGE_NAME, GBOARD_PHENOTYPE_PACKAGE)
+            setPackage(targetPackage)
+            putExtra(EXTRA_PACKAGE_NAME, phenotypeNamespace)
             putExtra(EXTRA_URGENT, true)
         }
-        Log.d(TAG, "Notifying $GBOARD_PACKAGE of Phenotype update ($reason)")
+        Log.d(TAG, "Notifying $targetPackage ($phenotypeNamespace) of Phenotype update ($reason)")
         try {
             context.sendBroadcast(update)
         } catch (e: RuntimeException) {
-            Log.w(TAG, "Failed to notify $GBOARD_PACKAGE of Phenotype update ($reason)", e)
+            Log.w(TAG, "Failed to notify $targetPackage of Phenotype update ($reason)", e)
         }
     }
 
@@ -74,6 +79,10 @@ class PhenotypeUpdateReceiver : BroadcastReceiver() {
         const val EXTRA_PACKAGE_NAME = "com.google.android.gms.phenotype.PACKAGE_NAME"
         const val EXTRA_URGENT = "com.google.android.gms.phenotype.URGENT"
         internal const val FOLLOW_UP_DELAY_MS = 1_500L
+        private val TARGETS = listOf(
+            GBOARD_PACKAGE to GBOARD_PHENOTYPE_PACKAGE,
+            GEARHEAD_PACKAGE to GEARHEAD_PACKAGE,
+        )
         private val TRIGGER_ACTIONS = setOf(
             Intent.ACTION_MY_PACKAGE_REPLACED,
             Intent.ACTION_BOOT_COMPLETED,
