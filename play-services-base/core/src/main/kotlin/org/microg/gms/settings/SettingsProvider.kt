@@ -439,7 +439,7 @@ class SettingsProvider : ContentProvider() {
             Vending.BILLING -> getSettingsBoolean(key, false)
             Vending.ASSET_DELIVERY -> getSettingsBoolean(key, false)
             Vending.ASSET_DEVICE_SYNC -> getSettingsBoolean(key, false)
-            Vending.SPLIT_INSTALL -> getSettingsBoolean(key, false)
+            Vending.SPLIT_INSTALL -> getSettingsBoolean(key, true)
             Vending.APPS_INSTALL -> getSettingsBoolean(key, false)
             Vending.APPS_INSTALLER_LIST -> getSettingsString(key, "")
             Vending.PLAY_INTEGRITY_APP_LIST -> getSettingsString(key, "")

@@ -89,36 +89,62 @@ suspend fun HttpClient.requestDownloadUrls(
         headers = headers,
         adapter = GoogleApiResponse.ADAPTER
     )
-    Log.d(TAG, "requestDownloadUrls end response -> $response")
+    Log.d(TAG, "requestDownloadUrls end status=${response.payload?.deliveryResponse?.status}")
 
-    val basePackage = response.payload!!.deliveryResponse!!.deliveryData?.let {
+    val deliveryData = response.payload?.deliveryResponse?.deliveryData ?: return emptyList()
+    val basePackage = deliveryData.let {
         if (it.baseUrl != null && it.baseBytes != null) {
             PackageComponent(packageName, "base", it.baseUrl, it.baseBytes.toLong())
         } else null
     }
-    val splitComponents = response.payload.deliveryResponse!!.deliveryData!!.splitPackages.filter {
-        !it.splitPackageName.isNullOrEmpty() && !it.downloadUrl.isNullOrEmpty()
-    }.map {
+    val splitComponents = deliveryData.splitPackages.filter {
+        !it.splitPackageName.isNullOrEmpty() && !it.downloadUrl.isNullOrEmpty() && it.size != null && it.size > 0
+    }.mapNotNull {
+        val splitName = it.splitPackageName!!
         if (requestSplitPackages != null) {
-            // Only download requested, if specific components were requested
-            requestSplitPackages.firstOrNull { requestComponent ->
-                (it.splitPackageName?.contains(requestComponent) == true || requestComponent.contains(it.splitPackageName!!))
-            }?.let { requestComponent ->
-                PackageComponent(packageName, it.splitPackageName!!, it.downloadUrl!!, it.size!!.toLong())
-            }
+            // Only download splits that match a requested module or language split.
+            if (requestSplitPackages.any { requestComponent -> matchesRequestedSplit(splitName, requestComponent) }) {
+                PackageComponent(packageName, splitName, it.downloadUrl!!, it.size!!.toLong())
+            } else null
         } else {
             // Download all offered components (server chooses)
-            PackageComponent(packageName, it.splitPackageName!!, it.downloadUrl!!, it.size!!.toLong())
+            PackageComponent(packageName, splitName, it.downloadUrl!!, it.size!!.toLong())
         }
     }
 
     val components = if (requestSplitPackages != null) {
         splitComponents
     } else {
-        listOf(basePackage) + splitComponents
-    }.filterNotNull()
+        listOfNotNull(basePackage) + splitComponents
+    }
 
-    Log.d(TAG, "requestDownloadUrls end -> $components")
+    Log.d(TAG, "requestDownloadUrls end -> ${components.size} component(s)")
 
     return components
+}
+
+internal fun matchesRequestedSplit(splitPackageName: String, requestComponent: String): Boolean {
+    if (splitPackageName == requestComponent) return true
+    if (requestComponent.startsWith(SPLIT_LANGUAGE_TAG)) {
+        val tag = requestComponent.removePrefix(SPLIT_LANGUAGE_TAG)
+        val normalized = tag.replace('-', '_').lowercase(java.util.Locale.ROOT)
+        val primary = normalized.substringBefore('_')
+        val lowerSplit = splitPackageName.lowercase(java.util.Locale.ROOT)
+        val candidates = buildSet {
+            add("$SPLIT_LANGUAGE_TAG$normalized")
+            add(requestComponent.lowercase(java.util.Locale.ROOT))
+            if (primary.isNotEmpty()) add("$SPLIT_LANGUAGE_TAG$primary")
+        }
+        return candidates.any { candidate ->
+            lowerSplit == candidate || lowerSplit.endsWith(".$candidate")
+        }
+    }
+    return splitPackageName.startsWith("$requestComponent.")
+}
+
+internal fun allRequestedSplitsCovered(
+    requestedSplits: List<String>,
+    components: List<PackageComponent>,
+): Boolean = requestedSplits.all { requestComponent ->
+    components.any { matchesRequestedSplit(it.componentName, requestComponent) }
 }

@@ -34,6 +34,9 @@ class GearheadPhenotypeFlagsTest {
     private val serviceDescriptor = "com.google.android.gms.phenotype.internal.IPhenotypeService"
     private val callbacksDescriptor = "com.google.android.gms.phenotype.internal.IPhenotypeCallbacks"
     private val gearheadNamespace = "com.google.android.projection.gearhead"
+    private val gsaPackage = "com.google.android.googlequicksearchbox"
+    private val gsaAutoLibrariesNamespace = "assistant_auto_tng_libraries_device#$gsaPackage"
+    private val gsaAssistantDeviceNamespace = "com.google.android.apps.search.assistant.device#$gsaPackage"
 
     private val txGetConfigurationSnapshotWithToken = IBinder.FIRST_CALL_TRANSACTION + 10 // tx 11
     private val txRegisterSync = IBinder.FIRST_CALL_TRANSACTION + 12 // tx 13
@@ -96,6 +99,14 @@ class GearheadPhenotypeFlagsTest {
         )
         assertEquals(Flag.DATA_TYPE_STRING, snapshotFlags.getValue("LegacyFrx__frx_tts_package").dataType)
         assertEquals("", snapshotFlags.getValue("LegacyFrx__frx_tts_package").string)
+        assertEquals(
+            Flag.DATA_TYPE_LONG,
+            snapshotFlags.getValue("Messaging__maximum_smart_action_display_text_length").dataType,
+        )
+        assertEquals(
+            25L,
+            snapshotFlags.getValue("Messaging__maximum_smart_action_display_text_length").getLong(),
+        )
 
         var registerSync: Configurations? = null
         transactSync(binder, txRegisterSync) { data ->
@@ -142,6 +153,50 @@ class GearheadPhenotypeFlagsTest {
                 it.action == PhenotypeUpdateReceiver.ACTION_PHENOTYPE_UPDATE && it.`package` == gearheadNamespace
             },
         )
+    }
+
+    @Test
+    fun gsaAutoLibrariesSnapshotEnablesSmartActionsAndBroadcastsUpdate() {
+        val binder = PhenotypeServiceImpl(gsaPackage).asBinder()
+
+        var snapshot: Configurations? = null
+        transactSync(binder, txGetConfigurationSnapshotWithToken) { data ->
+            data.writeStrongInterface(configurationCallback { snapshot = it })
+            data.writeString(gsaAutoLibrariesNamespace)
+            data.writeString("")
+            data.writeString(null)
+        }
+        val flags = requireNotNull(snapshot).field4.flatMap { it.flags.toList() }.associateBy { it.name }
+        assertEquals(Flag.DATA_TYPE_BOOL, flags.getValue("45430851").dataType)
+        assertTrue(flags.getValue("45430851").bool)
+
+        var assistantDeviceSnapshot: Configurations? = null
+        transactSync(binder, txGetConfigurationSnapshotWithToken) { data ->
+            data.writeStrongInterface(configurationCallback { assistantDeviceSnapshot = it })
+            data.writeString(gsaAssistantDeviceNamespace)
+            data.writeString("")
+            data.writeString(null)
+        }
+        val deviceFlags = requireNotNull(assistantDeviceSnapshot).field4.flatMap { it.flags.toList() }.associateBy { it.name }
+        assertEquals(Flag.DATA_TYPE_STRING, deviceFlags.getValue("45461903").dataType)
+        assertEquals("/system/etc/textclassifier/textclassifier.en.model", deviceFlags.getValue("45461903").string)
+        assertEquals(Flag.DATA_TYPE_STRING, deviceFlags.getValue("45429862").dataType)
+        assertEquals("/system/etc/textclassifier/lang_id.model", deviceFlags.getValue("45429862").string)
+
+        val app = RuntimeEnvironment.getApplication()
+        val shadowApp = shadowOf(app)
+        shadowApp.clearBroadcastIntents()
+        PhenotypeUpdateReceiver().onReceive(app, Intent(Intent.ACTION_BOOT_COMPLETED))
+        ShadowLooper.idleMainLooper(10, TimeUnit.SECONDS)
+        val gsaUpdates = shadowApp.broadcastIntents.filter {
+            it.action == PhenotypeUpdateReceiver.ACTION_PHENOTYPE_UPDATE && it.`package` == gsaPackage
+        }
+        assertEquals(2, gsaUpdates.size)
+        assertEquals(
+            setOf(gsaAutoLibrariesNamespace, gsaAssistantDeviceNamespace),
+            gsaUpdates.map { it.getStringExtra(PhenotypeUpdateReceiver.EXTRA_PACKAGE_NAME) }.toSet(),
+        )
+        assertTrue(gsaUpdates.all { it.getBooleanExtra(PhenotypeUpdateReceiver.EXTRA_URGENT, false) })
     }
 
     @Test
