@@ -25,7 +25,6 @@ internal fun testPrefs(): SharedPreferences =
 /** Registers with a counter instead of Google, returning `<appid>:token-<sender>-<n>` like register3. */
 internal class FakeRegistrar(var checkinAndroidId: Long = 4242L) : IidRegistrar {
     val registrations = mutableListOf<Pair<String, Map<String, String>>>()
-    var gcmInGmsToken: String? = null
     var failure: IOException? = null
 
     override suspend fun androidId(): Long = checkinAndroidId
@@ -35,9 +34,6 @@ internal class FakeRegistrar(var checkinAndroidId: Long = 4242L) : IidRegistrar 
         registrations += sender to extras
         return "${extras["appid"]}:token-$sender-${registrations.size}"
     }
-
-    override fun gcmInGmsToken(sender: String, androidId: Long): String? =
-        gcmInGmsToken?.takeIf { sender == ConstellationProjects.READ_ONLY.toString() }
 }
 
 /** A lifecycle that is already resumed, for the binder implementations' coroutine scope. */

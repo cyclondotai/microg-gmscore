@@ -54,9 +54,9 @@ internal fun storedConsentValue(consentValue: Int): Int? = when (consentValue) {
 internal data class StoredConsent(val value: Int, val version: Int, val timeMillis: Long, val source: String?)
 
 /**
- * The consent answers Asterism clients recorded on this phone, one per client. Play services also sends them to the
- * verification backend (PhoneDeviceVerification.SetConsent, which needs a DroidGuard result); microG keeps them on
- * the phone only.
+ * The consent answers Asterism clients recorded on this phone, one per client. Play services sends a phone number
+ * verification consent to the verification backend right away (PhoneDeviceVerification.SetConsent); microG sends it
+ * when a full verification finds the server without one ([AsterismPnvConsents], [ConstellationVerifier]).
  */
 internal class AsterismConsentStore(private val prefs: SharedPreferences, private val now: () -> Long = System::currentTimeMillis) {
 
@@ -75,6 +75,10 @@ internal class AsterismConsentStore(private val prefs: SharedPreferences, privat
         )
     }
 
+    /** The consent version name (such as PHONE_VERIFICATION_INTL_SMS_CALLS) the app sent with its consent, if any. */
+    fun pnvConsentVersion(client: Int, ownerPackage: String = ""): String? =
+        prefs.getString("${keyPrefix(client, ownerPackage)}.pnv_version", null)
+
     /** Records [request] (already checked with [asterismProblemWith]) scoped to [ownerPackage] and returns what was stored. */
     fun record(request: SetAsterismConsentRequest, ownerPackage: String = ""): StoredConsent {
         val prefix = keyPrefix(request.asterismClient, ownerPackage)
@@ -91,6 +95,7 @@ internal class AsterismConsentStore(private val prefs: SharedPreferences, privat
             .putInt("$prefix.version", consent.version)
             .putLong("$prefix.time", consent.timeMillis)
             .putString("$prefix.source", consent.source)
+            .putString("$prefix.pnv_version", @Suppress("DEPRECATION") request.extras?.get(EXTRA_PNV_CONSENT_VERSION)?.toString())
             .apply()
         return consent
     }

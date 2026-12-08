@@ -42,10 +42,9 @@ private const val TAG = "GmsConstellation"
  * tokens, SIM verification capabilities and reads of verified phone numbers.
  *
  * Google Messages asks it for Play services' token for project 466216207879 before it provisions RCS and retries
- * forever without one (CYC-3310). A full phone number verification (Google's Sync/Proceed flow with SMS or carrier
- * challenges) needs a DroidGuard result and is not implemented: such requests are answered from the numbers the
- * server already verified for this instance, or fail with [ConstellationStatusCodes.API_DISABLED] (see
- * [ConstellationOperations.verify]).
+ * forever without one (CYC-3310). A full phone number verification (UPI mode 5, Google Messages' am_profiles) runs
+ * Play services' Sync/Proceed flow with SMS or carrier challenges ([ConstellationVerifier], CYC-4248); when it
+ * verifies nothing, the request fails with [ConstellationStatusCodes.API_DISABLED] (see [ConstellationOperations.verify]).
  *
  * Only microG itself and Google-signed first-party apps may call it (matching Play services 26.45), protecting
  * Play services' shared IID tokens, device-key signatures, verified numbers and privileged SIM/IMSI reads.
@@ -74,6 +73,7 @@ internal class ConstellationOperations(
     private val reader: VerifiedNumbersReader,
     private val store: VerifiedNumberStore,
     private val activeSims: () -> List<ActiveSim>,
+    private val fullVerifier: FullVerifier? = null,
 ) {
     suspend fun getIidToken(request: GetIidTokenRequest?): Pair<Status, GetIidTokenResponse?> = try {
         val token = iidTokens.token(request?.projectNumber ?: ConstellationProjects.DEFAULT, request?.forceRefresh == true)
@@ -105,7 +105,7 @@ internal class ConstellationOperations(
             callingPackage = callingPackage,
             tokenNonce = request?.idTokenRequest?.tokenNonce,
         )
-        val (status, numbers) = verify(route, readRequest)
+        val (status, numbers) = verify(route, readRequest) { FullVerificationRequest.from(request, callingPackage) }
         status to VerifyPhoneNumberResponse(numbers.map { it.toPhoneNumberVerification() }.toTypedArray(), Bundle.EMPTY)
     } catch (e: Exception) {
         Log.w(TAG, "verifyPhoneNumber failed: ${e.javaClass.simpleName}: ${e.message}")
@@ -121,7 +121,7 @@ internal class ConstellationOperations(
             callingPackage = callingPackage,
             tokenNonce = extras?.getString(EXTRA_TOKEN_NONCE),
         )
-        val (status, numbers) = verify(route, readRequest)
+        val (status, numbers) = verify(route, readRequest) { FullVerificationRequest.fromBundle(extras, callingPackage) }
         status to numbers.map { it.toPhoneNumberInfo() }
     } catch (e: Exception) {
         Log.w(TAG, "verifyPhoneNumberV1 failed: ${e.javaClass.simpleName}: ${e.message}")
@@ -129,28 +129,37 @@ internal class ConstellationOperations(
     }
 
     /**
-     * A full verification microG cannot finish (no number verified yet, or the read failed) is answered with
+     * A full verification first reads the numbers the server already verified for this instance (one call, no SMS);
+     * when there are none it runs Play services' Sync/Proceed flow ([fullVerifier]). One that still verifies nothing
+     * (no SIM, a rejected Sync, an unsupported or failed challenge) is answered with
      * [ConstellationStatusCodes.API_DISABLED], not Play services' [ConstellationStatusCodes.NO_NUMBER_VERIFIED]:
      * Google Messages' UPI step (`VerifyMsisdnState`) retries 7, 8, 20 and 5002 forever, and falls back to its
      * carrier (header enrichment, IMSI, SMS OTP) provisioning on any other code unless the carrier requires UPI.
      */
-    private suspend fun verify(route: VerifyRoute, request: ReadRequest): Pair<Status, List<VerifiedNumber>> {
+    private suspend fun verify(route: VerifyRoute, request: ReadRequest, fullRequest: () -> FullVerificationRequest): Pair<Status, List<VerifiedNumber>> {
         if (route == VerifyRoute.LOCAL_READ) return Status.SUCCESS to store.load()
         val numbers = try {
             reader.read(request).also { store.save(it) }
         } catch (e: Exception) {
             Log.w(TAG, "Read of verified numbers failed: ${e.javaClass.simpleName}: ${e.message}")
-            return if (route == VerifyRoute.READ_ONLY) {
-                Status(ConstellationStatusCodes.READ_FAILED, e.message) to emptyList()
-            } else {
-                fullVerificationUnavailable()
-            }
+            if (route == VerifyRoute.READ_ONLY) return Status(ConstellationStatusCodes.READ_FAILED, e.message) to emptyList()
+            emptyList()
         }
-        if (route == VerifyRoute.FULL && numbers.isEmpty()) {
-            // Play services would now verify the SIM's number with Google (SMS or carrier challenge behind DroidGuard).
+        if (route == VerifyRoute.FULL && numbers.isEmpty()) return fullVerification(fullRequest())
+        return Status.SUCCESS to numbers
+    }
+
+    private suspend fun fullVerification(request: FullVerificationRequest): Pair<Status, List<VerifiedNumber>> {
+        val verifier = fullVerifier ?: return fullVerificationUnavailable()
+        val verified = try {
+            verifier.verify(request)
+        } catch (e: Exception) {
+            Log.w(TAG, "Phone number verification failed: ${e.javaClass.simpleName}: ${e.message}")
             return fullVerificationUnavailable()
         }
-        return Status.SUCCESS to numbers
+        if (verified.isEmpty()) return fullVerificationUnavailable()
+        store.save(verified)
+        return Status.SUCCESS to verified
     }
 
     private fun fullVerificationUnavailable(): Pair<Status, List<VerifiedNumber>> =
@@ -167,6 +176,7 @@ internal class ConstellationOperations(
                 reader = GrpcVerifiedNumbersReader(context.applicationContext),
                 store = VerifiedNumberStore.get(context),
                 activeSims = { readActiveSims(context.applicationContext) },
+                fullVerifier = ConstellationVerifier.get(context),
             )
         }
     }

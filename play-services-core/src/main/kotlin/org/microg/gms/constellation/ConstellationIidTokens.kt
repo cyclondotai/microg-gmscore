@@ -18,8 +18,6 @@ import kotlinx.coroutines.withContext
 import org.microg.gms.checkin.LastCheckinInfo
 import org.microg.gms.common.Constants
 import org.microg.gms.gcm.GcmConstants
-import org.microg.gms.gcm.KEY_GCM_ANDROID_ID
-import org.microg.gms.gcm.KEY_GCM_REG_ID
 import org.microg.gms.gcm.RegisterRequest
 import org.microg.gms.gcm.ensureCheckinIsUpToDate
 import java.io.IOException
@@ -36,10 +34,8 @@ private const val PREFS_NAME = "constellation_iid"
 private const val KEY_RSA_PRIVATE = "rsa_private"
 private const val KEY_RSA_PUBLIC = "rsa_public"
 private const val KEY_TOKEN_PREFIX = "token|"
+/** Written by builds that reused GcmInGmsService's registration; dropped on first use. */
 private const val KEY_INVALIDATED_GCM_TOKEN = "invalidated_gcm_token"
-
-/** microG's GCM-in-GMS registration (GcmInGmsService), reused for the sender they share. */
-private const val GCM_IN_GMS_PREFS = "com.google.android.gcm"
 
 /** How long Play services keeps its own Instance ID tokens (7 days). */
 internal const val IID_TOKEN_MAX_AGE_MILLIS = 7L * 24 * 60 * 60 * 1000
@@ -90,9 +86,6 @@ internal interface IidRegistrar {
 
     /** Registers and returns the token; [extras] are sent as `X-<name>` form fields. Throws [IOException] on failure. */
     suspend fun register(sender: String, extras: Map<String, String>): String
-
-    /** The token microG's GCM-in-GMS service registered for [sender], when it has one for [androidId]. */
-    fun gcmInGmsToken(sender: String, androidId: Long): String? = null
 }
 
 /**
@@ -104,6 +97,12 @@ internal interface IidRegistrar {
  * credentials. No DroidGuard or attestation result is part of this registration. Tokens are cached for 7 days and
  * renewed when the Android ID or Play services' version changes, when a caller forces a refresh, and when Google's
  * Instance ID service resets or invalidates them ([onInstanceIdEvent], or an `RST` answer to a registration).
+ *
+ * Every token, including the one for [ConstellationProjects.READ_ONLY], is registered here with `appid` set to the
+ * Instance ID, so all of them start with `<Instance ID>:`. The verification backend ties the device key a Sync
+ * registers (with the [ConstellationProjects.DEFAULT] token) to that Instance ID and checks the read-only token's
+ * signature against it. microG's GcmInGmsService also registers sender 745476177629, but without `appid`; handing out
+ * that registration made GetVerifiedPhoneNumbers fail with "could not verify iid_token" (CYC-4248).
  */
 internal class ConstellationIidTokens(
     private val prefs: SharedPreferences,
@@ -130,50 +129,18 @@ internal class ConstellationIidTokens(
     suspend fun onInstanceIdEvent(event: IidEvent) = withContext(Dispatchers.IO) {
         lock.withLock {
             when (event) {
-                IidEvent.RESET -> {
-                    invalidateReusedGcmToken()
-                    resetIdentity("reset by the server")
-                }
-                IidEvent.RESET_IF_REGISTERED -> {
-                    val hasReused = activeReusedGcmToken() != null
-                    if (tokenKeys().isNotEmpty() || hasReused) {
-                        invalidateReusedGcmToken()
-                        resetIdentity("full reset by the server")
-                    }
-                }
-                IidEvent.DROP_TOKENS -> {
-                    invalidateReusedGcmToken()
-                    dropTokens()
-                }
+                IidEvent.RESET -> resetIdentity("reset by the server")
+                IidEvent.RESET_IF_REGISTERED -> if (tokenKeys().isNotEmpty()) resetIdentity("full reset by the server")
+                IidEvent.DROP_TOKENS -> dropTokens()
             }
         }
-    }
-
-    private suspend fun activeReusedGcmToken(): String? {
-        val androidId = runCatching { registrar.androidId() }.getOrDefault(0L)
-        if (androidId == 0L) return null
-        val token = registrar.gcmInGmsToken(ConstellationProjects.READ_ONLY.toString(), androidId) ?: return null
-        return token.takeIf { it != prefs.getString(KEY_INVALIDATED_GCM_TOKEN, null) }
-    }
-
-    private suspend fun invalidateReusedGcmToken() {
-        val androidId = runCatching { registrar.androidId() }.getOrDefault(0L)
-        if (androidId == 0L) return
-        val token = registrar.gcmInGmsToken(ConstellationProjects.READ_ONLY.toString(), androidId) ?: return
-        prefs.edit().putString(KEY_INVALIDATED_GCM_TOKEN, token).commit()
     }
 
     private suspend fun tokenLocked(sender: Long, forceRefresh: Boolean): IidToken {
         val senderId = sender.toString()
         val androidId = registrar.androidId()
         if (androidId == 0L) throw IOException("Phone has not checked in")
-        registrar.gcmInGmsToken(senderId, androidId)?.let { token ->
-            if (forceRefresh) {
-                prefs.edit().putString(KEY_INVALIDATED_GCM_TOKEN, token).commit()
-            } else if (token != prefs.getString(KEY_INVALIDATED_GCM_TOKEN, null)) {
-                return IidToken(token, token.substringBefore(':', instanceId()))
-            }
-        }
+        if (prefs.contains(KEY_INVALIDATED_GCM_TOKEN)) prefs.edit().remove(KEY_INVALIDATED_GCM_TOKEN).apply()
         val cached = CachedToken.parse(prefs.getString(KEY_TOKEN_PREFIX + senderId, null))
         if (cached != null && cached.isValid(now(), versionCode, androidId)) {
             val refreshDue = forceRefresh && now() - cached.timeMillis >= IID_FORCE_REFRESH_MIN_AGE_MILLIS
@@ -324,16 +291,5 @@ private class CheckinIidRegistrar(private val context: Context) : IidRegistrar {
         extras.forEach { (name, value) -> request.extraParam(name, value) }
         val response = request.response
         response.token?.takeIf { it.isNotEmpty() } ?: throw IOException(response.responseText ?: "No registration token")
-    }
-
-    /**
-     * microG's GCM-in-GMS service already keeps Play services' registration for sender 745476177629 (two-step
-     * sign-in prompts and Chime notifications ride on it). Reusing it keeps one registration for that sender.
-     */
-    override fun gcmInGmsToken(sender: String, androidId: Long): String? {
-        if (sender != ConstellationProjects.READ_ONLY.toString()) return null
-        val prefs = context.getSharedPreferences(GCM_IN_GMS_PREFS, Context.MODE_PRIVATE)
-        if (prefs.getLong(KEY_GCM_ANDROID_ID, 0) != androidId) return null
-        return prefs.getString(KEY_GCM_REG_ID, null)?.takeIf { it.isNotEmpty() }
     }
 }

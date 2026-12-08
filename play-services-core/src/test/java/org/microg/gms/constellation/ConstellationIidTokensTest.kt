@@ -116,14 +116,6 @@ class ConstellationIidTokensTest {
     }
 
     @Test
-    fun forcedRefreshOfTheReadOnlySenderReplacesStaleGcmInGmsRegistration() = runBlocking {
-        val registrar = FakeRegistrar().apply { gcmInGmsToken = "legacyid:APA91-legacy" }
-        val token = tokens(registrar).token(ConstellationProjects.READ_ONLY, forceRefresh = true)
-        assertNotEquals("legacyid:APA91-legacy", token.token)
-        assertEquals(1, registrar.registrations.size)
-    }
-
-    @Test
     fun tokensArePerSender() = runBlocking {
         val registrar = FakeRegistrar()
         val tokens = tokens(registrar)
@@ -176,31 +168,38 @@ class ConstellationIidTokensTest {
         assertEquals(1, registrar.registrations.size)
     }
 
+    /**
+     * CYC-4248: the read-only token must be an Instance ID token of the same Instance ID as the Sync token (appid set),
+     * not GcmInGmsService's appid-less registration, or GetVerifiedPhoneNumbers answers "could not verify iid_token".
+     */
     @Test
-    fun readOnlySenderReusesTheGcmInGmsRegistration() = runBlocking {
-        val registrar = FakeRegistrar().apply { gcmInGmsToken = "legacyid:APA91-legacy" }
-        val token = tokens(registrar).token(ConstellationProjects.READ_ONLY)
-        assertEquals("legacyid:APA91-legacy", token.token)
-        assertEquals("legacyid", token.instanceId)
-        assertTrue(registrar.registrations.isEmpty())
+    fun readOnlySenderGetsAnInstanceIdTokenOfTheSyncInstance() = runBlocking {
+        val registrar = FakeRegistrar()
+        val tokens = tokens(registrar)
+        val readOnly = tokens.token(ConstellationProjects.READ_ONLY)
+        val sync = tokens.token(ConstellationProjects.DEFAULT)
+        assertEquals(readOnly.instanceId, sync.instanceId)
+        assertTrue(readOnly.token.startsWith("${tokens.instanceId()}:"))
+        assertTrue(sync.token.startsWith("${tokens.instanceId()}:"))
+        val (sender, extras) = registrar.registrations.first()
+        assertEquals(ConstellationProjects.READ_ONLY.toString(), sender)
+        assertEquals(tokens.instanceId(), extras["appid"])
+        assertEquals("GCM", extras["scope"])
     }
 
     @Test
-    fun resetAndForceRefreshInvalidateReusedGcmInGmsToken() = runBlocking {
-        val registrar = FakeRegistrar().apply { gcmInGmsToken = "legacyid:APA91-legacy" }
-        val tokens = tokens(registrar)
-        assertEquals("legacyid:APA91-legacy", tokens.token(ConstellationProjects.READ_ONLY).token)
-
+    fun readOnlyTokenIsRegisteredAgainForANewInstanceId() = runBlocking {
+        val prefs = testPrefs()
+        prefs.edit().putString("invalidated_gcm_token", "legacy:APA91-legacy").commit()
+        val registrar = FakeRegistrar()
+        val tokens = tokens(registrar, prefs)
+        val before = tokens.token(ConstellationProjects.READ_ONLY)
+        assertTrue("an old build's reuse marker is dropped", !prefs.contains("invalidated_gcm_token"))
         tokens.onInstanceIdEvent(IidEvent.RESET)
-        val afterReset = tokens.token(ConstellationProjects.READ_ONLY)
-        assertNotEquals("legacyid:APA91-legacy", afterReset.token)
-        assertEquals(1, registrar.registrations.size)
-        assertEquals(ConstellationProjects.READ_ONLY.toString(), registrar.registrations.single().first)
-
-        // If GCM-in-GMS later gets a brand-new registration, forceRefresh still bypasses it.
-        registrar.gcmInGmsToken = "newlegacy:APA91-new"
-        val forced = tokens.token(ConstellationProjects.READ_ONLY, forceRefresh = true)
-        assertNotEquals("newlegacy:APA91-new", forced.token)
+        val after = tokens.token(ConstellationProjects.READ_ONLY)
+        assertNotEquals(before.instanceId, after.instanceId)
+        assertTrue(after.token.startsWith("${after.instanceId}:"))
+        assertEquals(2, registrar.registrations.size)
     }
 
     @Test
