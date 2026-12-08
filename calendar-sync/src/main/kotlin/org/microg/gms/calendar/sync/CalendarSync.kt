@@ -129,6 +129,9 @@ interface CalendarStore {
     fun reconcile(calendar: RemoteCalendar, present: Set<String>, timeMin: Long?): Int = reconcile(calendar, present)
     fun checkpoint(calendar: String, value: String)
     fun reconcileCalendars(present: Set<String>) {}
+    /** Return true when a full download of [calendar] must fetch all history (no timeMin window), e.g. replacing a
+     * foreign copy on hand-back so older events still in Google are not lost when the old copy is removed. */
+    fun fullHistory(calendar: RemoteCalendar): Boolean = false
     /** The run's complete calendar list from Google, before any calendar is synced. */
     fun calendarList(calendars: List<RemoteCalendar>) {}
     /** This run has stored [calendar]'s download (or it does not sync events): nothing of it is missing from the store. */
@@ -266,10 +269,12 @@ class CalendarSync(private val api: CalendarApi, private val store: CalendarStor
             if (store.event(calendar, event)) stored++ else retained++
         }
         while (true) {
-            val timeMin = if (checkpoint == null) windowStart(clock()) else null
+            val timeMin = if (checkpoint == null && !store.fullHistory(calendar)) windowStart(clock()) else null
             downloadTimeMin = timeMin
             present.clear(); unreadable.clear(); skippedDirtyIds.clear()
-            // An exception is applied after every master of this download, so its series is already stored.
+            // Apply an exception as soon as its series has arrived in this download so large calendars do not buffer
+            // every exception until the last page; only out-of-order exceptions wait for their master.
+            val seenMasters = mutableSetOf<String>()
             val exceptions = mutableListOf<RemoteEvent>()
             try {
                 val pages = mutableSetOf<String>()
@@ -281,7 +286,24 @@ class CalendarSync(private val api: CalendarApi, private val store: CalendarStor
                     unreadable += response.unreadable
                     for (event in response.events) {
                         present += event.id
-                        if (event.masterId == null) apply(event) else exceptions += event
+                        if (event.masterId == null) {
+                            apply(event)
+                            seenMasters += event.id
+                        } else if (event.masterId in seenMasters) {
+                            apply(event)
+                        } else {
+                            exceptions += event
+                        }
+                    }
+                    if (exceptions.isNotEmpty()) {
+                        val ready = exceptions.iterator()
+                        while (ready.hasNext()) {
+                            val pending = ready.next()
+                            if (pending.masterId in seenMasters) {
+                                apply(pending)
+                                ready.remove()
+                            }
+                        }
                     }
                     page = response.next
                     check(page == null || pages.add(page))

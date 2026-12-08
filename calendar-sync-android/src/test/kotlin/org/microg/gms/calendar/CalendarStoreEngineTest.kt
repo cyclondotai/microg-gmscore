@@ -1269,19 +1269,26 @@ class CalendarStoreEngineTest {
         override fun calendars(page: String?) = CalendarPage(calendarList ?: listOf(calendar), null)
         val checkpoints = mutableListOf<String?>()
         val checkpointsBy = linkedMapOf<String, MutableList<String?>>()
+        val timeMins = mutableListOf<Long?>()
+        var enforceTimeMin = false
         var failEvents = false
         val failCalendars = mutableMapOf<String, Int>()
         /** Events the download reports it could not read (EventPage.unreadable). */
         var unreadable = emptyList<String>()
         /** Write replies list only this account's entry, flagged attendeesOmitted (more guests than maxAttendees). */
         var partialReplies = false
-        override fun events(calendar: RemoteCalendar, checkpoint: String?, page: String?): EventPage {
+        override fun events(calendar: RemoteCalendar, checkpoint: String?, page: String?): EventPage =
+            events(calendar, checkpoint, page, null)
+        override fun events(calendar: RemoteCalendar, checkpoint: String?, page: String?, timeMin: Long?): EventPage {
             check(!failEvents) { "fixture" }
             checkpointsBy.getOrPut(calendar.id) { mutableListOf() } += checkpoint
             failCalendars[calendar.id]?.let { throw CalendarRequestException(it) }
             if (calendar.id != this@CalendarStoreEngineTest.calendar.id) return EventPage(emptyList(), null, "token-${calendar.id}")
             checkpoints += checkpoint
-            return EventPage(remote.values.toList(), null, "token-$revision", unreadable)
+            timeMins += timeMin
+            val list = if (enforceTimeMin && timeMin != null) remote.values.filter { (it.end?.millis ?: Long.MAX_VALUE) >= timeMin }
+                else remote.values.toList()
+            return EventPage(list, null, "token-$revision", unreadable)
         }
         /** Google's answer to the next GET: failed with this status. */
         var failNextGet: Int? = null
@@ -1626,6 +1633,101 @@ class CalendarStoreEngineTest {
         assertNoFailure(gone)
         assertEquals(0, gone.conflicts)
         assertEquals(0, count(Events.CONTENT_URI, "${Events._ID}=?", id.toString()))
+    }
+
+    // Zero-length timed events (DTEND == DTSTART) upload cleanly; zero-length all-day events stay unsupported.
+    @Test fun zeroLengthTimedEventUploadsWhileZeroLengthAllDayStaysUnsupported() {
+        val calId = row(seed(event())).getAsLong(Events.CALENDAR_ID)
+        val at = event().start!!.millis
+        val timedId = ContentUris.parseId(requireNotNull(client.insert(Events.CONTENT_URI, ContentValues().apply {
+            put(Events.CALENDAR_ID, calId); put(Events.TITLE, "Instant ping"); put(Events.DTSTART, at)
+            put(Events.DTEND, at); put(Events.EVENT_TIMEZONE, "UTC"); put(Events.DIRTY, 1)
+        })))
+        val day = 1_760_054_400_000L
+        val allDayId = ContentUris.parseId(requireNotNull(client.insert(Events.CONTENT_URI, ContentValues().apply {
+            put(Events.CALENDAR_ID, calId); put(Events.TITLE, "Bad all-day"); put(Events.DTSTART, day)
+            put(Events.DTEND, day); put(Events.ALL_DAY, 1); put(Events.EVENT_TIMEZONE, "UTC"); put(Events.DIRTY, 1)
+        })))
+        val report = sync()
+        assertNoFailure(report)
+        assertEquals(1, report.uploaded); assertEquals(1, report.failedUploads)
+        assertEquals(1, api.creates)
+        val createdId = row(timedId).getAsString(Events._SYNC_ID)
+        assertNotNull(createdId)
+        assertEquals(at, api.remote[createdId]!!.end!!.millis)
+        assertEquals(0, row(timedId).getAsInteger(Events.DIRTY).toInt())
+        assertNull(row(allDayId).getAsString(Events._SYNC_ID))
+        assertEquals(0, row(allDayId).getAsInteger(Events.DIRTY).toInt())
+    }
+
+    // Etar "this event only" omits guest-policy columns, so CalendarProvider2 fills provider defaults (1, 0, 1) even on a
+    // series where guestsCanModify = true. The occurrence still uploads; explicit non-default guest-policy edits do not.
+    @Test fun etarOccurrenceWithProviderGuestDefaultsUploadsForGuestsCanModifySeries() {
+        val json = JSONObject(requireNotNull(event("master").raw))
+            .put("recurrence", JSONArray().put("RRULE:FREQ=DAILY;COUNT=3"))
+            .put("guestsCanModify", true)
+        val base = GoogleCalendarApi.parseEvent(json, calendar)
+        val master = seed(base)
+        val (occurrence, original) = exception(master, "moved occurrence")
+        // CalendarProvider2 default on insert when Etar omits GUESTS_CAN_MODIFY is 0 (not the series' 1).
+        client.update(Events.CONTENT_URI, ContentValues().apply { put(Events.GUESTS_CAN_MODIFY, 0) },
+            "${Events._ID}=?", arrayOf(occurrence.toString()))
+        api.occurrence = instance(base, original)
+        val report = sync()
+        assertNoFailure(report)
+        assertEquals(1, report.uploaded); assertEquals(0, report.failedUploads)
+        assertEquals("moved occurrence", api.remote["master_occurrence"]!!.title)
+        assertEquals(0, row(occurrence).getAsInteger(Events.DIRTY).toInt())
+    }
+
+    // Mid-flight e-mail-only edit on an event that inherited calendar default reminders must preserve Google's concurrent
+    // popup reminder edit across acknowledgement and the follow-up upload.
+    @Test fun midFlightEmailOnlyEditFromDefaultsPreservesGooglesConcurrentPopups() {
+        val base = GoogleCalendarApi.parseEvent(JSONObject(requireNotNull(event().raw))
+            .put("reminders", JSONObject().put("useDefault", true)), calendar)
+        val id = seed(base)
+        title(id, "phone title")
+        api.remote["event"] = GoogleCalendarApi.parseEvent(JSONObject(requireNotNull(base.raw))
+            .put("etag", "etag-web").put("sequence", 2)
+            .put("reminders", JSONObject().put("useDefault", false).put("overrides", JSONArray()
+                .put(JSONObject().put("method", "popup").put("minutes", 30)))), calendar)
+        api.afterWrite = {
+            client.insert(Reminders.CONTENT_URI, ContentValues().apply {
+                put(Reminders.EVENT_ID, id); put(Reminders.METHOD, Reminders.METHOD_EMAIL); put(Reminders.MINUTES, 60)
+            })
+            edit(id, ContentValues().apply { put(Events.HAS_ALARM, 1) })
+        }
+        assertNoFailure(sync())
+        assertNoFailure(sync())
+        val finalEvent = api.remote["event"]!!
+        assertFalse(finalEvent.useDefaultReminders)
+        assertEquals(listOf(30), finalEvent.reminders)
+        assertEquals(listOf(CalendarReminder(CalendarReminder.EMAIL, 60)), finalEvent.otherReminders)
+    }
+
+    // Hand-back replacing Google Calendar's copy requests full history (timeMin = null) so events older than a year
+    // still in Google are downloaded into ours before Google's old calendar is deleted.
+    @Test fun handBackFetchesFullHistorySoOlderEventsSurviveCopyRemoval() {
+        val oldStart = EventTime(1_577_836_800_000L, false, "UTC") // 2020-01-01
+        val oldEnd = EventTime(1_577_840_400_000L, false, "UTC")
+        val oldEvent = GoogleCalendarApi.parseEvent(JSONObject()
+            .put("id", "old-event").put("etag", "old-etag").put("summary", "2020 event")
+            .put("start", GoogleCalendarApi.timeJson(oldStart))
+            .put("end", GoogleCalendarApi.timeJson(oldEnd)), calendar)
+        api.remote["old-event"] = oldEvent
+        api.remote["event"] = event()
+        api.enforceTimeMin = true
+        val google = foreignCalendar("chosen")
+        foreignEvent(google, "old-event", dirty = false)
+        foreignEvent(google, "event", dirty = false)
+        prefs.rebuild = true
+        assertNoFailure(sync())
+        assertFalse(prefs.rebuild)
+        assertEquals(listOf<Long?>(null), api.timeMins)
+        assertEquals(0, count(Calendars.CONTENT_URI, "${Calendars._ID}=?", google.toString()))
+        val ourCal = calendarRow(calendar.id).getAsLong(Calendars._ID)
+        assertEquals(1, count(Events.CONTENT_URI, "${Events.CALENDAR_ID}=? AND ${Events._SYNC_ID}=?", ourCal.toString(), "old-event"))
+        assertEquals(1, count(Events.CONTENT_URI, "${Events.CALENDAR_ID}=? AND ${Events._SYNC_ID}=?", ourCal.toString(), "event"))
     }
 }
 

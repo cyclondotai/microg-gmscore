@@ -222,4 +222,19 @@ class CalendarEventMergeTest {
         assertEquals("newest-etag", remote.etag)
         assertEquals("phone title", current.title)
     }
+
+    @Test fun emailOnlyEditFromInheritedDefaultsKeepsGooglesConcurrentPopups() {
+        val base = sent.copy(reminders = listOf(10), useDefaultReminders = true, otherReminders = emptyList())
+        val phone = base.copy(useDefaultReminders = false, otherReminders = listOf(CalendarReminder(CalendarReminder.EMAIL, 60)))
+        val remote = base.copy(etag = "web-etag", reminders = listOf(30), useDefaultReminders = false, otherReminders = emptyList())
+        for (merged in listOf(CalendarEventMerge.acknowledge(base, phone, remote), CalendarEventMerge.rebase(phone, base, remote))) {
+            assertFalse(merged.useDefaultReminders)
+            assertEquals(listOf(30), merged.reminders)
+            assertEquals(listOf(CalendarReminder(CalendarReminder.EMAIL, 60)), merged.otherReminders)
+        }
+        // Changing popup minutes alongside e-mail still takes the phone's popups.
+        val both = phone.copy(reminders = listOf(5))
+        assertEquals(listOf(5), CalendarEventMerge.acknowledge(base, both, remote).reminders)
+        assertEquals(listOf(5), CalendarEventMerge.rebase(both, base, remote).reminders)
+    }
 }

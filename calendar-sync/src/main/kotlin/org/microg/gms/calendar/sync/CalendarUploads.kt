@@ -428,7 +428,8 @@ internal class CalendarUploads(private val api: CalendarApi, private val store: 
             represented: Set<String>): JSONObject = JSONObject().apply {
             val start = event.start ?: throw Inexpressible("An event needs a start")
             val end = event.end ?: throw Inexpressible("An event needs an end")
-            if (end.millis <= start.millis) throw Inexpressible("An event ends after it starts")
+            if (if (start.allDay) end.millis <= start.millis else end.millis < start.millis)
+                throw Inexpressible("An event cannot end before it starts")
             if (start.allDay != end.allDay) throw Inexpressible("An event's start and end are both all-day or both timed")
             if (event.reminders.any { it !in 0..40320 }) throw Inexpressible("Reminder out of range")
             if (event.visibility !in setOf("default", "public", "private", "confidential")) throw Inexpressible("Unknown visibility")

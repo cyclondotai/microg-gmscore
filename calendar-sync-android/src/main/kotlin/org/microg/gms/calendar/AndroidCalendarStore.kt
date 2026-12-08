@@ -537,6 +537,7 @@ class AndroidCalendarStore(private val provider: ContentProviderClient, private 
     }
     /** Google's adapter's copies found by [calendarList] for a rebuild, by Google calendar id, not yet removed in this run. */
     private val foreignCopies = mutableMapOf<String, List<Long>>()
+    override fun fullHistory(calendar: RemoteCalendar): Boolean = calendar.id in foreignCopies
     /**
      * This run has stored [calendar]'s download: the copies Google Calendar's adapter left of it go, from this phone only, as
      * the sync adapter (CYC-2073). An event with a change that adapter had not uploaded stays, with its series and calendar
@@ -681,7 +682,7 @@ class AndroidCalendarStore(private val provider: ContentProviderClient, private 
         val endMillis = row.getAsLong(Events.DTEND) ?: text(Events.DURATION)?.let {
             try { start.millis + durationMillis(it) } catch (_: IllegalArgumentException) { unsupported = true; null }
         }
-        if (endMillis == null || endMillis <= start.millis || allDay &&
+        if (endMillis == null || (if (allDay) endMillis <= start.millis else endMillis < start.millis) || allDay &&
             (start.millis % 86_400_000L != 0L || endMillis % 86_400_000L != 0L)) unsupported = true
         val end = endMillis?.let { EventTime(it, allDay,
             if (allDay) "UTC" else GoogleCalendarApi.zoneOf(text(Events.EVENT_END_TIMEZONE) ?: start.zone, start.zone)) }
@@ -747,10 +748,18 @@ class AndroidCalendarStore(private val provider: ContentProviderClient, private 
         // A Google event stored by download-only v1, which kept no synced copy, no organizer and no end zone.
         val legacyV1 = remote != null && base == null && !ownCreate
         if (extras == null) {
-            val defaults = extraValues(if (remote == null && base != null) base else
-                RemoteEvent("", "", "", "", "", null, null, emptyList(), null, null, false, emptyList()))
-            // Unrepresented organizer/guest changes must never be cleared as if uploaded.
-            for (column in extraColumns - supportedExtraColumns - Events.ORGANIZER) if (row.getAsString(column) != defaults.getAsString(column)) unsupported = true
+            val providerDefaults = extraValues(RemoteEvent("", "", "", "", "", null, null, emptyList(), null, null, false, emptyList()))
+            val newOccurrence = remote == null && original != null && base != null
+            val defaults = if (remote == null && base != null) extraValues(base) else providerDefaults
+            // Unrepresented organizer/guest changes must never be cleared as if uploaded. An Etar "this event only"
+            // insert omits guest-policy columns, so CalendarProvider2 fills provider defaults (1, 0, 1) instead of
+            // copying the series' flags (e.g. guestsCanModify = 1): accept either the series' flags or provider defaults.
+            for (column in extraColumns - supportedExtraColumns - Events.ORGANIZER) {
+                val value = row.getAsString(column)
+                if (value != defaults.getAsString(column) && (!newOccurrence || value != providerDefaults.getAsString(column))) {
+                    unsupported = true
+                }
+            }
             val expectedOrganizer = defaults.getAsString(Events.ORGANIZER)
             // A new event's organizer is this calendar (its owner account, as apps read it) or the account itself, in a
             // secondary calendar as much as in the primary one. CalendarProvider gave v1's rows, which named none, the same

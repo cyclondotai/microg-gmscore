@@ -53,7 +53,21 @@ object CalendarEventMerge {
     private fun mergeField(target: RemoteEvent, base: RemoteEvent, local: RemoteEvent, field: String): RemoteEvent = when (field) {
         CalendarEventFields.ATTENDEES -> mergeAttendees(target, base, local)
         CalendarEventFields.EXTENDED_PROPERTIES -> mergeProperties(target, base, local)
+        CalendarEventFields.REMINDERS -> mergeReminders(target, base, local)
         else -> CalendarEventFields.take(target, local, field)
+    }
+
+    /** An e-mail-only edit of an event that inherited the calendar's defaults clears [RemoteEvent.useDefaultReminders]
+     * without changing popups: keep Google's concurrent popup reminders while carrying the explicit mode forward. */
+    private fun mergeReminders(target: RemoteEvent, base: RemoteEvent, local: RemoteEvent): RemoteEvent {
+        val popupMinutesChanged = local.reminders.sorted() != base.reminders.sorted()
+        val emailMinutesChanged = CalendarEventFields.value(local, CalendarEventFields.OTHER_REMINDERS) !=
+            CalendarEventFields.value(base, CalendarEventFields.OTHER_REMINDERS)
+        return if (!local.useDefaultReminders && base.useDefaultReminders && !popupMinutesChanged && emailMinutesChanged) {
+            target.copy(useDefaultReminders = false)
+        } else {
+            CalendarEventFields.take(target, local, CalendarEventFields.REMINDERS)
+        }
     }
 
     /** Applies the phone's per-guest delta ([local] vs [base]) onto [target], keeping guests Google added meanwhile. */

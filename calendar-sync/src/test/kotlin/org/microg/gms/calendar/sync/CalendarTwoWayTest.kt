@@ -828,7 +828,8 @@ class CalendarTwoWayTest {
         assertEquals(listOf(CalendarReminder("alarm", 15)), remote.otherReminders.filter { it.method == "alarm" })
     }
     @Test fun valuesTheApiCannotCarryAreReportedAndNeverStopTheCheckpoint() {
-        for (edit in listOf<(RemoteEvent) -> RemoteEvent>({ it.copy(colorId = "99") }, { it.copy(end = it.start) },
+        for (edit in listOf<(RemoteEvent) -> RemoteEvent>({ it.copy(colorId = "99") },
+            { it.copy(end = it.start!!.copy(millis = it.start!!.millis - 60_000)) },
             { it.copy(attendees = it.attendees + RemoteAttendee("", id = "profile-only")) })) {
             val base = rich()
             val (api, store) = richFixture(base, edit(base))
@@ -973,5 +974,25 @@ class CalendarTwoWayTest {
         assertEquals(1, report.uploaded); assertEquals(0, report.conflicts)
         assertEquals(listOf("PATCH:instance"), api.calls.filter { it.startsWith("PATCH:") || it.startsWith("POST:") })
         assertEquals(setOf("summary", "sequence"), api.payloads.single().keySet())
+    }
+
+    @Test fun zeroLengthTimedEventUploadsWhileZeroLengthAllDayEventIsRejected() {
+        val t = EventTime(1_760_000_000_000L, false, "UTC")
+        val timed = event().copy(id = "", etag = "", title = "reminder ping", start = t, end = t)
+        val api = Api()
+        val store = Store()
+        store.local[1] = LocalEvent(1, timed, false, true, null, fingerprint = "fp-timed")
+        val report = run(api, store)
+        assertEquals(1, report.uploaded); assertEquals(0, report.failedUploads)
+        assertEquals(1, api.payloads.size)
+
+        val day = EventTime(1_760_054_400_000L, true, "UTC")
+        val allDay = event().copy(id = "", etag = "", title = "zero day", start = day, end = day)
+        val api2 = Api()
+        val store2 = Store()
+        store2.local[2] = LocalEvent(2, allDay, false, true, null, fingerprint = "fp-day")
+        val report2 = run(api2, store2)
+        assertEquals(0, report2.uploaded); assertEquals(1, report2.failedUploads)
+        assertTrue(api2.payloads.isEmpty())
     }
 }
