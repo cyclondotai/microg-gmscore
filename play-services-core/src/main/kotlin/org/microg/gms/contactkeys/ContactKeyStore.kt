@@ -252,20 +252,49 @@ internal class ContactKeyStore(private val helper: SQLiteOpenHelper, private val
     /**
      * Removes contact keys, self keys, contact links, and verification records owned by [owner]. When
      * [modifiedAtOrBefore] is given, only rows written at or before that timestamp are removed so keys uploaded after
-     * a data-clear or reinstall broadcast are preserved.
+     * a data-clear or reinstall broadcast are preserved, while any pre-clear `VERIFIED` state replayed onto a fresh
+     * upload before cleanup ran is downgraded back to `UNVERIFIED`.
      */
-    fun removeAllForOwner(owner: String, modifiedAtOrBefore: Long? = null): Boolean = inTransaction { db ->
+    fun removeAllForOwner(owner: String, modifiedAtOrBefore: Long? = null): Boolean =
+        removeAllForOwnerWithAffectedAccounts(owner, modifiedAtOrBefore).first
+
+    internal fun removeAllForOwnerWithAffectedAccounts(owner: String, modifiedAtOrBefore: Long? = null): Pair<Boolean, Set<String>> = inTransaction { db ->
         var deleted = 0
+        val affectedAccounts = linkedSetOf<String>()
         if (modifiedAtOrBefore == null) {
             val where = "$OWNER = ?"
             val args = arrayOf(owner)
+            db.query(true, ACCOUNT_KEYS, arrayOf(ACCOUNT_ID), where, args, null, null, null, null).use { c ->
+                while (c.moveToNext()) affectedAccounts += c.getString(0)
+            }
             deleted += db.delete(ACCOUNT_KEY_CONTACTS, where, args)
             deleted += db.delete(ACCOUNT_KEYS, where, args)
             deleted += db.delete(SELF_KEYS, where, args)
             deleted += deleteVerificationsIn(db, where, args)
         } else {
             val cutoff = modifiedAtOrBefore.toString()
+            deleted += deleteVerificationsIn(db, "$OWNER = ? AND $TIME_VERIFIED <= ?", arrayOf(owner, cutoff))
+
+            db.query(true, ACCOUNT_KEYS, arrayOf(ACCOUNT_ID), "$OWNER = ? AND $TIME_UPDATED <= ?", arrayOf(owner, cutoff), null, null, null, null).use { c ->
+                while (c.moveToNext()) affectedAccounts += c.getString(0)
+            }
             deleted += db.delete(ACCOUNT_KEYS, "$OWNER = ? AND $TIME_UPDATED <= ?", arrayOf(owner, cutoff))
+
+            // If a post-cutoff re-upload replayed pre-clear verification before cleanup ran, downgrade it back to UNVERIFIED
+            // unless a surviving post-cutoff verification record covers the exact (device_id, key_value).
+            val staleVerifiedWhere = "$OWNER = ? AND $LOCAL_STATE = ? AND NOT EXISTS (" +
+                "SELECT 1 FROM $VERIFICATIONS v JOIN $VERIFIED_KEYS vk ON vk.$VERIFICATION_ID = v.$ID " +
+                "WHERE v.$OWNER = $ACCOUNT_KEYS.$OWNER AND v.$ACCOUNT_ID = $ACCOUNT_KEYS.$ACCOUNT_ID " +
+                "AND vk.$DEVICE_ID = $ACCOUNT_KEYS.$DEVICE_ID AND vk.$KEY_VALUE = $ACCOUNT_KEYS.$KEY_VALUE)"
+            val staleVerifiedArgs = arrayOf(owner, VERIFIED.toString())
+            db.query(true, ACCOUNT_KEYS, arrayOf(ACCOUNT_ID), staleVerifiedWhere, staleVerifiedArgs, null, null, null, null).use { c ->
+                while (c.moveToNext()) affectedAccounts += c.getString(0)
+            }
+            deleted += db.update(ACCOUNT_KEYS, ContentValues().apply {
+                put(LOCAL_STATE, UNVERIFIED)
+                put(TIME_UPDATED, clock())
+            }, staleVerifiedWhere, staleVerifiedArgs)
+
             deleted += db.delete(
                 ACCOUNT_KEY_CONTACTS,
                 "$OWNER = ? AND NOT EXISTS (SELECT 1 FROM $ACCOUNT_KEYS k " +
@@ -275,9 +304,8 @@ internal class ContactKeyStore(private val helper: SQLiteOpenHelper, private val
                 arrayOf(owner),
             )
             deleted += db.delete(SELF_KEYS, "$OWNER = ? AND $TIME_UPDATED <= ?", arrayOf(owner, cutoff))
-            deleted += deleteVerificationsIn(db, "$OWNER = ? AND $TIME_VERIFIED <= ?", arrayOf(owner, cutoff))
         }
-        deleted > 0
+        (deleted > 0) to affectedAccounts
     }
 
     private fun isPreviouslyVerifiedIn(db: SQLiteDatabase, key: Key, keyValue: ByteArray): Boolean {
@@ -531,12 +559,12 @@ internal class ContactKeyStore(private val helper: SQLiteOpenHelper, private val
         /** Removes stored keys and active listeners for an uninstalled or data-cleared package without creating an empty DB. */
         fun clearForPackage(context: Context, owner: String, modifiedAtOrBefore: Long? = null) {
             val existing = instance
-            if (existing != null) {
-                existing.removeAllForOwner(owner, modifiedAtOrBefore)
-            } else if (context.getDatabasePath(DATABASE_NAME).exists()) {
-                get(context).removeAllForOwner(owner, modifiedAtOrBefore)
+            val affectedAccounts = when {
+                existing != null -> existing.removeAllForOwnerWithAffectedAccounts(owner, modifiedAtOrBefore).second
+                context.getDatabasePath(DATABASE_NAME).exists() -> get(context).removeAllForOwnerWithAffectedAccounts(owner, modifiedAtOrBefore).second
+                else -> emptySet()
             }
-            ContactKeyService.listenersOrNull()?.removeOwner(owner, modifiedAtOrBefore)
+            ContactKeyService.listenersOrNull()?.removeOwner(owner, modifiedAtOrBefore, affectedAccounts)
         }
     }
 }

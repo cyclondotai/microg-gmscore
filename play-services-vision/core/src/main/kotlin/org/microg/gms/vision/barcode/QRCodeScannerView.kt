@@ -46,6 +46,7 @@ class QRCodeScannerView @JvmOverloads constructor(
     private lateinit var cameraProviderFuture: ListenableFuture<ProcessCameraProvider>
     private var onQRCodeScanned: ((Barcode?) -> Unit)? = null
     private var onCameraError: ((Exception) -> Unit)? = null
+    private var qrOnly: Boolean = false
     private val previewView: PreviewView = PreviewView(context).apply {
         layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
     }
@@ -55,11 +56,12 @@ class QRCodeScannerView @JvmOverloads constructor(
         addView(ScanOverlayView(context))
     }
 
-    fun startScanner(onScanned: (Barcode?) -> Unit) = startScanner(onScanned, null)
+    fun startScanner(onScanned: (Barcode?) -> Unit) = startScanner(onScanned, null, false)
 
-    fun startScanner(onScanned: (Barcode?) -> Unit, onError: ((Exception) -> Unit)?) {
+    fun startScanner(onScanned: (Barcode?) -> Unit, onError: ((Exception) -> Unit)?, qrOnly: Boolean = false) {
         this.onQRCodeScanned = onScanned
         this.onCameraError = onError
+        this.qrOnly = qrOnly
         startCamera()
     }
 
@@ -85,7 +87,7 @@ class QRCodeScannerView @JvmOverloads constructor(
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .build()
                     .also {
-                        it.setAnalyzer(cameraExecutor, QRCodeAnalyzer { result ->
+                        it.setAnalyzer(cameraExecutor, QRCodeAnalyzer(qrOnly) { result ->
                             post { onQRCodeScanned?.invoke(result) }
                         })
                     }
@@ -150,13 +152,12 @@ private class ScanOverlayView(context: Context) : View(context) {
     }
 }
 
-internal fun qrCodeReader(): MultiFormatReader = MultiFormatReader().apply {
-    setHints(
-        mapOf(
-            DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
-            DecodeHintType.TRY_HARDER to true,
-        )
-    )
+internal fun barcodeReader(qrOnly: Boolean = false): MultiFormatReader = MultiFormatReader().apply {
+    val hints = mutableMapOf<DecodeHintType, Any>(DecodeHintType.TRY_HARDER to true)
+    if (qrOnly) {
+        hints[DecodeHintType.POSSIBLE_FORMATS] = listOf(BarcodeFormat.QR_CODE)
+    }
+    setHints(hints)
 }
 
 /**
@@ -204,13 +205,13 @@ internal fun extractYPlaneLuminance(
     return out
 }
 
-internal fun decodeQrFromYPlane(
+internal fun decodeBarcodeFromYPlane(
     buffer: ByteBuffer,
     width: Int,
     height: Int,
     rowStride: Int,
     pixelStride: Int,
-    reader: MultiFormatReader = qrCodeReader(),
+    reader: MultiFormatReader = barcodeReader(qrOnly = false),
 ): Result? {
     val bytes = extractYPlaneLuminance(buffer, width, height, rowStride, pixelStride)
     val source = PlanarYUVLuminanceSource(bytes, width, height, 0, 0, width, height, false)
@@ -225,14 +226,17 @@ internal fun decodeQrFromYPlane(
 }
 
 @RequiresApi(21)
-private class QRCodeAnalyzer(private val onQRCodeScanned: (Barcode?) -> Unit) : ImageAnalysis.Analyzer {
+private class QRCodeAnalyzer(
+    qrOnly: Boolean,
+    private val onQRCodeScanned: (Barcode?) -> Unit,
+) : ImageAnalysis.Analyzer {
 
-    private val reader = qrCodeReader()
+    private val reader = barcodeReader(qrOnly)
 
     override fun analyze(image: ImageProxy) {
         try {
             val plane = image.planes[0]
-            val result = decodeQrFromYPlane(
+            val result = decodeBarcodeFromYPlane(
                 plane.buffer,
                 image.width,
                 image.height,

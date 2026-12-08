@@ -23,7 +23,7 @@ internal class CameraQrScanner(activity: ComponentActivity) : QrScanner {
     private val scanner = QRCodeScannerView(activity)
     override val view: View get() = scanner
     override fun start(onText: (String) -> Unit, onError: (Exception) -> Unit) =
-        scanner.startScanner({ barcode -> barcode?.rawValue?.let(onText) }, onError)
+        scanner.startScanner({ barcode -> barcode?.rawValue?.let(onText) }, onError, qrOnly = true)
 }
 
 /**

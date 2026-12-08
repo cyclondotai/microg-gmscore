@@ -83,19 +83,24 @@ internal class AccountKeyListeners(
 
     /**
      * Removes listeners registered by [owner] (or only those registered at or before [registeredAtOrBefore] when set),
-     * unlinking their death recipients, and notifies in-process screens.
+     * unlinking their death recipients, notifies surviving listeners whose [affectedAccountIds] changed, and notifies
+     * in-process screens.
      */
-    fun removeOwner(owner: String, registeredAtOrBefore: Long? = null) {
-        val removed = synchronized(registrations) {
+    fun removeOwner(owner: String, registeredAtOrBefore: Long? = null, affectedAccountIds: Collection<String> = emptyList()) {
+        val (removed, survivingAffected) = synchronized(registrations) {
             val matching = registrations.filter {
                 it.owner == owner && (registeredAtOrBefore == null || it.registeredAt <= registeredAtOrBefore)
             }
             registrations.removeAll(matching)
-            matching
+            val surviving = if (affectedAccountIds.isEmpty()) emptyList() else {
+                registrations.filter { it.owner == owner && affectedAccountIds.any(it.accountIds::contains) }
+            }
+            matching to surviving
         }
         removed.forEach { runCatching { it.listener.asBinder().unlinkToDeath(it, 0) } }
+        survivingAffected.forEach(::deliver)
         val observers = synchronized(localObservers) { localObservers.toList() }
-        observers.forEach { runCatching { it(owner, emptyList()) } }
+        observers.forEach { runCatching { it(owner, affectedAccountIds) } }
     }
 
     val size: Int get() = synchronized(registrations) { registrations.size }

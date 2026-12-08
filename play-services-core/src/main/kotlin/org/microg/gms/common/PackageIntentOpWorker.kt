@@ -73,6 +73,7 @@ class PackageIntentOpWorker(
     }
 
     private suspend fun clearContactKeys(packageName: String, eventTimeMs: Long?) = withContext(Dispatchers.IO) {
-        ContactKeyStore.clearForPackage(appContext, packageName, eventTimeMs)
+        runCatching { ContactKeyStore.clearForPackage(appContext, packageName, eventTimeMs) }
+            .onFailure { Log.w(TAG, "Failed to clear ContactKeys for $packageName", it) }
     }
 }

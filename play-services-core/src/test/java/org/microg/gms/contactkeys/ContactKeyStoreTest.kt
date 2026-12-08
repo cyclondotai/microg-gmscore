@@ -2,12 +2,14 @@
  * SPDX-License-Identifier: Apache-2.0 */
 package org.microg.gms.contactkeys
 
+import android.content.Intent
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.google.android.gms.contactkeys.E2eeAccountKeyInfo
 import com.google.android.gms.contactkeys.E2eeContactKeyParcelable.VERIFICATION_STATE_UNVERIFIED
 import com.google.android.gms.contactkeys.E2eeContactKeyParcelable.VERIFICATION_STATE_VERIFICATION_FAILED
 import com.google.android.gms.contactkeys.E2eeContactKeyParcelable.VERIFICATION_STATE_VERIFIED
+import org.microg.gms.common.PersistentTrustedReceiver
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -411,5 +413,72 @@ class ContactKeyStoreTest {
         listeners.onChanged(MESSAGES, listOf(ALICE))
         assertEquals(oldCount, oldListener.updates.size)
         assertEquals(newCount + 1, newListener.updates.size)
+    }
+
+    @Test
+    fun cutoffCleanupDowngradesReplayedPreClearTrustAndNotifiesSurvivingListeners() {
+        val listeners = AccountKeyListeners(store) { time }
+
+        // Pre-clear state: ALICE verified, BOB has an old key.
+        time = 1_000L
+        store.upsertAccountKey(MESSAGES, DEVICE, ALICE, key(1), listOf(contact("lk1")))
+        store.recordVerification(MESSAGES, ALICE, mapOf(DEVICE to key(1)))
+        store.setContactKeyLocalState(MESSAGES, DEVICE, ALICE, VERIFICATION_STATE_VERIFIED)
+        assertTrue(store.removeAccountKey(MESSAGES, DEVICE, ALICE))
+        store.upsertAccountKey(MESSAGES, DEVICE, BOB, key(2), listOf(contact("lk2")))
+
+        val eventTimeMs = 2_000L
+
+        // Before cleanup commits, the reopened app re-uploads ALICE's key (replaying pre-clear VERIFIED) and
+        // registers fresh listeners for ALICE and BOB.
+        time = 3_000L
+        store.upsertAccountKey(MESSAGES, DEVICE, ALICE, key(1), listOf(contact("lk1")))
+        assertEquals(VERIFICATION_STATE_VERIFIED, store.accountKeys(MESSAGES, listOf(ALICE)).single().localVerificationState)
+        val aliceListener = RecordingListener()
+        val bobListener = RecordingListener()
+        listeners.register(MESSAGES, listOf(ALICE), aliceListener)
+        listeners.register(MESSAGES, listOf(BOB), bobListener)
+        assertEquals(VERIFICATION_STATE_VERIFIED, aliceListener.updates.last().single().localVerificationState)
+        assertEquals(1, bobListener.updates.last().size)
+
+        // Cutoff cleanup runs: removes BOB's old key, deletes pre-clear verification history, downgrades ALICE's
+        // replayed pre-clear VERIFIED back to UNVERIFIED, and notifies both surviving listeners immediately.
+        time = 4_000L
+        val (changed, affectedAccounts) = store.removeAllForOwnerWithAffectedAccounts(MESSAGES, modifiedAtOrBefore = eventTimeMs)
+        assertTrue(changed)
+        assertEquals(setOf(ALICE, BOB), affectedAccounts)
+        listeners.removeOwner(MESSAGES, registeredAtOrBefore = eventTimeMs, affectedAccountIds = affectedAccounts)
+
+        assertEquals(VERIFICATION_STATE_UNVERIFIED, store.accountKeys(MESSAGES, listOf(ALICE)).single().localVerificationState)
+        assertTrue(store.accountKeys(MESSAGES, listOf(BOB)).isEmpty())
+        assertEquals(VERIFICATION_STATE_UNVERIFIED, aliceListener.updates.last().single().localVerificationState)
+        assertTrue("surviving listener for deleted account must hear empty keys", bobListener.updates.last().isEmpty())
+    }
+
+    @Test
+    fun persistentTrustedReceiverRequiresExactProtectedAction() {
+        assertTrue(PersistentTrustedReceiver.isPackageWipeBroadcast(Intent(Intent.ACTION_PACKAGE_DATA_CLEARED)))
+        assertTrue(PersistentTrustedReceiver.isPackageWipeBroadcast(Intent(Intent.ACTION_PACKAGE_FULLY_REMOVED)))
+        assertTrue(
+            PersistentTrustedReceiver.isPackageWipeBroadcast(
+                Intent(Intent.ACTION_PACKAGE_REMOVED).putExtra(Intent.EXTRA_DATA_REMOVED, true)
+            )
+        )
+        assertFalse(
+            "package upgrade (EXTRA_REPLACING=true) must not wipe data",
+            PersistentTrustedReceiver.isPackageWipeBroadcast(
+                Intent(Intent.ACTION_PACKAGE_REMOVED)
+                    .putExtra(Intent.EXTRA_DATA_REMOVED, true)
+                    .putExtra(Intent.EXTRA_REPLACING, true)
+            )
+        )
+        assertFalse(
+            "PACKAGE_REMOVED without EXTRA_DATA_REMOVED must not wipe data",
+            PersistentTrustedReceiver.isPackageWipeBroadcast(Intent(Intent.ACTION_PACKAGE_REMOVED))
+        )
+        assertFalse("empty action must never match", PersistentTrustedReceiver.isPackageWipeBroadcast(Intent("")))
+        assertFalse("substring action must never match", PersistentTrustedReceiver.isPackageWipeBroadcast(Intent("REMOVED")))
+        assertFalse("spoofed action must never match", PersistentTrustedReceiver.isPackageWipeBroadcast(Intent("PACKAGE_DATA_CLEARED")))
+        assertFalse("null intent must never match", PersistentTrustedReceiver.isPackageWipeBroadcast(null))
     }
 }
