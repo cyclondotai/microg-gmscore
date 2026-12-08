@@ -110,8 +110,35 @@ internal class ContactKeyStore(private val helper: SQLiteOpenHelper, private val
         db.delete(ACCOUNT_KEYS, KEY_WHERE, key.args()) > 0
     }
 
+    enum class LocalStateUpdate { UPDATED, UNCHANGED, KEY_MISMATCH }
+
     fun setContactKeyLocalState(owner: String, deviceId: String, accountId: String, state: Int): Boolean =
         setState(ACCOUNT_KEYS, LOCAL_STATE, Key(owner, deviceId, accountId), state)
+
+    /**
+     * Updates the local verification state only if the stored row still holds [expectedKeyValue]. Prevents a concurrent
+     * key rotation from inheriting a verification result computed for the previous key bytes.
+     */
+    fun setContactKeyLocalStateIfKeyMatches(
+        owner: String,
+        deviceId: String,
+        accountId: String,
+        expectedKeyValue: ByteArray,
+        state: Int,
+    ): LocalStateUpdate = inTransaction { db ->
+        val key = Key(owner, deviceId, accountId)
+        val row = db.query(ACCOUNT_KEYS, arrayOf(KEY_VALUE, LOCAL_STATE), KEY_WHERE, key.args(), null, null, null).use { c ->
+            if (c.moveToFirst()) c.getBlob(0) to c.getInt(1) else null
+        } ?: return@inTransaction LocalStateUpdate.KEY_MISMATCH
+        val (storedKey, currentState) = row
+        if (!storedKey.contentEquals(expectedKeyValue)) return@inTransaction LocalStateUpdate.KEY_MISMATCH
+        if (currentState == state) return@inTransaction LocalStateUpdate.UNCHANGED
+        db.update(ACCOUNT_KEYS, ContentValues().apply {
+            put(LOCAL_STATE, state)
+            put(TIME_UPDATED, clock())
+        }, KEY_WHERE, key.args())
+        LocalStateUpdate.UPDATED
+    }
 
     fun setContactKeyRemoteState(owner: String, deviceId: String, accountId: String, state: Int): Boolean =
         setState(ACCOUNT_KEYS, REMOTE_STATE, Key(owner, deviceId, accountId), state)

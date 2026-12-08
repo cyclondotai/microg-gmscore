@@ -25,6 +25,15 @@ internal class AccountKeyListeners(private val store: ContactKeyStore) {
     }
 
     private val registrations = mutableListOf<Registration>()
+    private val localObservers = mutableListOf<(String, Collection<String>) -> Unit>()
+
+    fun addLocalObserver(observer: (String, Collection<String>) -> Unit) {
+        synchronized(localObservers) { if (observer !in localObservers) localObservers += observer }
+    }
+
+    fun removeLocalObserver(observer: (String, Collection<String>) -> Unit) {
+        synchronized(localObservers) { localObservers.remove(observer) }
+    }
 
     fun register(owner: String, accountIds: Collection<String>, listener: IOnAccountContactKeysUpdatedListener) {
         val registration = Registration(owner, accountIds.toSet(), listener)
@@ -54,6 +63,14 @@ internal class AccountKeyListeners(private val store: ContactKeyStore) {
             registrations.filter { it.owner == owner && accountIds.any(it.accountIds::contains) }
         }
         affected.forEach(::deliver)
+        val observers = synchronized(localObservers) { localObservers.toList() }
+        observers.forEach { runCatching { it(owner, accountIds) } }
+    }
+
+    /** Notifies in-process Key Verifier screens when an app updates or removes its own self keys. */
+    fun onSelfKeysChanged(owner: String) {
+        val observers = synchronized(localObservers) { localObservers.toList() }
+        observers.forEach { runCatching { it(owner, emptyList()) } }
     }
 
     val size: Int get() = synchronized(registrations) { registrations.size }

@@ -6,8 +6,6 @@
 package org.microg.gms.contactkeys
 
 import android.app.PendingIntent
-import android.content.Context
-import android.content.Intent
 import android.os.Binder
 import android.os.Parcel
 import android.util.Log
@@ -40,8 +38,9 @@ import org.microg.gms.utils.warnOnTransactionIssues
 private const val TAG = "GmsContactKeys"
 
 /**
- * The features clients check before each call (all version 1). Not offered: get_account_intent (the QR code screen
- * for an account) and key_transparency, which need Google's Key Verifier screens and servers.
+ * The features clients check before each call (all version 1). get_account_intent is the scan screen for an account
+ * (Google Messages asks for it for contacts it has no lookup key of). Not offered: key_transparency, which needs
+ * Google's servers.
  */
 internal val CONTACT_KEY_FEATURES = arrayOf(
     Feature("contact_key", 1),
@@ -49,6 +48,7 @@ internal val CONTACT_KEY_FEATURES = arrayOf(
     Feature("account_contact_keys_v2", 1),
     Feature("register_account_contact_keys_listener", 1),
     Feature("update_all_account_keys", 1),
+    Feature("get_account_intent", 1),
 )
 
 /**
@@ -67,7 +67,7 @@ class ContactKeyService : BaseService(TAG, GmsService.CONTACTKEYS) {
             ContactKeyServiceImpl(
                 store, listeners(store), packageName,
                 mayActForOtherOwners = packageName == this.packageName || ExtendedPackageInfo(this, packageName).isGoogleOrPlatformPackage,
-                placeholderIntent = placeholderIntent(this),
+                screens = KeyVerifierIntents(this),
             ).asBinder(),
             ConnectionInfo().apply { features = CONTACT_KEY_FEATURES }
         )
@@ -77,32 +77,25 @@ class ContactKeyService : BaseService(TAG, GmsService.CONTACTKEYS) {
         @Volatile
         private var listeners: AccountKeyListeners? = null
 
-        private fun listeners(store: ContactKeyStore) = listeners ?: synchronized(this) {
+        /** One set of listeners per process, shared with the key verification screens. */
+        internal fun listeners(store: ContactKeyStore) = listeners ?: synchronized(this) {
             listeners ?: AccountKeyListeners(store).also { listeners = it }
         }
-
-        /** Clients read the intent even from a failed answer, so failures carry one that does nothing. */
-        fun placeholderIntent(context: Context): () -> PendingIntent = {
-            PendingIntent.getBroadcast(
-                context, 0, Intent(ACTION_UNAVAILABLE).setPackage(context.packageName), PendingIntent.FLAG_IMMUTABLE
-            )
-        }
-
-        private const val ACTION_UNAVAILABLE = "org.microg.gms.contactkeys.UNAVAILABLE"
     }
 }
 
 /**
  * The binder for one app ([packageName]). Every key it writes is its own; it reads its own keys and, where the method
  * says "all", every app's (they are public keys). Verification states of another app's keys can only be changed by
- * callers trusted for it ([mayActForOtherOwners]: microG, Google-signed or platform apps such as Key Verifier).
+ * callers trusted for it ([mayActForOtherOwners]: microG, Google-signed or platform apps such as Key Verifier), or
+ * by the user on microG's own verification [screens].
  */
 internal class ContactKeyServiceImpl(
     private val store: ContactKeyStore,
     private val listeners: AccountKeyListeners,
     private val packageName: String,
     private val mayActForOtherOwners: Boolean,
-    private val placeholderIntent: () -> PendingIntent,
+    private val screens: ContactKeyScreens,
 ) : IContactKeyService.Stub() {
 
     // ---- Self keys ----
@@ -126,14 +119,18 @@ internal class ContactKeyServiceImpl(
     override fun updateOrInsertE2eeSelfKey(callback: IContactKeyStatusCallback?, deviceId: String?, accountId: String?, keyValue: ByteArray?) =
         answerStatus("updateOrInsertE2eeSelfKey", callback) {
             requireIds(deviceId, accountId)
-            store.upsertSelfKey(packageName, deviceId!!, accountId!!, requireKey(keyValue))
+            if (store.upsertSelfKey(packageName, deviceId!!, accountId!!, requireKey(keyValue))) {
+                listeners.onSelfKeysChanged(packageName)
+            }
             Status.SUCCESS
         }
 
     override fun removeE2eeSelfKey(callback: IContactKeyStatusCallback?, deviceId: String?, accountId: String?) =
         answerStatus("removeE2eeSelfKey", callback) {
             requireIds(deviceId, accountId)
-            store.removeSelfKey(packageName, deviceId!!, accountId!!)
+            if (store.removeSelfKey(packageName, deviceId!!, accountId!!)) {
+                listeners.onSelfKeysChanged(packageName)
+            }
             Status.SUCCESS
         }
 
@@ -308,22 +305,34 @@ internal class ContactKeyServiceImpl(
         runCatching { callback?.onResult(Status.SUCCESS) }.onFailure { Log.w(TAG, "isEnabled: callback failed", it) }
     }
 
-    override fun getShowQrCodeIntent(callback: IContactKeyIntentCallback?, accountId: String?, flag: Boolean) = noScreen("getShowQrCodeIntent", callback)
+    // The screens are microG's own (ShowQrCodeActivity, ScanQrCodeActivity, KeyVerifierOnboardingActivity). Only the
+    // user changes verification states there, by scanning a contact's code or confirming matching digits.
 
-    override fun getScanQrCodeIntent(callback: IContactKeyIntentCallback?, lookupKey: String?, flag: Boolean) = noScreen("getScanQrCodeIntent", callback)
+    /** The phone's own code, the requested app's keys first (the caller's when none is named). */
+    override fun getShowQrCodeIntent(callback: IContactKeyIntentCallback?, ownerPackageName: String?, skipOnboarding: Boolean) =
+        answerIntent("getShowQrCodeIntent", callback) {
+            screens.showQrCode(ownerPackageName?.takeIf { it.isNotEmpty() } ?: packageName, skipOnboarding, packageName)
+        }
 
-    override fun getScanQrCodeIntentForAccount(callback: IContactKeyIntentCallback?, packageName: String?, accountId: String?) =
-        noScreen("getScanQrCodeIntentForAccount", callback)
+    /** Scans a code for the contact [lookupKey]; without one the screen verifies the contact the code matches. */
+    override fun getScanQrCodeIntent(callback: IContactKeyIntentCallback?, lookupKey: String?, skipOnboarding: Boolean) =
+        answerIntent("getScanQrCodeIntent", callback) {
+            screens.scanQrCode(lookupKey?.takeIf { it.isNotEmpty() }, null, null, skipOnboarding, packageName)
+        }
 
-    override fun getOnboardingIntent(callback: IContactKeyIntentCallback?, arg1: String?, arg2: String?, arg3: String?) =
-        noScreen("getOnboardingIntent", callback)
+    /** Scans a code for the account [accountId] of [ownerPackageName] (the caller's when none is named). */
+    override fun getScanQrCodeIntentForAccount(callback: IContactKeyIntentCallback?, ownerPackageName: String?, accountId: String?) =
+        answerIntent("getScanQrCodeIntentForAccount", callback) {
+            screens.scanQrCode(null, ownerPackageName?.takeIf { it.isNotEmpty() } ?: packageName, accountId?.takeIf { it.isNotEmpty() }, false, packageName)
+        }
 
-    /** The QR code and onboarding screens are Key Verifier's; there is none here yet, and clients show an error. */
-    private fun noScreen(method: String, callback: IContactKeyIntentCallback?) {
-        Log.d(TAG, "$method($packageName): no screen")
-        runCatching { callback?.onResult(Status(CommonStatusCodes.API_NOT_CONNECTED, "Key verification screens are not available"), placeholderIntent()) }
-            .onFailure { Log.w(TAG, "$method: callback failed", it) }
-    }
+    /** Onboarding, then [nextScreen] ("show" or "scan") if one is named. */
+    override fun getOnboardingIntent(callback: IContactKeyIntentCallback?, nextScreen: String?, lookupKey: String?, ownerPackageName: String?) =
+        answerIntent("getOnboardingIntent", callback) {
+            val next = nextScreen?.takeIf { it.isNotEmpty() }
+            if (next != null && next !in KeyVerifierRoutes.NEXT_SCREENS) throw InvalidRequest("Unknown next screen $next")
+            screens.onboarding(next, lookupKey?.takeIf { it.isNotEmpty() }, ownerPackageName?.takeIf { it.isNotEmpty() }, packageName)
+        }
 
     override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean =
         warnOnTransactionIssues(code, reply, flags, TAG) { super.onTransact(code, data, reply, flags) }
@@ -347,6 +356,13 @@ internal class ContactKeyServiceImpl(
         }
         runCatching { onError(status) }.onFailure { Log.w(TAG, "$method: callback failed", it) }
     }
+
+    /** Answers with a screen; a failure carries an intent that does nothing, as clients read the intent either way. */
+    private fun answerIntent(method: String, callback: IContactKeyIntentCallback?, block: () -> PendingIntent) =
+        answer(method, { callback?.onResult(it, screens.unavailable()) }) {
+            val intent = block()
+            runCatching { callback?.onResult(Status.SUCCESS, intent) }.onFailure { Log.w(TAG, "$method: callback failed", it) }
+        }
 
     private fun answerStatus(method: String, callback: IContactKeyStatusCallback?, block: () -> Status) =
         answer(method, { callback?.onResult(it) }) {

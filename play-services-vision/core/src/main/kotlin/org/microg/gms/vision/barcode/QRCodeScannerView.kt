@@ -40,6 +40,7 @@ class QRCodeScannerView @JvmOverloads constructor(
     private var cameraExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private lateinit var cameraProviderFuture: ListenableFuture<ProcessCameraProvider>
     private var onQRCodeScanned: ((Barcode?) -> Unit)? = null
+    private var onCameraError: ((Exception) -> Unit)? = null
     private val previewView: PreviewView = PreviewView(context).apply {
         layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
     }
@@ -49,31 +50,35 @@ class QRCodeScannerView @JvmOverloads constructor(
         addView(ScanOverlayView(context))
     }
 
-    fun startScanner(onScanned: (Barcode?) -> Unit) {
+    fun startScanner(onScanned: (Barcode?) -> Unit) = startScanner(onScanned, null)
+
+    fun startScanner(onScanned: (Barcode?) -> Unit, onError: ((Exception) -> Unit)?) {
         this.onQRCodeScanned = onScanned
+        this.onCameraError = onError
         startCamera()
     }
 
     private fun startCamera() {
         cameraProviderFuture = ProcessCameraProvider.getInstance(context)
         cameraProviderFuture.addListener({
-            val cameraProvider = cameraProviderFuture.get()
-
-            val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
-
-            val imageAnalyzer = ImageAnalysis.Builder().setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build().also {
-                it.setAnalyzer(cameraExecutor, QRCodeAnalyzer { result ->
-                    post { onQRCodeScanned?.invoke(result) }
-                })
-            }
-
-            val cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
-
             try {
+                val cameraProvider = cameraProviderFuture.get()
+
+                val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
+
+                val imageAnalyzer = ImageAnalysis.Builder().setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build().also {
+                    it.setAnalyzer(cameraExecutor, QRCodeAnalyzer { result ->
+                        post { onQRCodeScanned?.invoke(result) }
+                    })
+                }
+
+                val cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
+
                 cameraProvider.unbindAll()
                 cameraProvider.bindToLifecycle(context as androidx.lifecycle.LifecycleOwner, cameraSelector, preview, imageAnalyzer)
             } catch (e: Exception) {
                 e.printStackTrace()
+                onCameraError?.invoke(e)
             }
         }, ContextCompat.getMainExecutor(context))
     }
