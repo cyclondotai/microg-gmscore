@@ -231,6 +231,9 @@
     <uses-feature
         android:name="android.hardware.camera"
         android:required="false" />
+    <uses-feature
+        android:name="android.hardware.telephony"
+        android:required="false" />
 
     <uses-sdk tools:overrideLibrary="coil.svg, coil.compose.singleton, coil.compose.base,
         androidx.compose.material.icons,com.google.accompanist.drawablepainter,androidx.compose.ui.util,
