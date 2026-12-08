@@ -22,7 +22,8 @@ class PasswordSaveBlockedException : Exception("Automatic password saving is dis
 /** Single lock-free read of decrypted entries plus the underlying [VaultSnapshot] for matching (CYC-4290). */
 internal class VaultLookupSnapshot(
     val snapshot: VaultSnapshot?,
-    val entries: List<Pair<String, PasswordData>>
+    val entries: List<Pair<String, PasswordData>>,
+    val ciphertextDigest: ByteArray? = null
 ) {
     override fun toString() = "VaultLookupSnapshot[redacted]"
 }
@@ -31,4 +32,10 @@ internal fun PasswordVault.readLookupSnapshot(): VaultLookupSnapshot = when (thi
     is PasswordRepository -> readLookupSnapshot()
     is DevicePasswordVault -> readLookupSnapshot()
     else -> VaultLookupSnapshot(null, list().map { it.id to it.data })
+}
+
+internal fun PasswordVault.ciphertextMatches(digest: ByteArray?): Boolean = when (this) {
+    is PasswordRepository -> store.ciphertextMatches(digest)
+    is DevicePasswordVault -> store.ciphertextMatches(digest)
+    else -> true
 }

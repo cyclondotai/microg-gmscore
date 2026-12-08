@@ -151,4 +151,47 @@ class AgentSignInAccessTest {
         assertEquals(original.incarnation, access.get(vault, "login").incarnation)
         access.redeem(vault, "login", original.incarnation) { }
     }
+
+    @Test fun getIfCurrentRefusesStaleSnapshotAfterAtomicSameTagReplacementCommit() {
+        val access = AgentSignInAccess(context)
+        val original = access.get(vault, "login")
+        var committedVersion = 1
+        val before = snapshot("parent", "parent/passwords/old")
+        val replacement = snapshot("parent", "parent/passwords/new", "encrypted-replacement")
+
+        // Reader observes committedVersion == 1 before the replacement starts.
+        val readerSnapshotVersion = committedVersion
+        assertEquals(original.incarnation, access.getIfCurrent(vault, "login") { committedVersion == readerSnapshotVersion }?.incarnation)
+
+        // Writer atomically revokes the old incarnation and advances committedVersion under one lock.
+        val replacementStarted = java.util.concurrent.CountDownLatch(1)
+        val allowCommit = java.util.concurrent.CountDownLatch(1)
+        val writer = Thread {
+            access.withCommitLock(vault, before, replacement) {
+                replacementStarted.countDown()
+                assertTrue(allowCommit.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                committedVersion = 2
+            }
+        }
+        writer.start()
+        assertTrue(replacementStarted.await(5, java.util.concurrent.TimeUnit.SECONDS))
+
+        // While the writer is between revocation and commit, getIfCurrent blocks on the commit lock and
+        // then sees committedVersion == 2 != readerSnapshotVersion, refusing to bind a new incarnation.
+        val staleResult = java.util.concurrent.atomic.AtomicReference<AgentSignInAccess.State?>(original)
+        val reader = Thread {
+            staleResult.set(access.getIfCurrent(vault, "login") { committedVersion == readerSnapshotVersion })
+        }
+        reader.start()
+        allowCommit.countDown()
+        writer.join(5_000)
+        reader.join(5_000)
+        assertNull(staleResult.get())
+
+        // Original incarnation remains revoked, and a fresh snapshot binds a fresh incarnation cleanly.
+        assertThrows(SecurityException::class.java) { access.redeem(vault, "login", original.incarnation) { fail() } }
+        val fresh = access.getIfCurrent(vault, "login") { committedVersion == 2 }
+        assertNotNull(fresh)
+        assertNotEquals(original.incarnation, fresh!!.incarnation)
+    }
 }

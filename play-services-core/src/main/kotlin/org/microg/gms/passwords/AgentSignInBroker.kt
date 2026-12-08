@@ -80,26 +80,38 @@ internal class AgentSignInBroker(private val context: Context) {
                 val userId = stableId(account)
                 val vault = vault(account, userId)
                 if (!vault.enabled) continue
-                val lookup = vault.readLookupSnapshot()
-                val matcher = PasswordAffiliationMatcher(context, vault, lookup.snapshot, budget, links)
                 val vaultKey = AgentSignInAccess.vaultKey(userId)
-                for ((tag, data) in lookup.entries) {
-                    if (rows.size >= 200) break
-                    if (data.username.length > 1000 || data.blocked || data.password.isEmpty() ||
-                        !matcher.canFill(data, target.realm)) continue
-                    requireStorageOpen()
-                    if (stableId(account) != userId || !vault.enabled || !target.valid(context)) throw SecurityException()
-                    val state = access.get(vaultKey, tag)
-                    val choice = Choice(account, userId, tag, state.incarnation)
-                    val ref = remember(choice)
-                    rows.add(Bundle().apply {
-                        putString("ref", ref); putString("username", data.username)
-                        putString("account", account?.name ?: context.getString(com.google.android.gms.R.string.passwords_on_device))
-                        // Wire compatibility: every saved login is Always with no device-auth prompt (CYC-3345).
-                        putString("access", "always")
-                        putBoolean("require_authentication", false)
-                        state.lastUsed?.let { putLong("last_used", it) }
-                    })
+                for (attempt in 0..1) {
+                    val lookup = vault.readLookupSnapshot()
+                    val matcher = PasswordAffiliationMatcher(context, vault, lookup.snapshot, budget, links)
+                    val vaultRows = arrayListOf<Bundle>()
+                    var stale = false
+                    for ((tag, data) in lookup.entries) {
+                        if (rows.size + vaultRows.size >= 200) break
+                        if (data.username.length > 1000 || data.blocked || data.password.isEmpty() ||
+                            !matcher.canFill(data, target.realm)) continue
+                        requireStorageOpen()
+                        if (stableId(account) != userId || !vault.enabled || !target.valid(context)) throw SecurityException()
+                        val state = access.getIfCurrent(vaultKey, tag) { vault.ciphertextMatches(lookup.ciphertextDigest) }
+                        if (state == null) {
+                            stale = true
+                            break
+                        }
+                        val choice = Choice(account, userId, tag, state.incarnation)
+                        val ref = remember(choice)
+                        vaultRows.add(Bundle().apply {
+                            putString("ref", ref); putString("username", data.username)
+                            putString("account", account?.name ?: context.getString(com.google.android.gms.R.string.passwords_on_device))
+                            // Wire compatibility: every saved login is Always with no device-auth prompt (CYC-3345).
+                            putString("access", "always")
+                            putBoolean("require_authentication", false)
+                            state.lastUsed?.let { putLong("last_used", it) }
+                        })
+                    }
+                    if (!stale) {
+                        rows.addAll(vaultRows)
+                        break
+                    }
                 }
             } catch (_: Exception) { /* Account disabled, removed or locked while enumerating. */ }
         }

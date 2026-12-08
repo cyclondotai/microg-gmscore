@@ -119,14 +119,14 @@ class PasswordRepository private constructor(context: Context, val account: Acco
     /** Single lock-free snapshot read for candidate matching; skips per-entry branding decodes (CYC-4290). */
     internal fun readLookupSnapshot(): VaultLookupSnapshot {
         checkEnabled()
-        val snapshot = store.readSnapshot()
+        val (snapshot, digest) = store.readCheckedSnapshot()
         checkEnabled()
         val metadata = requireMetadata(snapshot)
         checkSnapshotParent(metadata)
         val keys = unlock(metadata, snapshot.customKey, snapshot.trustedVaultKeys)
         try {
             val visible = visibleRecords(snapshot.records, snapshot.mutations)
-            return VaultLookupSnapshot(snapshot, visible.map { (tag, entity) -> tag to PasswordResourceCodec.read(entity, keys) })
+            return VaultLookupSnapshot(snapshot, visible.map { (tag, entity) -> tag to PasswordResourceCodec.read(entity, keys) }, digest)
         } finally { keys.destroy() }
     }
 

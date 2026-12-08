@@ -29,14 +29,14 @@ class DevicePasswordVault private constructor(internal val store: AndroidVaultSt
         } } finally { keys.destroy() }
     }
     internal fun readLookupSnapshot(): VaultLookupSnapshot {
-        val snapshot = store.readSnapshot()
-        val metadata = snapshot.metadata ?: return VaultLookupSnapshot(snapshot, emptyList())
+        val (snapshot, digest) = store.readCheckedSnapshot()
+        val metadata = snapshot.metadata ?: return VaultLookupSnapshot(snapshot, emptyList(), digest)
         val keys = VaultKeys.unlock(metadata, customKey = snapshot.customKey ?: throw VaultLockedException())
         try {
             return VaultLookupSnapshot(snapshot, snapshot.records.map { raw ->
                 val tag = Proto.decode(raw).string(2)
                 tag to PasswordResourceCodec.read(raw, keys)
-            })
+            }, digest)
         } finally { keys.destroy() }
     }
     internal fun <T> withAgentEntry(id: String, action: (PasswordData) -> T): T = store.locked { session ->
