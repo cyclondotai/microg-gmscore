@@ -143,7 +143,7 @@ internal suspend fun Context.installPackagesInternal(
         emitProgress: (notifyId: Int, InstallProgress) -> Unit = { _, _ -> },
         readComponentSize: suspend (PackageInstaller.Session, String) -> Long = ::readStagedComponentSize,
         writeComponent: suspend (downloadedBytes: Long, notifyId: Int, componentName: String, to: OutputStream) -> Unit
-) = packageInstallMutex(packageName).withLock {
+) {
     Log.v(TAG, "installPackages start $packageName")
     //Some systems are unable to retrieve information about installed apps, making the `installed` status unreliable.
     val installed = packageManager.getInstalledPackages(0).any {
@@ -174,84 +174,88 @@ internal suspend fun Context.installPackagesInternal(
     var session: PackageInstaller.Session? = null
     var committed = false
     var registeredCallback: SessionResultReceiver.OnResult? = null
+    val deferred = CompletableDeferred<Unit>()
     try {
-        val reusable = packageInstaller.findReusableSession(key)
-        sessionId = reusable?.sessionId ?: packageInstaller.createSession(params)
-        activeInstallSessionIds.add(sessionId)
-        for (info in packageInstaller.mySessions) {
-            Log.d(TAG, "id=${info.sessionId}, createdBy=${info.appLabel}, isActive=${info.isActive}")
-        }
-        Log.d(TAG, "installPackagesInternal sessionId: $sessionId")
-        session = packageInstaller.openSession(sessionId)
+        // Hold the per-package mutex only while preparing, streaming, and committing the session
+        // so an unanswered confirmation dialog during deferred.await() cannot block future installs.
+        packageInstallMutex(packageName).withLock {
+            val reusable = packageInstaller.findReusableSession(key)
+            sessionId = reusable?.sessionId ?: packageInstaller.createSession(params)
+            activeInstallSessionIds.add(sessionId)
+            for (info in packageInstaller.mySessions) {
+                Log.d(TAG, "id=${info.sessionId}, createdBy=${info.appLabel}, isActive=${info.isActive}")
+            }
+            Log.d(TAG, "installPackagesInternal sessionId: $sessionId")
+            session = packageInstaller.openSession(sessionId)
 
-        var replacementAttempts = 0
-        while (true) {
-            var restartWithFreshSession = false
-            for (component in componentNames) {
-                val currentSize: Long = try {
-                    readComponentSize(session!!, component)
-                } catch (e: IOException) {
-                    Log.w(TAG, "installPackagesInternal session open read error, ${e.message}")
-                    0L
-                } catch (e: SecurityException) {
-                    Log.w(TAG, "installPackagesInternal session open read error, ${e.message}")
-                    // Handling java.lang.SecurityException: openRead not allowed after commit.
-                    // Abandon the unusable session and restart from the first component so earlier splits are not lost.
-                    if (replacementAttempts >= 1) throw e
-                    replacementAttempts++
-                    runCatching { session?.abandon() }
-                    runCatching { session?.close() }
-                    session = null
-                    activeInstallSessionIds.remove(sessionId)
-                    sessionId = packageInstaller.createSession(params)
-                    activeInstallSessionIds.add(sessionId)
-                    session = packageInstaller.openSession(sessionId)
-                    restartWithFreshSession = true
-                    break
-                }
+            var replacementAttempts = 0
+            while (true) {
+                var restartWithFreshSession = false
+                for (component in componentNames) {
+                    val currentSize: Long = try {
+                        readComponentSize(session!!, component)
+                    } catch (e: IOException) {
+                        Log.w(TAG, "installPackagesInternal session open read error, ${e.message}")
+                        0L
+                    } catch (e: SecurityException) {
+                        Log.w(TAG, "installPackagesInternal session open read error, ${e.message}")
+                        // Handling java.lang.SecurityException: openRead not allowed after commit.
+                        // Abandon the unusable session and restart from the first component so earlier splits are not lost.
+                        if (replacementAttempts >= 1) throw e
+                        replacementAttempts++
+                        runCatching { session?.abandon() }
+                        runCatching { session?.close() }
+                        session = null
+                        activeInstallSessionIds.remove(sessionId)
+                        sessionId = packageInstaller.createSession(params)
+                        activeInstallSessionIds.add(sessionId)
+                        session = packageInstaller.openSession(sessionId)
+                        restartWithFreshSession = true
+                        break
+                    }
 
-                Log.d(TAG, "installPackagesInternal component: $component currentSize:$currentSize")
-                session!!.openWrite(component, currentSize, -1).use { outputStream ->
-                    try {
-                        writeComponent(currentSize, notifyId, component, outputStream)
-                        session!!.fsync(outputStream)
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Error writing component notifyId $notifyId (${e.javaClass.simpleName})")
-                        emitProgress(notifyId, InstallError("Download Error"))
-                        throw e
+                    Log.d(TAG, "installPackagesInternal component: $component currentSize:$currentSize")
+                    session!!.openWrite(component, currentSize, -1).use { outputStream ->
+                        try {
+                            writeComponent(currentSize, notifyId, component, outputStream)
+                            session!!.fsync(outputStream)
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Error writing component notifyId $notifyId (${e.javaClass.simpleName})")
+                            emitProgress(notifyId, InstallError("Download Error"))
+                            throw e
+                        }
                     }
                 }
+                if (!restartWithFreshSession) break
             }
-            if (!restartWithFreshSession) break
-        }
-        val deferred = CompletableDeferred<Unit>()
-        Log.w(TAG, "installPackagesInternal pendingSessions size: ${SessionResultReceiver.pendingSessions.size}")
-        val onResult = SessionResultReceiver.OnResult(
-                onSuccess = {
-                    deferred.complete(Unit)
-                    emitProgress(notifyId, InstallComplete)
-                },
-                onFailure = { message ->
-                    deferred.completeExceptionally(PackageInstallFailureException(message ?: "UNKNOWN"))
-                    emitProgress(notifyId, InstallError(message ?: "UNKNOWN"))
-                }
-        )
-        registeredCallback = onResult
-        SessionResultReceiver.pendingSessions[sessionId] = onResult
-        val intent = Intent(this, SessionResultReceiver::class.java)
-        intent.putExtra(SessionResultReceiver.KEY_NOTIFY_ID, notifyId)
-        intent.putExtra(SessionResultReceiver.KEY_PACKAGE_NAME, packageName)
-        val pendingIntent = PendingIntentCompat.getBroadcast(
-                this, sessionId, intent,
-                PendingIntent.FLAG_UPDATE_CURRENT, true
-        )!!
+            Log.w(TAG, "installPackagesInternal pendingSessions size: ${SessionResultReceiver.pendingSessions.size}")
+            val onResult = SessionResultReceiver.OnResult(
+                    onSuccess = {
+                        deferred.complete(Unit)
+                        emitProgress(notifyId, InstallComplete)
+                    },
+                    onFailure = { message ->
+                        deferred.completeExceptionally(PackageInstallFailureException(message ?: "UNKNOWN"))
+                        emitProgress(notifyId, InstallError(message ?: "UNKNOWN"))
+                    }
+            )
+            registeredCallback = onResult
+            SessionResultReceiver.pendingSessions[sessionId] = onResult
+            val intent = Intent(this, SessionResultReceiver::class.java)
+            intent.putExtra(SessionResultReceiver.KEY_NOTIFY_ID, notifyId)
+            intent.putExtra(SessionResultReceiver.KEY_PACKAGE_NAME, packageName)
+            val pendingIntent = PendingIntentCompat.getBroadcast(
+                    this, sessionId, intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT, true
+            )!!
 
-        emitProgress(notifyId, CommitingSession)
-        session!!.commit(pendingIntent.intentSender)
-        committed = true
+            emitProgress(notifyId, CommitingSession)
+            session!!.commit(pendingIntent.intentSender)
+            committed = true
+        }
 
         Log.d(TAG, "installPackages session commit")
-        return@withLock deferred.await()
+        return deferred.await()
     } catch (e: Exception) {
         val reason = when (e) {
             is HttpDownloadException -> e.message ?: "Download failed"

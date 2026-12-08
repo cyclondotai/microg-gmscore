@@ -82,6 +82,7 @@ class SplitInstallServiceTest {
     }
 
     private fun moduleBundle(name: String): Bundle = Bundle().apply { putString(KEY_MODULE_NAME, name) }
+    private fun languageBundle(tag: String): Bundle = Bundle().apply { putString(KEY_LANGUAGE, tag) }
 
     @Test
     fun startInstallReturnsNonzeroSessionIdBeforePublishingTerminalBroadcastAndSupportsStateQueries() {
@@ -331,5 +332,47 @@ class SplitInstallServiceTest {
             SplitInstallOutcome.Failed(SPLIT_INSTALL_ERROR_INTERNAL),
             verifyFailManager.splitInstallFlow("com.example.app", listOf(moduleBundle("mod_a"))),
         )
+    }
+
+    @Test
+    fun regionalLanguageTagsMatchBaseLanguageSplitsForAlreadyInstalledDeliveryAndMixedRequests() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val installedSplits = mutableSetOf("config.en")
+        val requestedToPlay = mutableListOf<List<String>>()
+
+        val manager = SplitInstallManager(
+            context = app,
+            packageStateProvider = { _, _ -> InstalledPackageState(versionCode = 100L, splitNames = installedSplits.toSet()) },
+            authProvider = { AuthData("owner@example.com", "tok", "1234", "cons") },
+            deliveryProvider = { _, pkg, _, _, requested ->
+                requestedToPlay.add(requested)
+                requested.map { req ->
+                    // Bundletool delivers regional requests like config.pt-BR under base split config.pt.
+                    val deliveredName = if (req == "config.pt-BR") "config.pt" else req
+                    PackageComponent(pkg, deliveredName, "https://example.invalid/$deliveredName", 512L)
+                }
+            },
+            networkInstaller = { _, _, components, _ ->
+                components.forEach { installedSplits.add(it.componentName) }
+            },
+        )
+
+        // 1. Already-installed config.en satisfies regional en-US without hitting Play.
+        val already = manager.splitInstallFlow("com.example.app", listOf(languageBundle("en-US")))
+        assertEquals(SplitInstallOutcome.AlreadyInstalled, already)
+        assertTrue(requestedToPlay.isEmpty())
+
+        // 2. Regional pt-BR matches delivered config.pt and succeeds.
+        val ptResult = manager.splitInstallFlow("com.example.app", listOf(languageBundle("pt-BR")))
+        assertTrue(ptResult is SplitInstallOutcome.Installed)
+        assertTrue("config.pt" in installedSplits)
+
+        // 3. Mixed request [en-US, mod_a] skips already-installed en-US and installs only mod_a.
+        val mixedResult = manager.splitInstallFlow(
+            "com.example.app",
+            listOf(languageBundle("en-US"), moduleBundle("mod_a")),
+        )
+        assertTrue(mixedResult is SplitInstallOutcome.Installed)
+        assertEquals(listOf("mod_a"), requestedToPlay.last())
     }
 }

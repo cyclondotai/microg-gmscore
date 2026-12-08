@@ -108,27 +108,48 @@ class HttpClientDownloadTest {
             assertTrue(ignoredRangeError?.message?.contains("206") == true)
         }
 
-        // 2. Server returns 206 with mismatched Content-Range -> fail.
+        // 2. Server returns 206 with missing Content-Range -> fail.
         withSingleHttpResponse(
             statusLine = "206 Partial Content",
-            headers = mapOf("Content-Range" to "bytes 0-9/10"),
             body = "456789",
         ) { baseUrl ->
-            var wrongRangeError: HttpDownloadException? = null
+            var missingRangeError: HttpDownloadException? = null
             try {
                 HttpClient().download(
-                    url = "$baseUrl/wrong-range",
+                    url = "$baseUrl/missing-range",
                     downloadTo = ByteArrayOutputStream(),
                     downloadedBytes = 4,
                     expectedBytes = 10,
                 )
             } catch (e: HttpDownloadException) {
-                wrongRangeError = e
+                missingRangeError = e
             }
-            assertEquals(206, wrongRangeError?.statusCode)
+            assertEquals(206, missingRangeError?.statusCode)
         }
 
-        // 3. Server returns valid 206 with matching Content-Range and exact remaining bytes -> succeeds.
+        // 3. Server returns 206 with mismatched start or total in Content-Range -> fail.
+        for (badHeader in listOf("bytes 0-9/10", "bytes 4-8/10", "bytes 4-9/99")) {
+            withSingleHttpResponse(
+                statusLine = "206 Partial Content",
+                headers = mapOf("Content-Range" to badHeader),
+                body = "456789",
+            ) { baseUrl ->
+                var wrongRangeError: HttpDownloadException? = null
+                try {
+                    HttpClient().download(
+                        url = "$baseUrl/wrong-range",
+                        downloadTo = ByteArrayOutputStream(),
+                        downloadedBytes = 4,
+                        expectedBytes = 10,
+                    )
+                } catch (e: HttpDownloadException) {
+                    wrongRangeError = e
+                }
+                assertEquals("header $badHeader must fail", 206, wrongRangeError?.statusCode)
+            }
+        }
+
+        // 4. Server returns valid 206 with matching Content-Range and exact remaining bytes -> succeeds.
         withSingleHttpResponse(
             statusLine = "206 Partial Content",
             headers = mapOf("Content-Range" to "bytes 4-9/10"),

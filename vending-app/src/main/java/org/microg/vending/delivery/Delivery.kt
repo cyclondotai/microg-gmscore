@@ -126,7 +126,18 @@ suspend fun HttpClient.requestDownloadUrls(
 internal fun matchesRequestedSplit(splitPackageName: String, requestComponent: String): Boolean {
     if (splitPackageName == requestComponent) return true
     if (requestComponent.startsWith(SPLIT_LANGUAGE_TAG)) {
-        return splitPackageName.endsWith(".$requestComponent")
+        val tag = requestComponent.removePrefix(SPLIT_LANGUAGE_TAG)
+        val normalized = tag.replace('-', '_').lowercase(java.util.Locale.ROOT)
+        val primary = normalized.substringBefore('_')
+        val lowerSplit = splitPackageName.lowercase(java.util.Locale.ROOT)
+        val candidates = buildSet {
+            add("$SPLIT_LANGUAGE_TAG$normalized")
+            add(requestComponent.lowercase(java.util.Locale.ROOT))
+            if (primary.isNotEmpty()) add("$SPLIT_LANGUAGE_TAG$primary")
+        }
+        return candidates.any { candidate ->
+            lowerSplit == candidate || lowerSplit.endsWith(".$candidate")
+        }
     }
     return splitPackageName.startsWith("$requestComponent.")
 }

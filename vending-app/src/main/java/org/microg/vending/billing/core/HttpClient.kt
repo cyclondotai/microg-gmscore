@@ -36,6 +36,7 @@ import java.io.OutputStream
 
 private const val POST_TIMEOUT = 8000L
 private const val TAG = "HttpClient"
+private val CONTENT_RANGE_REGEX = Regex("""^bytes (\d+)-(\d+)/(\d+|\*)$""")
 
 /**
  * Sanitized download failure whose message never includes signed request URLs or response bodies.
@@ -95,8 +96,25 @@ class HttpClient {
                             "Resumed download expected HTTP 206 but received HTTP ${response.status.value}",
                         )
                     }
-                    val contentRange = response.headers[HttpHeaders.ContentRange]
-                    if (contentRange != null && !contentRange.startsWith("bytes $downloadedBytes-")) {
+                    val contentRange = response.headers[HttpHeaders.ContentRange]?.trim()
+                    val match = contentRange?.let { CONTENT_RANGE_REGEX.matchEntire(it) }
+                        ?: throw HttpDownloadException(
+                            response.status.value,
+                            "Resumed download missing or malformed Content-Range",
+                        )
+                    val rangeStart = match.groupValues[1].toLongOrNull()
+                    val rangeEnd = match.groupValues[2].toLongOrNull()
+                    val totalToken = match.groupValues[3]
+                    val rangeTotal = if (totalToken == "*") null else totalToken.toLongOrNull()
+                    val validRange = rangeStart == downloadedBytes &&
+                        rangeEnd != null &&
+                        rangeEnd >= rangeStart &&
+                        (rangeTotal == null || rangeEnd < rangeTotal) &&
+                        (expectedBytes == null || expectedBytes <= 0 || (
+                            rangeEnd == expectedBytes - 1 &&
+                                (rangeTotal == null || rangeTotal == expectedBytes)
+                        ))
+                    if (!validRange) {
                         throw HttpDownloadException(
                             response.status.value,
                             "Resumed download received mismatched Content-Range",

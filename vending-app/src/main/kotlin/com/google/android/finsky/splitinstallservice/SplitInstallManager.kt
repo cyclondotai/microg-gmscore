@@ -21,6 +21,7 @@ import io.ktor.client.plugins.ResponseException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -281,10 +282,12 @@ class SplitInstallManager(
             outcome = SplitInstallOutcome.Installed(sessionId, stateBundle)
             return outcome
         } finally {
-            stateMutex.withLock {
-                myKeys.forEach { key ->
-                    if (inFlightRequests[key] === myDeferred) {
-                        inFlightRequests.remove(key)
+            withContext(NonCancellable) {
+                stateMutex.withLock {
+                    myKeys.forEach { key ->
+                        if (inFlightRequests[key] === myDeferred) {
+                            inFlightRequests.remove(key)
+                        }
                     }
                 }
             }
