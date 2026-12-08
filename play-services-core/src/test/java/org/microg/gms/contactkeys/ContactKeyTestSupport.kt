@@ -3,7 +3,6 @@
 package org.microg.gms.contactkeys
 
 import android.app.PendingIntent
-import android.content.Intent
 import android.os.Binder
 import android.os.IBinder
 import android.os.Parcel
@@ -186,6 +185,4 @@ internal class RecordingListener(private val failing: Boolean = false) : IOnAcco
     }
 }
 
-internal fun placeholder(): () -> PendingIntent = {
-    PendingIntent.getBroadcast(RuntimeEnvironment.getApplication(), 0, Intent("test.UNAVAILABLE"), PendingIntent.FLAG_IMMUTABLE)
-}
+internal fun screens(): ContactKeyScreens = KeyVerifierIntents(RuntimeEnvironment.getApplication())

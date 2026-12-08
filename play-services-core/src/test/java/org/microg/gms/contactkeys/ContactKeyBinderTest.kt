@@ -27,6 +27,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 /**
@@ -49,11 +50,11 @@ class ContactKeyBinderTest {
         database.close()
     }
     private val listeners = AccountKeyListeners(store)
-    private val messagesImpl = ContactKeyServiceImpl(store, listeners, MESSAGES, mayActForOtherOwners = false, placeholder())
+    private val messagesImpl = ContactKeyServiceImpl(store, listeners, MESSAGES, mayActForOtherOwners = false, screens())
     private val messagesTap = TapBinder(messagesImpl)
     private val messages = IContactKeyService.Stub.asInterface(messagesTap)
-    private val otherApp = IContactKeyService.Stub.asInterface(TapBinder(ContactKeyServiceImpl(store, listeners, OTHER_APP, false, placeholder())))
-    private val keyVerifier = IContactKeyService.Stub.asInterface(TapBinder(ContactKeyServiceImpl(store, listeners, "com.google.android.contactkeys", true, placeholder())))
+    private val otherApp = IContactKeyService.Stub.asInterface(TapBinder(ContactKeyServiceImpl(store, listeners, OTHER_APP, false, screens())))
+    private val keyVerifier = IContactKeyService.Stub.asInterface(TapBinder(ContactKeyServiceImpl(store, listeners, "com.google.android.contactkeys", true, screens())))
 
     private fun status(call: (IContactKeyStatusCallback) -> Unit): Status =
         StatusCallback().also { call(IContactKeyStatusCallback.Stub.asInterface(TapBinder(it))) }.results.single()
@@ -221,19 +222,39 @@ class ContactKeyBinderTest {
     }
 
     @Test
-    fun screensAreNotAvailableButAnswerWithAnIntent() {
+    fun screensAnswerWithTheirIntents() {
         val results = IntentCallback().also {
             val callback = IContactKeyIntentCallback.Stub.asInterface(TapBinder(it))
             messages.getScanQrCodeIntent(callback, "lk1", false)
-            messages.getShowQrCodeIntent(callback, ALICE, true)
+            messages.getShowQrCodeIntent(callback, null, true)
             messages.getScanQrCodeIntentForAccount(callback, MESSAGES, ALICE)
-            messages.getOnboardingIntent(callback, "a", "b", "c")
+            messages.getOnboardingIntent(callback, "scan", "lk1", MESSAGES)
         }.results
         assertEquals(4, results.size)
         results.forEach { (status, intent) ->
-            assertEquals(CommonStatusCodes.API_NOT_CONNECTED, status.statusCode)
+            assertTrue(status.isSuccess)
             assertNotNull(intent)
         }
+        val intents = results.map { shadowOf(it.second).savedIntent }
+        assertEquals(ScanQrCodeActivity::class.java.name, intents[0].component?.className)
+        assertEquals("lk1", intents[0].data?.getQueryParameter("lookupKey"))
+        assertEquals(ShowQrCodeActivity::class.java.name, intents[1].component?.className)
+        assertEquals(MESSAGES, intents[1].data?.getQueryParameter("packageName")) // the caller's keys first
+        assertTrue(intents[1].getBooleanExtra("skipOnboarding", false))
+        assertEquals(ScanQrCodeActivity::class.java.name, intents[2].component?.className)
+        assertEquals(ALICE, intents[2].data?.getQueryParameter("account"))
+        assertEquals(KeyVerifierOnboardingActivity::class.java.name, intents[3].component?.className)
+        assertEquals("scan", intents[3].data?.getQueryParameter("nextActivity"))
+        intents.forEach { assertEquals(MESSAGES, it.getStringExtra("callingPackage")) }
+    }
+
+    @Test
+    fun onboardingToAnUnknownScreenIsADeveloperError() {
+        val (status, intent) = IntentCallback().also {
+            messages.getOnboardingIntent(IContactKeyIntentCallback.Stub.asInterface(TapBinder(it)), "settings", null, null)
+        }.results.single()
+        assertEquals(CommonStatusCodes.DEVELOPER_ERROR, status.statusCode)
+        assertNotNull(intent) // clients read it even from a failure
     }
 
     @Test
@@ -287,7 +308,7 @@ class ContactKeyBinderTest {
 
     @Test
     fun unusedCodesAreNotHandled() {
-        val impl = ContactKeyServiceImpl(store, listeners, MESSAGES, false, placeholder())
+        val impl = ContactKeyServiceImpl(store, listeners, MESSAGES, false, screens())
         for (code in listOf(2, 6, 21, 35)) {
             val data = Parcel.obtain()
             try {
@@ -303,7 +324,10 @@ class ContactKeyBinderTest {
     @Test
     fun featuresAreTheOnesImplemented() {
         assertEquals(
-            setOf("contact_key", "account_contact_keys", "account_contact_keys_v2", "register_account_contact_keys_listener", "update_all_account_keys"),
+            setOf(
+                "contact_key", "account_contact_keys", "account_contact_keys_v2", "register_account_contact_keys_listener", "update_all_account_keys",
+                "get_account_intent",
+            ),
             CONTACT_KEY_FEATURES.map { it.name }.toSet()
         )
         assertTrue(CONTACT_KEY_FEATURES.all { it.version == 1L })

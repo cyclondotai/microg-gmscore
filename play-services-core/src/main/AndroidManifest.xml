@@ -491,6 +491,25 @@
             </intent-filter>
         </service>
 
+        <!-- Key verification screens of service 382, opened only through the PendingIntents it hands out. Main process,
+             like the service, so apps' key listeners hear about verifications; a task of their own (the intents clear
+             their task), so microG's other screens stay. -->
+        <activity
+            android:name="org.microg.gms.contactkeys.ShowQrCodeActivity"
+            android:exported="false"
+            android:taskAffinity="org.microg.gms.contactkeys"
+            android:theme="@style/Theme.Cyclon" />
+        <activity
+            android:name="org.microg.gms.contactkeys.ScanQrCodeActivity"
+            android:exported="false"
+            android:taskAffinity="org.microg.gms.contactkeys"
+            android:theme="@style/Theme.Cyclon" />
+        <activity
+            android:name="org.microg.gms.contactkeys.KeyVerifierOnboardingActivity"
+            android:exported="false"
+            android:taskAffinity="org.microg.gms.contactkeys"
+            android:theme="@style/Theme.Cyclon" />
+
         <!-- Instance ID messages for Play services' own registration (google.com/iid CMD=RST/RST_FULL/SYNC,
              gcm.googleapis.com/refresh): reset or drop the tokens Constellation hands to Google Messages. McsService
              delivers them to this package's c2dm receivers; same process as ConstellationService. -->
