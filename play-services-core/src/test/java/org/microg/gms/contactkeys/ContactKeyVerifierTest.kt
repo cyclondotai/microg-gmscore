@@ -272,4 +272,74 @@ class ContactKeyVerifierTest {
         assertEquals("page 2 keys stay UNVERIFIED until all pages arrive", VERIFICATION_STATE_UNVERIFIED, state("d11"))
         assertEquals(VERIFICATION_STATE_UNVERIFIED, state("d12"))
     }
+
+    @Test
+    fun verifiedKeyReplaysAfterDeleteAndReupload() {
+        stored(DEVICE, BOB, key(1, 2, 3))
+        assertEquals(VerificationResult.Outcome.VERIFIED, verifier.verify(codeOf(theirKey(DEVICE, BOB, key(1, 2, 3))), bob).outcome)
+        assertEquals(VERIFICATION_STATE_VERIFIED, state(DEVICE))
+
+        assertTrue(store.removeAccountKey(MESSAGES, DEVICE, BOB))
+        stored(DEVICE, BOB, key(1, 2, 3))
+        assertEquals(VERIFICATION_STATE_VERIFIED, state(DEVICE))
+    }
+
+    @Test
+    fun reVerificationReplacesPreviousVerificationRecord() {
+        stored(DEVICE, BOB, key(1))
+        assertEquals(VerificationResult.Outcome.VERIFIED, verifier.verify(codeOf(theirKey(DEVICE, BOB, key(1))), bob).outcome)
+
+        // Key rotates to key(2): unverified until user verifies key(2).
+        stored(DEVICE, BOB, key(2))
+        assertEquals(VERIFICATION_STATE_UNVERIFIED, state(DEVICE))
+        assertEquals(VerificationResult.Outcome.VERIFIED, verifier.verify(codeOf(theirKey(DEVICE, BOB, key(2))), bob).outcome)
+
+        // Old key(1) must no longer replay VERIFIED now that key(2) replaced it.
+        stored(DEVICE, BOB, key(1))
+        assertEquals(VERIFICATION_STATE_UNVERIFIED, state(DEVICE))
+
+        // Re-uploading key(2) replays VERIFIED.
+        stored(DEVICE, BOB, key(2))
+        assertEquals(VERIFICATION_STATE_VERIFIED, state(DEVICE))
+    }
+
+    @Test
+    fun failedCompleteScanClearsPriorVerificationRecord() {
+        stored(DEVICE, BOB, key(1))
+        assertEquals(VerificationResult.Outcome.VERIFIED, verifier.verify(codeOf(theirKey(DEVICE, BOB, key(1))), bob).outcome)
+
+        // A fresh complete scan shows a different key on Bob's phone -> FAILED and clears old replay record.
+        assertEquals(VerificationResult.Outcome.FAILED, verifier.verify(codeOf(theirKey(DEVICE, BOB, key(9))), bob).outcome)
+        assertTrue(store.removeAccountKey(MESSAGES, DEVICE, BOB))
+        stored(DEVICE, BOB, key(1))
+        assertEquals(VERIFICATION_STATE_UNVERIFIED, state(DEVICE))
+    }
+
+    @Test
+    fun confirmedDigitsRecordVerificationForReplay() {
+        store.upsertSelfKey(MESSAGES, DEVICE, ALICE, key(10, 11))
+        stored(DEVICE, BOB, key(20, 21))
+        assertEquals(VerificationResult.Outcome.VERIFIED, verifier.markVerified(verifier.comparisons(bob).single()).outcome)
+
+        assertTrue(store.removeAccountKey(MESSAGES, DEVICE, BOB))
+        stored(DEVICE, BOB, key(20, 21))
+        assertEquals(VERIFICATION_STATE_VERIFIED, state(DEVICE))
+    }
+
+    @Test
+    fun partialMultiPageScanDoesNotErasePriorVerificationRecord() {
+        val theirs = (1..12).map { theirKey("d$it", BOB, key(it)) }
+        theirs.forEach { stored(it.deviceId, BOB, it.keyValue) }
+        val pages = ContactKeyQrCodec.encode(theirs)
+        val first = ContactKeyQrCodec.decode(pages[0].text)
+        val second = ContactKeyQrCodec.decode(pages[1].text)
+        // Complete verification records all 12 devices.
+        assertEquals(VerificationResult.Outcome.VERIFIED, verifier.verify(first + second, bob).outcome)
+
+        // Starting a fresh multi-page scan (page 1 only, failUnlisted = false) must not drop page 2's recorded keys.
+        verifier.verify(first, bob, failUnlisted = false)
+        assertTrue(store.removeAccountKey(MESSAGES, "d12", BOB))
+        stored("d12", BOB, key(12))
+        assertEquals(VERIFICATION_STATE_VERIFIED, state("d12"))
+    }
 }

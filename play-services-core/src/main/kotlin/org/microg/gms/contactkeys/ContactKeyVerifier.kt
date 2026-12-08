@@ -79,28 +79,20 @@ internal class ContactKeyVerifier(private val store: ContactKeyStore, private va
                 ignored += scan.keys.size
                 continue
             }
-            var verified = 0
-            var failed = 0
-            for (key in stored) {
+            val updates = stored.mapNotNull { key ->
                 val listed = ScannedKey(Digest.of(key.deviceId), Digest.of(key.keyValue)) in scan.keys
-                if (!listed && !failUnlisted) continue
-                val state = if (listed) VERIFICATION_STATE_VERIFIED else VERIFICATION_STATE_VERIFICATION_FAILED
-                when (store.setContactKeyLocalStateIfKeyMatches(key.ownerPackageName, key.deviceId, key.accountId, key.keyValue, state)) {
-                    ContactKeyStore.LocalStateUpdate.UPDATED -> {
-                        if (listed) verified++ else failed++
-                        changed.getOrPut(key.ownerPackageName) { linkedSetOf() } += key.accountId
-                    }
-                    ContactKeyStore.LocalStateUpdate.UNCHANGED -> {
-                        if (listed) verified++ else failed++
-                    }
-                    ContactKeyStore.LocalStateUpdate.KEY_MISMATCH -> {
-                        // The stored key rotated or was removed between snapshot and write; never treat it as verified.
-                        failed++
-                    }
-                }
+                if (!listed && !failUnlisted) null
+                else Triple(key.deviceId, key.keyValue, if (listed) VERIFICATION_STATE_VERIFIED else VERIFICATION_STATE_VERIFICATION_FAILED)
             }
-            if (verified > 0 || failed > 0) {
-                accounts += AccountVerification(stored.first().ownerPackageName, stored.first().accountId, verified, failed)
+            if (updates.isEmpty()) continue
+            val owner = stored.first().ownerPackageName
+            val accountId = stored.first().accountId
+            val outcome = store.applyAccountVerification(owner, accountId, updates, recordReplay = failUnlisted)
+            if (outcome.changed) {
+                changed.getOrPut(owner) { linkedSetOf() } += accountId
+            }
+            if (outcome.verified > 0 || outcome.failed > 0) {
+                accounts += AccountVerification(owner, accountId, outcome.verified, outcome.failed)
             }
         }
         changed.forEach { (owner, accountIds) -> listeners.onChanged(owner, accountIds) }

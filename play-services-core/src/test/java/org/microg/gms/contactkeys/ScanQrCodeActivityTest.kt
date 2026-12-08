@@ -8,6 +8,7 @@ import android.os.Looper
 import android.view.View
 import android.widget.Button
 import android.widget.TextView
+import com.google.android.gms.R
 import com.google.android.gms.contactkeys.E2eeContactKeyParcelable.VERIFICATION_STATE_UNVERIFIED
 import com.google.android.gms.contactkeys.E2eeContactKeyParcelable.VERIFICATION_STATE_VERIFICATION_FAILED
 import com.google.android.gms.contactkeys.E2eeContactKeyParcelable.VERIFICATION_STATE_VERIFIED
@@ -28,7 +29,7 @@ import org.robolectric.annotation.Config
 
 /** Bob is the contact (lookup key lk-bob); the fake scanner sees the code his phone shows. */
 @RunWith(RobolectricTestRunner::class)
-@Config(manifest = Config.NONE, sdk = [35])
+@Config(manifest = Config.NONE, sdk = [35], shadows = [KeyVerifierResourcesShadow::class])
 class ScanQrCodeActivityTest {
     private val environment = KeyVerifierTestEnvironment()
     private val store = environment.store
@@ -65,7 +66,7 @@ class ScanQrCodeActivityTest {
         assertEquals(View.VISIBLE, activity.viewWithTag<View>(KeyVerifierTags.SCANNER).visibility)
         scanner.sees(codeText(theirKey(DEVICE, BOB, key(1))))
         assertEquals(VERIFICATION_STATE_VERIFIED, state())
-        assertEquals(KeyVerifierText.SCAN_VERIFIED, activity.status())
+        assertEquals(app.getString(R.string.contactkeys_verifier_scan_verified), activity.status())
         assertEquals(2, listener.updates.size)
         assertEquals(VERIFICATION_STATE_VERIFIED, listener.updates.last().single().localVerificationState)
     }
@@ -76,7 +77,7 @@ class ScanQrCodeActivityTest {
         val activity = launch().get()
         environment.scanners.single().sees(codeText(theirKey(DEVICE, BOB, key(2))))
         assertEquals(VERIFICATION_STATE_VERIFICATION_FAILED, state())
-        assertEquals(KeyVerifierText.SCAN_FAILED, activity.status())
+        assertEquals(app.getString(R.string.contactkeys_verifier_scan_failed), activity.status())
     }
 
     @Test
@@ -85,7 +86,7 @@ class ScanQrCodeActivityTest {
         storeBob("d2", key(2))
         val activity = launch().get()
         environment.scanners.single().sees(codeText(theirKey("d1", BOB, key(1))))
-        assertEquals(KeyVerifierText.SCAN_PARTIAL, activity.status())
+        assertEquals(app.getString(R.string.contactkeys_verifier_scan_partial), activity.status())
         assertEquals(VERIFICATION_STATE_VERIFIED, state("d1"))
         assertEquals(VERIFICATION_STATE_VERIFICATION_FAILED, state("d2"))
     }
@@ -96,7 +97,7 @@ class ScanQrCodeActivityTest {
         store.upsertAccountKey(MESSAGES, DEVICE, "+15550100003", key(3), listOf(contact("lk-carol")))
         val activity = launch().get()
         environment.scanners.single().sees(codeText(theirKey(DEVICE, "+15550100003", key(3))))
-        assertEquals(KeyVerifierText.SCAN_NO_MATCHING_KEYS, activity.status())
+        assertEquals(app.getString(R.string.contactkeys_verifier_scan_no_matching_keys), activity.status())
         assertEquals(VERIFICATION_STATE_UNVERIFIED, state(account = "+15550100003"))
     }
 
@@ -113,7 +114,7 @@ class ScanQrCodeActivityTest {
         for (text in listOf("https://example.org", "", "${prefix}NOT-BASE36", prefix + ContactKeyQrCodec.toBase36(byteArrayOf(2, 1, 1, 1)),
             prefix + ContactKeyQrCodec.toBase36(byteArrayOf(1, 1, 1, 1) + ByteArray(100)))) {
             scanner.sees(text)
-            assertEquals(text, KeyVerifierText.SCAN_INVALID, activity.status())
+            assertEquals(text, app.getString(R.string.contactkeys_verifier_scan_invalid), activity.status())
         }
         assertEquals(before, store.accountKeys(null))
         assertEquals(1, listener.updates.size)
@@ -138,11 +139,11 @@ class ScanQrCodeActivityTest {
         val activity = launch().get()
         val scanner = environment.scanners.single()
         scanner.sees(pages[0].text)
-        assertEquals(KeyVerifierText.scanProgress(1, 2), activity.status())
+        assertEquals(app.getString(R.string.contactkeys_verifier_scan_progress, 1, 2), activity.status())
         assertEquals(VERIFICATION_STATE_VERIFIED, state("d1"))
         assertEquals("page 2 keys must not be prematurely marked FAILED", VERIFICATION_STATE_UNVERIFIED, state("d11"))
         scanner.sees(pages[1].text)
-        assertEquals(KeyVerifierText.SCAN_VERIFIED, activity.status())
+        assertEquals(app.getString(R.string.contactkeys_verifier_scan_verified), activity.status())
         theirs.forEach { assertEquals(VERIFICATION_STATE_VERIFIED, state(it.deviceId)) }
     }
 
@@ -154,10 +155,10 @@ class ScanQrCodeActivityTest {
         val scanner = environment.scanners.single()
         // First scan verifies both keys.
         scanner.sees(codeText(theirKey("d1", BOB, key(1)), theirKey("d2", BOB, key(2))))
-        assertEquals(KeyVerifierText.SCAN_VERIFIED, activity.status())
+        assertEquals(app.getString(R.string.contactkeys_verifier_scan_verified), activity.status())
         // Fresh single-page scan only lists d1: d2 must fail, not inherit stale verification from the prior scan.
         scanner.sees(codeText(theirKey("d1", BOB, key(1))))
-        assertEquals(KeyVerifierText.SCAN_PARTIAL, activity.status())
+        assertEquals(app.getString(R.string.contactkeys_verifier_scan_partial), activity.status())
         assertEquals(VERIFICATION_STATE_VERIFIED, state("d1"))
         assertEquals(VERIFICATION_STATE_VERIFICATION_FAILED, state("d2"))
     }
@@ -170,7 +171,7 @@ class ScanQrCodeActivityTest {
         val code = codeText(theirKey(DEVICE, BOB, key(20)))
         // Before keys arrive: no keys to compare and scan has no matching keys.
         scanner.sees(code)
-        assertEquals(KeyVerifierText.SCAN_NO_MATCHING_KEYS, activity.status())
+        assertEquals(app.getString(R.string.contactkeys_verifier_scan_no_matching_keys), activity.status())
         // App refreshes keys asynchronously in response to ACTION_LAUNCH.
         storeBob(DEVICE, key(20))
         environment.listeners.onChanged(MESSAGES, listOf(BOB))
@@ -179,7 +180,7 @@ class ScanQrCodeActivityTest {
         assertEquals(ContactKeyNumbers.format(expected), activity.viewWithTag<TextView>("${KeyVerifierTags.CODE}:0").text.toString())
         // Same QR can now be re-evaluated and verifies the newly arrived key.
         scanner.sees(code)
-        assertEquals(KeyVerifierText.SCAN_VERIFIED, activity.status())
+        assertEquals(app.getString(R.string.contactkeys_verifier_scan_verified), activity.status())
         assertEquals(VERIFICATION_STATE_VERIFIED, state(DEVICE))
     }
 
@@ -209,7 +210,7 @@ class ScanQrCodeActivityTest {
         environment.scanners.single().fail(IllegalStateException("CameraX init failed"))
         shadowOf(Looper.getMainLooper()).idle()
         assertEquals(View.GONE, activity.viewWithTag<View>(KeyVerifierTags.SCANNER).visibility)
-        assertEquals(KeyVerifierText.SCAN_NO_CAMERA, activity.viewWithTag<TextView>(KeyVerifierTags.CAMERA_UNAVAILABLE).text.toString())
+        assertEquals(app.getString(R.string.contactkeys_verifier_scan_no_camera), activity.viewWithTag<TextView>(KeyVerifierTags.CAMERA_UNAVAILABLE).text.toString())
     }
 
     @Test
@@ -232,7 +233,7 @@ class ScanQrCodeActivityTest {
         assertEquals(VerificationTarget.Contact("lk-bob"), activity.currentTarget)
         assertEquals(VERIFICATION_STATE_VERIFIED, state())
         scanner.sees(codeText(theirKey(DEVICE, "+15550100003", key(3))))
-        assertEquals(KeyVerifierText.SCAN_NO_MATCHING_KEYS, activity.status())
+        assertEquals(app.getString(R.string.contactkeys_verifier_scan_no_matching_keys), activity.status())
         assertEquals(VERIFICATION_STATE_UNVERIFIED, state(account = "+15550100003"))
     }
 
@@ -245,7 +246,7 @@ class ScanQrCodeActivityTest {
         assertEquals(ContactKeyNumbers.format(expected), activity.viewWithTag<TextView>("${KeyVerifierTags.CODE}:0").text.toString())
         activity.viewWithTag<Button>("${KeyVerifierTags.MATCH}:0").performClick()
         assertEquals(VERIFICATION_STATE_VERIFIED, state())
-        assertEquals(KeyVerifierText.SCAN_VERIFIED, activity.status())
+        assertEquals(app.getString(R.string.contactkeys_verifier_scan_verified), activity.status())
     }
 
     @Test
@@ -257,7 +258,7 @@ class ScanQrCodeActivityTest {
         @Suppress("DEPRECATION")
         activity.onRequestPermissionsResult(request.requestCode, arrayOf(Manifest.permission.CAMERA), intArrayOf(PackageManager.PERMISSION_DENIED))
         assertTrue(environment.scanners.isEmpty())
-        assertEquals(KeyVerifierText.SCAN_NO_PERMISSION, activity.viewWithTag<TextView>(KeyVerifierTags.CAMERA_UNAVAILABLE).text.toString())
+        assertEquals(app.getString(R.string.contactkeys_verifier_scan_no_permission), activity.viewWithTag<TextView>(KeyVerifierTags.CAMERA_UNAVAILABLE).text.toString())
         assertEquals(View.VISIBLE, activity.viewWithTag<View>(KeyVerifierTags.ALLOW_CAMERA).visibility)
         assertEquals(View.VISIBLE, activity.viewWithTag<View>(KeyVerifierTags.COMPARISONS).visibility)
 
@@ -275,7 +276,7 @@ class ScanQrCodeActivityTest {
         val activity = launch().get()
         assertNull(shadowOf(activity).lastRequestedPermission)
         assertTrue(environment.scanners.isEmpty())
-        assertEquals(KeyVerifierText.SCAN_NO_CAMERA, activity.viewWithTag<TextView>(KeyVerifierTags.CAMERA_UNAVAILABLE).text.toString())
+        assertEquals(app.getString(R.string.contactkeys_verifier_scan_no_camera), activity.viewWithTag<TextView>(KeyVerifierTags.CAMERA_UNAVAILABLE).text.toString())
         assertEquals(View.GONE, activity.viewWithTag<View>(KeyVerifierTags.ALLOW_CAMERA).visibility)
     }
 

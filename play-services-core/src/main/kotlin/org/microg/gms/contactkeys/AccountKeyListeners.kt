@@ -17,8 +17,16 @@ private const val TAG = "GmsContactKeys"
  * to one of them. Clients unregister on their side only, so a registration ends when its binder dies, when it fails,
  * or when the app has [MAX_PER_OWNER] newer ones.
  */
-internal class AccountKeyListeners(private val store: ContactKeyStore) {
-    private class Registration(val owner: String, val accountIds: Set<String>, val listener: IOnAccountContactKeysUpdatedListener) :
+internal class AccountKeyListeners(
+    private val store: ContactKeyStore,
+    private val clock: () -> Long = System::currentTimeMillis,
+) {
+    private class Registration(
+        val owner: String,
+        val accountIds: Set<String>,
+        val listener: IOnAccountContactKeysUpdatedListener,
+        val registeredAt: Long,
+    ) :
         IBinder.DeathRecipient {
         var onDeath: (Registration) -> Unit = {}
         override fun binderDied() = onDeath(this)
@@ -36,7 +44,7 @@ internal class AccountKeyListeners(private val store: ContactKeyStore) {
     }
 
     fun register(owner: String, accountIds: Collection<String>, listener: IOnAccountContactKeysUpdatedListener) {
-        val registration = Registration(owner, accountIds.toSet(), listener)
+        val registration = Registration(owner, accountIds.toSet(), listener, clock())
         registration.onDeath = ::remove
         val binder = listener.asBinder()
         runCatching { binder.linkToDeath(registration, 0) }.onFailure {
@@ -71,6 +79,28 @@ internal class AccountKeyListeners(private val store: ContactKeyStore) {
     fun onSelfKeysChanged(owner: String) {
         val observers = synchronized(localObservers) { localObservers.toList() }
         observers.forEach { runCatching { it(owner, emptyList()) } }
+    }
+
+    /**
+     * Removes listeners registered by [owner] (or only those registered at or before [registeredAtOrBefore] when set),
+     * unlinking their death recipients, notifies surviving listeners whose [affectedAccountIds] changed, and notifies
+     * in-process screens.
+     */
+    fun removeOwner(owner: String, registeredAtOrBefore: Long? = null, affectedAccountIds: Collection<String> = emptyList()) {
+        val (removed, survivingAffected) = synchronized(registrations) {
+            val matching = registrations.filter {
+                it.owner == owner && (registeredAtOrBefore == null || it.registeredAt <= registeredAtOrBefore)
+            }
+            registrations.removeAll(matching)
+            val surviving = if (affectedAccountIds.isEmpty()) emptyList() else {
+                registrations.filter { it.owner == owner && affectedAccountIds.any(it.accountIds::contains) }
+            }
+            matching to surviving
+        }
+        removed.forEach { runCatching { it.listener.asBinder().unlinkToDeath(it, 0) } }
+        survivingAffected.forEach(::deliver)
+        val observers = synchronized(localObservers) { localObservers.toList() }
+        observers.forEach { runCatching { it(owner, affectedAccountIds) } }
     }
 
     val size: Int get() = synchronized(registrations) { registrations.size }

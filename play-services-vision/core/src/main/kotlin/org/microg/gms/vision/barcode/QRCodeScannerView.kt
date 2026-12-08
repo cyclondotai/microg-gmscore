@@ -10,6 +10,7 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RectF
 import android.util.AttributeSet
+import android.util.Size
 import android.view.View
 import android.widget.FrameLayout
 import androidx.annotation.RequiresApi
@@ -17,6 +18,8 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
@@ -28,7 +31,9 @@ import com.google.zxing.DecodeHintType
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.NotFoundException
 import com.google.zxing.PlanarYUVLuminanceSource
+import com.google.zxing.Result
 import com.google.zxing.common.HybridBinarizer
+import java.nio.ByteBuffer
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
@@ -66,11 +71,24 @@ class QRCodeScannerView @JvmOverloads constructor(
 
                 val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
 
-                val imageAnalyzer = ImageAnalysis.Builder().setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build().also {
-                    it.setAnalyzer(cameraExecutor, QRCodeAnalyzer { result ->
-                        post { onQRCodeScanned?.invoke(result) }
-                    })
-                }
+                val resolutionSelector = ResolutionSelector.Builder()
+                    .setResolutionStrategy(
+                        ResolutionStrategy(
+                            ANALYSIS_TARGET_RESOLUTION,
+                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                        )
+                    )
+                    .build()
+
+                val imageAnalyzer = ImageAnalysis.Builder()
+                    .setResolutionSelector(resolutionSelector)
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .build()
+                    .also {
+                        it.setAnalyzer(cameraExecutor, QRCodeAnalyzer { result ->
+                            post { onQRCodeScanned?.invoke(result) }
+                        })
+                    }
 
                 val cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
 
@@ -86,6 +104,10 @@ class QRCodeScannerView @JvmOverloads constructor(
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
         cameraExecutor.shutdown()
+    }
+
+    private companion object {
+        val ANALYSIS_TARGET_RESOLUTION = Size(1280, 960)
     }
 }
 
@@ -128,26 +150,97 @@ private class ScanOverlayView(context: Context) : View(context) {
     }
 }
 
+internal fun qrCodeReader(): MultiFormatReader = MultiFormatReader().apply {
+    setHints(
+        mapOf(
+            DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+            DecodeHintType.TRY_HARDER to true,
+        )
+    )
+}
+
+/**
+ * Copies the luminance (Y) plane into a tightly packed [width] x [height] byte array, honoring [rowStride] padding
+ * (including hardware buffers whose final row omits trailing stride padding) and [pixelStride].
+ */
+internal fun extractYPlaneLuminance(
+    buffer: ByteBuffer,
+    width: Int,
+    height: Int,
+    rowStride: Int,
+    pixelStride: Int,
+): ByteArray {
+    require(width > 0 && height > 0) { "Invalid dimensions: ${width}x${height}" }
+    require(pixelStride > 0) { "Invalid pixelStride: $pixelStride" }
+    val minRowBytes = (width - 1) * pixelStride + 1
+    require(rowStride >= minRowBytes) { "rowStride $rowStride smaller than row span $minRowBytes" }
+
+    val dup = buffer.duplicate()
+    val basePos = dup.position()
+    val requiredBytes = (height - 1) * rowStride + minRowBytes
+    require(dup.remaining() >= requiredBytes) {
+        "Y plane buffer too small: ${dup.remaining()} < $requiredBytes"
+    }
+
+    val out = ByteArray(width * height)
+    if (pixelStride == 1 && rowStride == width) {
+        dup.get(out)
+        return out
+    }
+    if (pixelStride == 1) {
+        for (y in 0 until height) {
+            dup.position(basePos + y * rowStride)
+            dup.get(out, y * width, width)
+        }
+        return out
+    }
+    var dst = 0
+    for (y in 0 until height) {
+        val rowStart = basePos + y * rowStride
+        for (x in 0 until width) {
+            out[dst++] = dup.get(rowStart + x * pixelStride)
+        }
+    }
+    return out
+}
+
+internal fun decodeQrFromYPlane(
+    buffer: ByteBuffer,
+    width: Int,
+    height: Int,
+    rowStride: Int,
+    pixelStride: Int,
+    reader: MultiFormatReader = qrCodeReader(),
+): Result? {
+    val bytes = extractYPlaneLuminance(buffer, width, height, rowStride, pixelStride)
+    val source = PlanarYUVLuminanceSource(bytes, width, height, 0, 0, width, height, false)
+    val binaryBitmap = BinaryBitmap(HybridBinarizer(source))
+    return try {
+        reader.decodeWithState(binaryBitmap)
+    } catch (e: NotFoundException) {
+        null
+    } finally {
+        reader.reset()
+    }
+}
+
 @RequiresApi(21)
 private class QRCodeAnalyzer(private val onQRCodeScanned: (Barcode?) -> Unit) : ImageAnalysis.Analyzer {
 
-    private val reader = MultiFormatReader().apply {
-        setHints(mapOf(DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE)))
-    }
+    private val reader = qrCodeReader()
 
     override fun analyze(image: ImageProxy) {
-        val buffer = image.planes[0].buffer
-        val bytes = ByteArray(buffer.remaining())
-        buffer.get(bytes)
-
-        val source = PlanarYUVLuminanceSource(bytes, image.width, image.height, 0, 0, image.width, image.height, false)
-        val binaryBitmap = BinaryBitmap(HybridBinarizer(source))
-
         try {
-            val result = reader.decode(binaryBitmap)
-            onQRCodeScanned(result.toMlKit())
-        } catch (e: NotFoundException) {
-            onQRCodeScanned(null)
+            val plane = image.planes[0]
+            val result = decodeQrFromYPlane(
+                plane.buffer,
+                image.width,
+                image.height,
+                plane.rowStride,
+                plane.pixelStride,
+                reader,
+            )
+            onQRCodeScanned(result?.toMlKit())
         } finally {
             image.close()
         }

@@ -14,6 +14,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.ComponentActivity
+import com.google.android.gms.R
 import org.microg.gms.contactkeys.KeyVerifierRoutes.EXTRA_CALLING_PACKAGE
 import org.microg.gms.contactkeys.KeyVerifierRoutes.PARAM_PACKAGE_NAME
 
@@ -41,32 +42,33 @@ class ShowQrCodeActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         environment = KeyVerifierEnvironment.get(this)
-        title = KeyVerifierText.SHOW_TITLE
+        val showTitle = getString(R.string.contactkeys_verifier_show_title)
+        title = showTitle
         page = savedInstanceState?.getInt(STATE_PAGE) ?: 0
         preferred = KeyVerifierRoutes.param(intent?.data, PARAM_PACKAGE_NAME) ?: intent?.getStringExtra(EXTRA_CALLING_PACKAGE)
 
         val column = screenColumn()
-        column.title(KeyVerifierText.SHOW_TITLE)
-        column.label(KeyVerifierText.SHOW_HINT, KeyVerifierTags.HINT)
+        column.title(showTitle)
+        column.label(getString(R.string.contactkeys_verifier_show_hint), KeyVerifierTags.HINT)
         qr = ImageView(this).apply {
             tag = KeyVerifierTags.QR
             adjustViewBounds = true
-            contentDescription = KeyVerifierText.SHOW_TITLE
+            contentDescription = showTitle
             visibility = View.GONE
         }
         column.addView(qr, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
             gravity = Gravity.CENTER_HORIZONTAL
         })
         pageLabel = column.label("", KeyVerifierTags.PAGE).centered().apply { visibility = View.GONE }
-        nextCode = column.action(KeyVerifierText.SHOW_NEXT_CODE, KeyVerifierTags.NEXT_CODE) { showPage((page + 1) % pages.size) }
+        nextCode = column.action(getString(R.string.contactkeys_verifier_show_next_code), KeyVerifierTags.NEXT_CODE) { showPage((page + 1) % pages.size) }
             .apply { visibility = View.GONE }
-        noKeys = column.label(KeyVerifierText.SHOW_NO_KEYS, KeyVerifierTags.NO_KEYS).apply { visibility = View.GONE }
+        noKeys = column.label(getString(R.string.contactkeys_verifier_show_no_keys), KeyVerifierTags.NO_KEYS).apply { visibility = View.GONE }
         apps = column.label("", KeyVerifierTags.APPS).apply { visibility = View.GONE }
-        column.action(KeyVerifierText.SCAN_A_CODE, KeyVerifierTags.SCAN_A_CODE) {
+        column.action(getString(R.string.contactkeys_verifier_scan_a_code), KeyVerifierTags.SCAN_A_CODE) {
             startActivity(KeyVerifierRoutes.scanIntent(this, null, null, null))
             finish()
         }
-        column.action(KeyVerifierText.DONE, KeyVerifierTags.DONE) { finish() }
+        column.action(getString(R.string.contactkeys_verifier_done), KeyVerifierTags.DONE) { finish() }
         loadPages()
     }
 
@@ -98,7 +100,7 @@ class ShowQrCodeActivity : ComponentActivity() {
             pageLabel.visibility = View.GONE
             nextCode.visibility = View.GONE
             apps.visibility = View.GONE
-            noKeys.text = KeyVerifierText.SHOW_ERROR
+            noKeys.text = getString(R.string.contactkeys_verifier_show_error)
             noKeys.visibility = View.VISIBLE
         }
         val loaded = result.getOrNull() ?: return
@@ -108,7 +110,7 @@ class ShowQrCodeActivity : ComponentActivity() {
             pageLabel.visibility = View.GONE
             nextCode.visibility = View.GONE
             apps.visibility = View.GONE
-            noKeys.text = KeyVerifierText.SHOW_NO_KEYS
+            noKeys.text = getString(R.string.contactkeys_verifier_show_no_keys)
             noKeys.visibility = View.VISIBLE
             return
         }
@@ -121,7 +123,7 @@ class ShowQrCodeActivity : ComponentActivity() {
         val current = pages[index]
         val side = (minOf(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels) * 3 / 4).coerceAtLeast(MIN_QR_PX)
         val several = current.count > 1
-        pageLabel.text = KeyVerifierText.showPage(current.index, current.count)
+        pageLabel.text = getString(R.string.contactkeys_verifier_show_page, current.index, current.count)
         pageLabel.visibility = if (several) View.VISIBLE else View.GONE
         nextCode.visibility = if (several) View.VISIBLE else View.GONE
         apps.text = describe(current)
@@ -139,7 +141,7 @@ class ShowQrCodeActivity : ComponentActivity() {
 
     /** Which apps and own accounts the code holds keys of. */
     private fun describe(page: QrCodePage): String = buildString {
-        append(KeyVerifierText.SHOW_APPS)
+        append(getString(R.string.contactkeys_verifier_show_apps))
         page.keys.groupBy { it.ownerPackageName }.forEach { (owner, keys) ->
             append("\n• ").append(appLabel(owner))
             val accounts = keys.map { it.accountId }.distinct()

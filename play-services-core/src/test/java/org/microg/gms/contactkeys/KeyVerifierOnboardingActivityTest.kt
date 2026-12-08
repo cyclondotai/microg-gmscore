@@ -5,6 +5,7 @@ package org.microg.gms.contactkeys
 import android.view.View
 import android.widget.Button
 import android.widget.TextView
+import com.google.android.gms.R
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -17,7 +18,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(manifest = Config.NONE, sdk = [35])
+@Config(manifest = Config.NONE, sdk = [35], shadows = [KeyVerifierResourcesShadow::class])
 class KeyVerifierOnboardingActivityTest {
     private val app = RuntimeEnvironment.getApplication()
 
@@ -30,18 +31,18 @@ class KeyVerifierOnboardingActivityTest {
     @Test
     fun threePagesThenTheScanScreen() {
         val activity = launch("scan", "lk-bob", MESSAGES).get()
-        assertEquals(KeyVerifierText.ONBOARDING[0].first, activity.heading())
-        assertEquals(KeyVerifierText.ONBOARDING[0].second, activity.viewWithTag<TextView>(KeyVerifierTags.BODY).text.toString())
+        assertEquals(app.getString(R.string.contactkeys_verifier_onboarding_1_title), activity.heading())
+        assertEquals(app.getString(R.string.contactkeys_verifier_onboarding_1_body), activity.viewWithTag<TextView>(KeyVerifierTags.BODY).text.toString())
         assertEquals(View.GONE, activity.viewWithTag<View>(KeyVerifierTags.BACK).visibility)
         activity.next().performClick()
-        assertEquals(KeyVerifierText.ONBOARDING[1].first, activity.heading())
+        assertEquals(app.getString(R.string.contactkeys_verifier_onboarding_2_title), activity.heading())
         assertEquals(View.VISIBLE, activity.viewWithTag<View>(KeyVerifierTags.BACK).visibility)
         activity.viewWithTag<Button>(KeyVerifierTags.BACK).performClick()
-        assertEquals(KeyVerifierText.ONBOARDING[0].first, activity.heading())
+        assertEquals(app.getString(R.string.contactkeys_verifier_onboarding_1_title), activity.heading())
         activity.next().performClick()
         activity.next().performClick()
-        assertEquals(KeyVerifierText.ONBOARDING[2].first, activity.heading())
-        assertEquals(KeyVerifierText.CONTINUE, activity.next().text.toString())
+        assertEquals(app.getString(R.string.contactkeys_verifier_onboarding_3_title), activity.heading())
+        assertEquals(app.getString(R.string.contactkeys_verifier_continue), activity.next().text.toString())
         activity.next().performClick()
         val started = shadowOf(activity).nextStartedActivity
         assertEquals(ScanQrCodeActivity::class.java.name, started.component?.className)
@@ -63,7 +64,7 @@ class KeyVerifierOnboardingActivityTest {
         for (next in listOf(null, "", "debug")) {
             val activity = launch(next).get()
             repeat(2) { activity.next().performClick() }
-            assertEquals(KeyVerifierText.DONE, activity.next().text.toString())
+            assertEquals(app.getString(R.string.contactkeys_verifier_done), activity.next().text.toString())
             activity.next().performClick()
             assertNull(shadowOf(activity).nextStartedActivity)
             assertTrue(activity.isFinishing)
@@ -75,6 +76,6 @@ class KeyVerifierOnboardingActivityTest {
         val controller = launch("scan")
         controller.get().next().performClick()
         controller.recreate()
-        assertEquals(KeyVerifierText.ONBOARDING[1].first, controller.get().heading())
+        assertEquals(app.getString(R.string.contactkeys_verifier_onboarding_2_title), controller.get().heading())
     }
 }

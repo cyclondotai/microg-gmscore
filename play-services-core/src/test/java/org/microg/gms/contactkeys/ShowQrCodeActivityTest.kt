@@ -7,6 +7,7 @@ import android.view.View
 import android.widget.Button
 import android.widget.ImageView
 import android.widget.TextView
+import com.google.android.gms.R
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -20,7 +21,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(manifest = Config.NONE, sdk = [35])
+@Config(manifest = Config.NONE, sdk = [35], shadows = [KeyVerifierResourcesShadow::class])
 class ShowQrCodeActivityTest {
     private val environment = KeyVerifierTestEnvironment()
     private val app = RuntimeEnvironment.getApplication()
@@ -62,11 +63,11 @@ class ShowQrCodeActivityTest {
         val activity = controller.get()
         val page = activity.viewWithTag<TextView>(KeyVerifierTags.PAGE)
         assertEquals(View.VISIBLE, page.visibility)
-        assertEquals(KeyVerifierText.showPage(1, 2), page.text.toString())
+        assertEquals(app.getString(R.string.contactkeys_verifier_show_page, 1, 2), page.text.toString())
         assertEquals(10, activity.currentPage!!.keys.size)
         activity.viewWithTag<Button>(KeyVerifierTags.NEXT_CODE).performClick()
         assertEquals(2, activity.currentPage!!.index)
-        assertEquals(KeyVerifierText.showPage(2, 2), page.text.toString())
+        assertEquals(app.getString(R.string.contactkeys_verifier_show_page, 2, 2), page.text.toString())
         controller.recreate()
         assertEquals(2, controller.get().currentPage!!.index) // kept across a configuration change
         controller.get().viewWithTag<Button>(KeyVerifierTags.NEXT_CODE).performClick()
