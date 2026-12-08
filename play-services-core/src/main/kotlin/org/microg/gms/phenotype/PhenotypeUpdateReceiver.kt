@@ -82,6 +82,8 @@ class PhenotypeUpdateReceiver : BroadcastReceiver() {
         private val TARGETS = listOf(
             GBOARD_PACKAGE to GBOARD_PHENOTYPE_PACKAGE,
             GEARHEAD_PACKAGE to GEARHEAD_PACKAGE,
+            GSA_PACKAGE to GSA_AUTO_LIBRARIES_DEVICE_PHENOTYPE_PACKAGE,
+            GSA_PACKAGE to GSA_ASSISTANT_DEVICE_PHENOTYPE_PACKAGE,
         )
         private val TRIGGER_ACTIONS = setOf(
             Intent.ACTION_MY_PACKAGE_REPLACED,

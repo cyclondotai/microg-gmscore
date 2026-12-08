@@ -13,6 +13,7 @@ import android.content.pm.PackageInfo
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageInstaller.SessionParams
 import android.content.pm.PackageManager
+import android.os.Build
 import android.util.Log
 import androidx.annotation.RequiresApi
 import androidx.core.app.PendingIntentCompat
@@ -118,6 +119,9 @@ private suspend fun Context.installPackagesInternal(
     val key = computeUniqueKey(packageName, componentNames)
     params.setAppLabel(key)
     params.setInstallLocation(PackageInfo.INSTALL_LOCATION_INTERNAL_ONLY)
+    if (splitInstall) {
+        configureSplitInstallSessionParams(params, packageName)
+    }
     try {
         @SuppressLint("PrivateApi") val method = SessionParams::class.java.getDeclaredMethod(
                 "setDontKillApp", Boolean::class.javaPrimitiveType
@@ -241,4 +245,39 @@ private fun Context.computeUniqueKey(packageName: String, componentNames: List<S
 private fun createNotificationId(packageName: String, components: List<PackageComponent>) : Int{
     val hash = (packageName + components.joinToString("") { it.componentName }).hashCode()
     return hash and Int.MAX_VALUE
+}
+
+/**
+ * Configure Play Feature Delivery (`MODE_INHERIT_EXISTING`) split-install session params so
+ * Android's PackageInstallerSession completes dynamic feature installs silently even when
+ * another store (such as Aurora Store) holds API 34+ update ownership of [packageName] (CYC-4230).
+ *
+ * PackageInstallerService allows callers holding `INSTALL_PACKAGES` to set `installerPackageName`
+ * on the session to the existing `updateOwnerPackageName`; `computeUserActionRequirement` then
+ * sees `updateOwner == session.installerPackageName` and skips `USER_ACTION_REQUIRED_UPDATE_OWNERSHIP`
+ * while preserving the original store as update owner.
+ */
+@RequiresApi(21)
+internal fun Context.configureSplitInstallSessionParams(
+        params: SessionParams,
+        packageName: String,
+        hasInstallPackagesPermission: Boolean =
+            checkSelfPermission("android.permission.INSTALL_PACKAGES") == PackageManager.PERMISSION_GRANTED,
+        updateOwnerResolver: (String) -> String? = { targetPackage ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                runCatching { packageManager.getInstallSourceInfo(targetPackage).updateOwnerPackageName }.getOrNull()
+            } else {
+                null
+            }
+        },
+) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        params.setRequireUserAction(SessionParams.USER_ACTION_NOT_REQUIRED)
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && hasInstallPackagesPermission) {
+        val updateOwner = updateOwnerResolver(packageName)
+        if (!updateOwner.isNullOrEmpty() && updateOwner != this.packageName) {
+            params.setInstallerPackageName(updateOwner)
+        }
+    }
 }
