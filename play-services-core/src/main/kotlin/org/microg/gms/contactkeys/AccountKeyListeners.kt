@@ -73,6 +73,18 @@ internal class AccountKeyListeners(private val store: ContactKeyStore) {
         observers.forEach { runCatching { it(owner, emptyList()) } }
     }
 
+    /** Removes every listener registered by [owner], unlinking its death recipient, and notifies in-process screens. */
+    fun removeOwner(owner: String) {
+        val removed = synchronized(registrations) {
+            val matching = registrations.filter { it.owner == owner }
+            registrations.removeAll(matching)
+            matching
+        }
+        removed.forEach { runCatching { it.listener.asBinder().unlinkToDeath(it, 0) } }
+        val observers = synchronized(localObservers) { localObservers.toList() }
+        observers.forEach { runCatching { it(owner, emptyList()) } }
+    }
+
     val size: Int get() = synchronized(registrations) { registrations.size }
 
     private fun deliver(registration: Registration) {

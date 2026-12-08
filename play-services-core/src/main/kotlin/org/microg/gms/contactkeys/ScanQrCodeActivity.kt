@@ -18,6 +18,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import com.google.android.gms.R
 import org.microg.gms.contactkeys.KeyVerifierRoutes.PARAM_ACCOUNT
 import org.microg.gms.contactkeys.KeyVerifierRoutes.PARAM_LOOKUP_KEY
 import org.microg.gms.contactkeys.KeyVerifierRoutes.PARAM_PACKAGE_NAME
@@ -53,21 +54,22 @@ class ScanQrCodeActivity : ComponentActivity() {
     }
 
     private val cameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) startScanner() else showCameraUnavailable(KeyVerifierText.SCAN_NO_PERMISSION, canAsk = true)
+        if (granted) startScanner() else showCameraUnavailable(getString(R.string.contactkeys_verifier_scan_no_permission), canAsk = true)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         environment = KeyVerifierEnvironment.get(this)
-        title = KeyVerifierText.SCAN_TITLE
+        val scanTitle = getString(R.string.contactkeys_verifier_scan_title)
+        title = scanTitle
         val data = intent?.data
         target = VerificationTarget.of(
             KeyVerifierRoutes.param(data, PARAM_LOOKUP_KEY), KeyVerifierRoutes.param(data, PARAM_PACKAGE_NAME), KeyVerifierRoutes.param(data, PARAM_ACCOUNT)
         )
 
         val column = screenColumn()
-        column.title(KeyVerifierText.SCAN_TITLE)
-        column.label(KeyVerifierText.SCAN_HINT, KeyVerifierTags.HINT)
+        column.title(scanTitle)
+        column.label(getString(R.string.contactkeys_verifier_scan_hint), KeyVerifierTags.HINT)
         scannerFrame = FrameLayout(this).apply {
             tag = KeyVerifierTags.SCANNER
             visibility = View.GONE
@@ -75,28 +77,28 @@ class ScanQrCodeActivity : ComponentActivity() {
         val side = minOf(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels) * 3 / 4
         column.addView(scannerFrame, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, side))
         cameraUnavailable = column.label("", KeyVerifierTags.CAMERA_UNAVAILABLE).apply { visibility = View.GONE }
-        allowCamera = column.action(KeyVerifierText.SCAN_ALLOW_CAMERA, KeyVerifierTags.ALLOW_CAMERA) { cameraPermission.launch(Manifest.permission.CAMERA) }
+        allowCamera = column.action(getString(R.string.contactkeys_verifier_scan_allow_camera), KeyVerifierTags.ALLOW_CAMERA) { cameraPermission.launch(Manifest.permission.CAMERA) }
             .apply { visibility = View.GONE }
         status = column.label("", KeyVerifierTags.STATUS, bold = true).apply { visibility = View.GONE }
-        column.label(KeyVerifierText.COMPARE_TITLE, sizeSp = 20f, bold = true)
-        column.label(KeyVerifierText.COMPARE_HINT)
+        column.label(getString(R.string.contactkeys_verifier_compare_title), sizeSp = 20f, bold = true)
+        column.label(getString(R.string.contactkeys_verifier_compare_hint))
         comparisons = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             tag = KeyVerifierTags.COMPARISONS
         }
         column.addView(comparisons, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-        column.action(KeyVerifierText.SHOW_MY_CODE, KeyVerifierTags.SHOW_MY_CODE) {
+        column.action(getString(R.string.contactkeys_verifier_show_my_code), KeyVerifierTags.SHOW_MY_CODE) {
             startActivity(KeyVerifierRoutes.showIntent(this, (target as? VerificationTarget.Account)?.packageName))
             finish()
         }
-        column.action(KeyVerifierText.DONE, KeyVerifierTags.DONE) { finish() }
+        column.action(getString(R.string.contactkeys_verifier_done), KeyVerifierTags.DONE) { finish() }
 
         if (savedInstanceState == null) announceLaunch()
         when {
-            !packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY) -> showCameraUnavailable(KeyVerifierText.SCAN_NO_CAMERA, canAsk = false)
+            !packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY) -> showCameraUnavailable(getString(R.string.contactkeys_verifier_scan_no_camera), canAsk = false)
             checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED -> startScanner()
             savedInstanceState == null -> cameraPermission.launch(Manifest.permission.CAMERA)
-            else -> showCameraUnavailable(KeyVerifierText.SCAN_NO_PERMISSION, canAsk = true)
+            else -> showCameraUnavailable(getString(R.string.contactkeys_verifier_scan_no_permission), canAsk = true)
         }
         loadComparisons()
     }
@@ -116,7 +118,7 @@ class ScanQrCodeActivity : ComponentActivity() {
         cameraUnavailable.visibility = View.GONE
         allowCamera.visibility = View.GONE
         val created = runCatching { environment.scanner(this) }.onFailure { Log.w(TAG, "Camera scanner failed", it) }.getOrNull()
-            ?: return showCameraUnavailable(KeyVerifierText.SCAN_NO_CAMERA, canAsk = false)
+            ?: return showCameraUnavailable(getString(R.string.contactkeys_verifier_scan_no_camera), canAsk = false)
         scanner = created
         scannerFrame.addView(created.view, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         scannerFrame.visibility = View.VISIBLE
@@ -127,7 +129,7 @@ class ScanQrCodeActivity : ComponentActivity() {
                 scannerFrame.removeAllViews()
                 scannerFrame.visibility = View.GONE
                 scanner = null
-                showCameraUnavailable(KeyVerifierText.SCAN_NO_CAMERA, canAsk = false)
+                showCameraUnavailable(getString(R.string.contactkeys_verifier_scan_no_camera), canAsk = false)
             }
         }
     }
@@ -146,10 +148,10 @@ class ScanQrCodeActivity : ComponentActivity() {
             ContactKeyQrCodec.decodePage(text)
         } catch (e: ContactKeyQrCodec.InvalidCode) {
             Log.d(TAG, "Not a verification code: ${e.message}")
-            return showStatus(KeyVerifierText.SCAN_INVALID)
+            return showStatus(getString(R.string.contactkeys_verifier_scan_invalid))
         }
         busy = true
-        showStatus(KeyVerifierText.SCAN_CHECKING)
+        showStatus(getString(R.string.contactkeys_verifier_scan_checking))
         // Fresh single-page codes or a changed sequence count reset prior pages so stale evidence is never reused.
         val nextPages = if (decoded.pageCount <= 1 || decoded.pageCount != sequencePageCount || decoded.page in sequencePages) {
             linkedMapOf(decoded.page to decoded.accounts)
@@ -167,7 +169,7 @@ class ScanQrCodeActivity : ComponentActivity() {
                 result.onSuccess { onVerified(decoded, nextPages, completeSequence, it) }.onFailure {
                     Log.w(TAG, "Verification failed", it)
                     lastText = null
-                    showStatus(KeyVerifierText.SCAN_ERROR)
+                    showStatus(getString(R.string.contactkeys_verifier_scan_error))
                 }
             }
         }
@@ -195,9 +197,9 @@ class ScanQrCodeActivity : ComponentActivity() {
             loadComparisons()
         }
         if (!completeSequence && result.outcome != Outcome.NO_MATCHING_KEYS) {
-            showStatus(KeyVerifierText.scanProgress(pages.size, decoded.pageCount))
+            showStatus(getString(R.string.contactkeys_verifier_scan_progress, pages.size, decoded.pageCount))
         } else {
-            showStatus(describe(result.outcome))
+            showStatus(getString(describe(result.outcome)))
         }
     }
 
@@ -218,7 +220,7 @@ class ScanQrCodeActivity : ComponentActivity() {
     private fun showComparisons(list: List<KeyComparison>) {
         comparisons.removeAllViews()
         if (list.isEmpty()) {
-            comparisons.label(KeyVerifierText.COMPARE_NONE)
+            comparisons.label(getString(R.string.contactkeys_verifier_compare_none))
             return
         }
         list.forEachIndexed { i, comparison ->
@@ -229,10 +231,10 @@ class ScanQrCodeActivity : ComponentActivity() {
             comparisons.label(heading, bold = true)
             val code = comparison.code
             if (code == null) {
-                comparisons.label(KeyVerifierText.COMPARE_NO_OWN_KEYS, "${KeyVerifierTags.CODE}:$i")
+                comparisons.label(getString(R.string.contactkeys_verifier_compare_no_own_keys), "${KeyVerifierTags.CODE}:$i")
             } else {
                 comparisons.label(ContactKeyNumbers.format(code), "${KeyVerifierTags.CODE}:$i", sizeSp = 20f).typeface = Typeface.MONOSPACE
-                comparisons.action(KeyVerifierText.COMPARE_MATCH, "${KeyVerifierTags.MATCH}:$i") { markVerified(comparison) }
+                comparisons.action(getString(R.string.contactkeys_verifier_compare_match), "${KeyVerifierTags.MATCH}:$i") { markVerified(comparison) }
             }
         }
     }
@@ -246,11 +248,11 @@ class ScanQrCodeActivity : ComponentActivity() {
                 busy = false
                 if (isDestroyed) return@runOnUiThread
                 result.onSuccess {
-                    showStatus(describe(it.outcome))
+                    showStatus(getString(describe(it.outcome)))
                     loadComparisons()
                 }.onFailure {
                     Log.w(TAG, "Marking as verified failed", it)
-                    showStatus(KeyVerifierText.SCAN_ERROR)
+                    showStatus(getString(R.string.contactkeys_verifier_scan_error))
                 }
             }
         }
@@ -293,11 +295,11 @@ class ScanQrCodeActivity : ComponentActivity() {
         private const val PREFERENCES = "contactkeys_ui"
         private const val KEY_LAUNCHED = "launched"
 
-        private fun describe(outcome: Outcome) = when (outcome) {
-            Outcome.VERIFIED -> KeyVerifierText.SCAN_VERIFIED
-            Outcome.PARTIAL -> KeyVerifierText.SCAN_PARTIAL
-            Outcome.FAILED -> KeyVerifierText.SCAN_FAILED
-            Outcome.NO_MATCHING_KEYS -> KeyVerifierText.SCAN_NO_MATCHING_KEYS
+        private fun describe(outcome: Outcome): Int = when (outcome) {
+            Outcome.VERIFIED -> R.string.contactkeys_verifier_scan_verified
+            Outcome.PARTIAL -> R.string.contactkeys_verifier_scan_partial
+            Outcome.FAILED -> R.string.contactkeys_verifier_scan_failed
+            Outcome.NO_MATCHING_KEYS -> R.string.contactkeys_verifier_scan_no_matching_keys
         }
     }
 }

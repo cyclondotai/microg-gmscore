@@ -81,17 +81,28 @@ internal class ContactKeyVerifier(private val store: ContactKeyStore, private va
             }
             var verified = 0
             var failed = 0
+            val verifiedDeviceKeys = linkedMapOf<String, ByteArray>()
             for (key in stored) {
                 val listed = ScannedKey(Digest.of(key.deviceId), Digest.of(key.keyValue)) in scan.keys
                 if (!listed && !failUnlisted) continue
                 val state = if (listed) VERIFICATION_STATE_VERIFIED else VERIFICATION_STATE_VERIFICATION_FAILED
                 when (store.setContactKeyLocalStateIfKeyMatches(key.ownerPackageName, key.deviceId, key.accountId, key.keyValue, state)) {
                     ContactKeyStore.LocalStateUpdate.UPDATED -> {
-                        if (listed) verified++ else failed++
+                        if (listed) {
+                            verified++
+                            verifiedDeviceKeys[key.deviceId] = key.keyValue
+                        } else {
+                            failed++
+                        }
                         changed.getOrPut(key.ownerPackageName) { linkedSetOf() } += key.accountId
                     }
                     ContactKeyStore.LocalStateUpdate.UNCHANGED -> {
-                        if (listed) verified++ else failed++
+                        if (listed) {
+                            verified++
+                            verifiedDeviceKeys[key.deviceId] = key.keyValue
+                        } else {
+                            failed++
+                        }
                     }
                     ContactKeyStore.LocalStateUpdate.KEY_MISMATCH -> {
                         // The stored key rotated or was removed between snapshot and write; never treat it as verified.
@@ -100,7 +111,12 @@ internal class ContactKeyVerifier(private val store: ContactKeyStore, private va
                 }
             }
             if (verified > 0 || failed > 0) {
-                accounts += AccountVerification(stored.first().ownerPackageName, stored.first().accountId, verified, failed)
+                val owner = stored.first().ownerPackageName
+                val accountId = stored.first().accountId
+                if (failUnlisted) {
+                    store.recordVerification(owner, accountId, verifiedDeviceKeys)
+                }
+                accounts += AccountVerification(owner, accountId, verified, failed)
             }
         }
         changed.forEach { (owner, accountIds) -> listeners.onChanged(owner, accountIds) }

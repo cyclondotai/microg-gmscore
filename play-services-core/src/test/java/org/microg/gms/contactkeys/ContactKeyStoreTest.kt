@@ -2,7 +2,11 @@
  * SPDX-License-Identifier: Apache-2.0 */
 package org.microg.gms.contactkeys
 
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
 import com.google.android.gms.contactkeys.E2eeAccountKeyInfo
+import com.google.android.gms.contactkeys.E2eeContactKeyParcelable.VERIFICATION_STATE_UNVERIFIED
+import com.google.android.gms.contactkeys.E2eeContactKeyParcelable.VERIFICATION_STATE_VERIFIED
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -177,5 +181,141 @@ class ContactKeyStoreTest {
         assertArrayEquals(key(4), reopened.selfKeys(MESSAGES).single().keyValue)
         reopenedHelper.close()
         context.deleteDatabase(name)
+    }
+
+    @Test
+    fun recordedVerificationReplaysOnDeleteAndReupload() {
+        store.upsertAccountKey(MESSAGES, DEVICE, ALICE, key(1, 2), listOf(contact("lk1")))
+        store.recordVerification(MESSAGES, ALICE, mapOf(DEVICE to key(1, 2)))
+        assertTrue(store.removeAccountKey(MESSAGES, DEVICE, ALICE))
+        assertTrue(store.accountKeys(MESSAGES).isEmpty())
+
+        assertTrue(store.upsertAccountKey(MESSAGES, DEVICE, ALICE, key(1, 2), listOf(contact("lk1"))))
+        assertEquals(VERIFICATION_STATE_VERIFIED, store.accountKeys(MESSAGES).single().localVerificationState)
+    }
+
+    @Test
+    fun recordedVerificationDoesNotCarryOverToDifferentKey() {
+        store.upsertAccountKey(MESSAGES, DEVICE, ALICE, key(1), listOf(contact("lk1")))
+        store.recordVerification(MESSAGES, ALICE, mapOf(DEVICE to key(1)))
+        store.setContactKeyLocalState(MESSAGES, DEVICE, ALICE, VERIFICATION_STATE_VERIFIED)
+
+        // Rotated key bytes must start UNVERIFIED.
+        assertTrue(store.upsertAccountKey(MESSAGES, DEVICE, ALICE, key(9), emptyList()))
+        assertEquals(VERIFICATION_STATE_UNVERIFIED, store.accountKeys(MESSAGES).single().localVerificationState)
+
+        // Re-uploading the previously verified key bytes replays VERIFIED.
+        assertTrue(store.upsertAccountKey(MESSAGES, DEVICE, ALICE, key(1), emptyList()))
+        assertEquals(VERIFICATION_STATE_VERIFIED, store.accountKeys(MESSAGES).single().localVerificationState)
+    }
+
+    @Test
+    fun v1DatabaseUpgradesCleanlyToV2AndReplaysVerifications() {
+        val context = RuntimeEnvironment.getApplication()
+        val name = "contactkeys-v1-upgrade-test.db"
+        context.deleteDatabase(name)
+
+        // Seed a real version-1 database without verifications / verified_keys tables.
+        val v1Helper = object : SQLiteOpenHelper(context, name, null, 1) {
+            override fun onCreate(db: SQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE account_keys (owner_package TEXT NOT NULL, device_id TEXT NOT NULL, account_id TEXT NOT NULL, " +
+                        "key_value BLOB NOT NULL, time_updated INTEGER NOT NULL, local_verification_state INTEGER NOT NULL, " +
+                        "remote_verification_state INTEGER NOT NULL, PRIMARY KEY (owner_package, device_id, account_id))"
+                )
+                db.execSQL(
+                    "CREATE TABLE account_key_contacts (owner_package TEXT NOT NULL, device_id TEXT NOT NULL, account_id TEXT NOT NULL, " +
+                        "lookup_key TEXT NOT NULL, display_name TEXT, phone_number TEXT, email_address TEXT, " +
+                        "PRIMARY KEY (owner_package, device_id, account_id, lookup_key))"
+                )
+                db.execSQL(
+                    "CREATE TABLE self_keys (owner_package TEXT NOT NULL, device_id TEXT NOT NULL, account_id TEXT NOT NULL, " +
+                        "key_value BLOB NOT NULL, time_updated INTEGER NOT NULL, remote_verification_state INTEGER NOT NULL, " +
+                        "PRIMARY KEY (owner_package, device_id, account_id))"
+                )
+                db.execSQL(
+                    "INSERT INTO account_keys VALUES (?, ?, ?, ?, 1000, 2, 0)",
+                    arrayOf<Any>(MESSAGES, DEVICE, ALICE, key(7, 8)),
+                )
+                db.execSQL(
+                    "INSERT INTO account_key_contacts VALUES (?, ?, ?, 'lk1', 'Alice', NULL, NULL)",
+                    arrayOf<Any>(MESSAGES, DEVICE, ALICE),
+                )
+            }
+
+            override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+        }
+        v1Helper.writableDatabase.close()
+        v1Helper.close()
+
+        val upgradedHelper = ContactKeyStore.OpenHelper(context, name)
+        val upgraded = ContactKeyStore(upgradedHelper)
+        upgraded.accountKeys(MESSAGES).single().let {
+            assertArrayEquals(key(7, 8), it.keyValue)
+            assertEquals(VERIFICATION_STATE_VERIFIED, it.localVerificationState)
+        }
+        upgraded.recordVerification(MESSAGES, ALICE, mapOf(DEVICE to key(7, 8)))
+        upgraded.removeAccountKey(MESSAGES, DEVICE, ALICE)
+        upgraded.upsertAccountKey(MESSAGES, DEVICE, ALICE, key(7, 8), listOf(contact("lk1")))
+        assertEquals(VERIFICATION_STATE_VERIFIED, upgraded.accountKeys(MESSAGES).single().localVerificationState)
+        upgradedHelper.close()
+        context.deleteDatabase(name)
+    }
+
+    @Test
+    fun removeAllForOwnerClearsKeysSelfKeysAndVerificationsWithoutTouchingOtherApps() {
+        store.upsertAccountKey(MESSAGES, DEVICE, ALICE, key(1), listOf(contact("lk1")))
+        store.upsertSelfKey(MESSAGES, DEVICE, BOB, key(2))
+        store.recordVerification(MESSAGES, ALICE, mapOf(DEVICE to key(1)))
+
+        store.upsertAccountKey(OTHER_APP, DEVICE, ALICE, key(3), listOf(contact("lk1")))
+        store.upsertSelfKey(OTHER_APP, DEVICE, BOB, key(4))
+        store.recordVerification(OTHER_APP, ALICE, mapOf(DEVICE to key(3)))
+
+        assertTrue(store.removeAllForOwner(MESSAGES))
+        assertFalse(store.removeAllForOwner(MESSAGES))
+
+        // Everything belonging to MESSAGES is gone, including verification replay history.
+        assertTrue(store.accountKeys(MESSAGES).isEmpty())
+        assertTrue(store.contactKeys(MESSAGES).isEmpty())
+        assertTrue(store.selfKeys(MESSAGES).isEmpty())
+        store.upsertAccountKey(MESSAGES, DEVICE, ALICE, key(1), listOf(contact("lk1")))
+        assertEquals(
+            "cleared owner must not replay old verifications after reinstall/data-clear",
+            VERIFICATION_STATE_UNVERIFIED,
+            store.accountKeys(MESSAGES).single().localVerificationState,
+        )
+
+        // OTHER_APP keys, self keys, and verification replay history are untouched.
+        assertEquals(1, store.accountKeys(OTHER_APP).size)
+        assertEquals(1, store.selfKeys(OTHER_APP).size)
+        assertTrue(store.removeAccountKey(OTHER_APP, DEVICE, ALICE))
+        store.upsertAccountKey(OTHER_APP, DEVICE, ALICE, key(3), listOf(contact("lk1")))
+        assertEquals(VERIFICATION_STATE_VERIFIED, store.accountKeys(OTHER_APP).single().localVerificationState)
+    }
+
+    @Test
+    fun removeOwnerDropsOnlyThatAppsListenersAndNotifiesLocalObservers() {
+        val listeners = AccountKeyListeners(store)
+        val messagesListener = RecordingListener()
+        val otherListener = RecordingListener()
+        listeners.register(MESSAGES, listOf(ALICE), messagesListener)
+        listeners.register(OTHER_APP, listOf(ALICE), otherListener)
+        assertEquals(2, listeners.size)
+
+        val observed = mutableListOf<String>()
+        listeners.addLocalObserver { owner, _ -> observed += owner }
+
+        listeners.removeOwner(MESSAGES)
+        assertEquals(1, listeners.size)
+        assertEquals(listOf(MESSAGES), observed)
+
+        // Further updates for MESSAGES do not reach its removed listener; OTHER_APP still receives updates.
+        val messagesCountBefore = messagesListener.updates.size
+        val otherCountBefore = otherListener.updates.size
+        listeners.onChanged(MESSAGES, listOf(ALICE))
+        listeners.onChanged(OTHER_APP, listOf(ALICE))
+        assertEquals(messagesCountBefore, messagesListener.updates.size)
+        assertEquals(otherCountBefore + 1, otherListener.updates.size)
     }
 }

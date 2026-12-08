@@ -81,6 +81,8 @@ class ContactKeyService : BaseService(TAG, GmsService.CONTACTKEYS) {
         internal fun listeners(store: ContactKeyStore) = listeners ?: synchronized(this) {
             listeners ?: AccountKeyListeners(store).also { listeners = it }
         }
+
+        internal fun listenersOrNull(): AccountKeyListeners? = listeners
     }
 }
 

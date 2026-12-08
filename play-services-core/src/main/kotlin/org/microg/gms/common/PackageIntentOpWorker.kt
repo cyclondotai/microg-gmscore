@@ -13,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.microg.gms.auth.signin.SignInConfigurationService
 import org.microg.gms.auth.signin.performSignOut
+import org.microg.gms.contactkeys.ContactKeyStore
 import org.microg.gms.gcm.GcmDatabase
 import org.microg.gms.gcm.PushRegisterManager
 
@@ -32,6 +33,7 @@ class PackageIntentOpWorker(
 
         clearGcmData(packageName)
         clearAuthInfo(packageName)
+        clearContactKeys(packageName)
 
         Log.d(TAG, "doWork: $packageName cleared.")
         return Result.success()
@@ -66,5 +68,9 @@ class PackageIntentOpWorker(
         }
         SignInConfigurationService.setAuthInfo(appContext, packageName, null, null)
         AccountUtils.get(appContext).removeSelectedAccount(packageName)
+    }
+
+    private suspend fun clearContactKeys(packageName: String) = withContext(Dispatchers.IO) {
+        ContactKeyStore.clearForPackage(appContext, packageName)
     }
 }

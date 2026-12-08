@@ -517,4 +517,43 @@ Please set up a password, PIN, or pattern lock screen."</string>
     <string name="pref_account_timeline_upload_disabled_on_device">Synchronization to Google servers is turned off for this device in location settings. The upload setting above has no effect on this device until it is turned on.</string>
     <string name="pref_account_timeline_disabled_on_device">Timeline is turned off for this device in location settings. The settings above have no effect on this device until it is turned on.</string>
     <string name="pref_account_timeline_update_failed">The local upload preference was saved, but the account setting could not be confirmed. Refresh and try again.</string>
+
+    <!-- Key Verifier -->
+    <string name="contactkeys_verifier_show_title">Your verification code</string>
+    <string name="contactkeys_verifier_show_hint">Ask your contact to scan this code with their phone. It confirms that the encryption keys their apps hold for you are really yours.</string>
+    <string name="contactkeys_verifier_show_no_keys">There are no encryption keys to share yet. Apps such as Google Messages add them once end-to-end encryption is set up.</string>
+    <string name="contactkeys_verifier_show_error">The code could not be created.</string>
+    <string name="contactkeys_verifier_show_apps">Keys in this code</string>
+    <string name="contactkeys_verifier_show_next_code">Next code</string>
+    <string name="contactkeys_verifier_show_page">Code %1$d of %2$d. Your contact scans each one.</string>
+    <string name="contactkeys_verifier_scan_title">Verify a contact</string>
+    <string name="contactkeys_verifier_scan_hint">Point the camera at the verification code on your contact\'s phone.</string>
+    <string name="contactkeys_verifier_scan_no_camera">This phone has no camera to scan with. Compare the digits below instead.</string>
+    <string name="contactkeys_verifier_scan_no_permission">Scanning needs the camera. Allow it, or compare the digits below instead.</string>
+    <string name="contactkeys_verifier_scan_allow_camera">Allow camera</string>
+    <string name="contactkeys_verifier_scan_checking">Checking the code…</string>
+    <string name="contactkeys_verifier_scan_invalid">That is not a key verification code.</string>
+    <string name="contactkeys_verifier_scan_error">The code could not be checked. Try again.</string>
+    <string name="contactkeys_verifier_scan_verified">Verified. Your contact\'s keys match the ones on this phone.</string>
+    <string name="contactkeys_verifier_scan_partial">Some of your contact\'s keys match, others don\'t. Ask your contact to show their code again once their apps are up to date.</string>
+    <string name="contactkeys_verifier_scan_failed">The keys don\'t match. Your contact may have a new phone or app; check with them in person before you trust this conversation.</string>
+    <string name="contactkeys_verifier_scan_no_matching_keys">This code has no keys for this contact. Make sure you scan the right person\'s code.</string>
+    <string name="contactkeys_verifier_scan_progress">Scanned code %1$d of %2$d. Scan the remaining codes to finish.</string>
+    <string name="contactkeys_verifier_compare_title">Or compare digits</string>
+    <string name="contactkeys_verifier_compare_hint">Your contact opens the same screen for you. If both phones show the same digits, the keys match.</string>
+    <string name="contactkeys_verifier_compare_none">There are no keys of this contact to compare yet.</string>
+    <string name="contactkeys_verifier_compare_no_own_keys">This phone has no keys of its own in this app to compare with.</string>
+    <string name="contactkeys_verifier_compare_match">The digits match</string>
+    <string name="contactkeys_verifier_show_my_code">Show my code</string>
+    <string name="contactkeys_verifier_scan_a_code">Scan a contact\'s code</string>
+    <string name="contactkeys_verifier_done">Done</string>
+    <string name="contactkeys_verifier_back">Back</string>
+    <string name="contactkeys_verifier_next">Next</string>
+    <string name="contactkeys_verifier_continue">Continue</string>
+    <string name="contactkeys_verifier_onboarding_1_title">Know who you\'re talking to</string>
+    <string name="contactkeys_verifier_onboarding_1_body">End-to-end encryption keeps your messages between your phone and your contact\'s. Verifying their keys confirms that nobody sits in between.</string>
+    <string name="contactkeys_verifier_onboarding_2_title">Scan or compare</string>
+    <string name="contactkeys_verifier_onboarding_2_body">When you meet, scan the code on your contact\'s phone. Apart, for example in a call, read out the digits and compare them.</string>
+    <string name="contactkeys_verifier_onboarding_3_title">Verified contacts</string>
+    <string name="contactkeys_verifier_onboarding_3_body">Apps that support it mark verified conversations. When a contact\'s keys change, for example on a new phone, verify them again.</string>
 </resources>
