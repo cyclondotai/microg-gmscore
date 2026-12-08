@@ -52,14 +52,17 @@ internal fun contactHealthReason(stored: String): HealthReason = when (stored) {
     else -> HealthReason.UNREADABLE
 }
 
-/** [googleSyncing]: the Google Calendar app's own adapter keeps the store in sync and ours steps aside (CYC-2073); ours'
- * permission and status then say nothing about the calendar, and an account is on when Android's per-account switch, which
- * that adapter follows too, is on ([ContactHealthObservation.enabled]). */
+/** [googleSyncing]: ours has stepped aside for the Google Calendar app's own adapter (CYC-2073); ours' permission and status
+ * then say nothing about the calendar, and an account is on when Android's per-account switch, which that adapter follows
+ * too, is on ([ContactHealthObservation.enabled]). [googleSynced]: that adapter has written every account whose sync is on
+ * since the hand-over finished ([org.microg.gms.calendar.CalendarHandover.googleSynced]); until then the calendar is pending,
+ * not kept in sync by it. Null (unreadable) keeps the Google Calendar reading. */
 internal fun calendarHealth(accounts: List<ContactHealthObservation>?, masterSync: Boolean?, permitted: Boolean?,
-    googleSyncing: Boolean? = false): HealthReading = when {
+    googleSyncing: Boolean? = false, googleSynced: Boolean? = true): HealthReading = when {
     googleSyncing == true && !accounts.isNullOrEmpty() -> when {
         accounts.none { it.enabled } -> HealthReading(HealthState.OFF, HealthReason.DISABLED)
         masterSync == false -> HealthReading(HealthState.PAUSED, HealthReason.SYNC_PAUSED)
+        googleSynced == false -> HealthReading(HealthState.READY, HealthReason.SYNC_PENDING)
         else -> HealthReading(HealthState.READY, HealthReason.GOOGLE_CALENDAR)
     }
     else -> contactsHealth(accounts, masterSync, permitted).let {

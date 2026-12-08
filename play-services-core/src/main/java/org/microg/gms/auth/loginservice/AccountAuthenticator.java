@@ -222,6 +222,7 @@ public class AccountAuthenticator extends AbstractAccountAuthenticator {
         authManager.setAccountType(account.type);
         try {
             AuthResponse res = requestAuthForAccountManager(authManager, account, true);
+            backfillServices(AccountManager.get(context), account, res.services);
             if (contactsRequest) Log.i("GmsContactSync", "stage=authorization token_present=" + (res.auth != null));
             if (res.auth != null) {
                 Bundle result = new Bundle();
@@ -324,25 +325,51 @@ public class AccountAuthenticator extends AbstractAccountAuthenticator {
     public Bundle hasFeatures(AccountAuthenticatorResponse response, Account account, String[] features) throws NetworkErrorException {
         Log.d(TAG, "hasFeatures: " + account + ", " + Arrays.toString(features));
         AccountManager accountManager = AccountManager.get(context);
-        String services = accountManager.getUserData(account, "services");
-        boolean res = true;
-        if (services != null) {
-            List<String> servicesList = Arrays.asList(services.split(","));
-            for (String feature : features) {
-                if (feature.startsWith("service_") && !servicesList.contains(feature.substring(8))) {
-                    Log.d(TAG, "Feature " + feature + " not supported");
-                    res = false;
-                } else if (!feature.startsWith("service_") && !servicesList.contains(feature)) {
-                    Log.d(TAG, "Feature " + feature + " not supported");
-                    res = false;
-                }
-            }
-        } else {
-            res = false;
-        }
+        boolean res = hasFeatures(accountManager.getUserData(account, SERVICES), features);
+        if (!res) Log.d(TAG, "Features " + Arrays.toString(features) + " not supported");
         Bundle result = new Bundle();
         result.putBoolean(KEY_BOOLEAN_RESULT, res);
         return result;
+    }
+
+    static final String SERVICES = "services";
+    /** Google Calendar's service feature: assumed only while an account has no services list yet (token-only or older sign-in). */
+    private static final String CALENDAR_SERVICE = "service_cl";
+
+    /**
+     * Whether an account with the Google services list {@code services} (its "services" user data, comma separated) has
+     * {@code features}: "service_X" asks for service X, any other feature for itself. Google Calendar's sync asks for
+     * "service_cl" and marks an account it is not given not syncable for com.android.calendar, which stops every calendar
+     * adapter for it (CYC-2073). An account signed in without a services list (added with only its token, or by an older
+     * build) falls back only for {@value #CALENDAR_SERVICE}; every other feature stays unknown until backfilled.
+     */
+    static boolean hasFeatures(String services, String[] features) {
+        if (features == null) return true;
+        boolean known = services != null && !services.trim().isEmpty();
+        List<String> servicesList = new java.util.ArrayList<>();
+        if (known) for (String service : services.split(",")) servicesList.add(service.trim());
+        for (String feature : features) {
+            if (feature == null) continue;
+            if (!known) {
+                if (!CALENDAR_SERVICE.equals(feature)) return false;
+                continue;
+            }
+            String name = feature.startsWith("service_") ? feature.substring(8) : feature;
+            if (!servicesList.contains(name)) return false;
+        }
+        return true;
+    }
+
+    /** Records the services list of a Google sign-in or token response for an account that has none yet; a list already
+     * stored is never replaced. */
+    public static void backfillServices(AccountManager accountManager, Account account, String services) {
+        if (account == null || services == null || services.trim().isEmpty()) return;
+        try {
+            String stored = accountManager.getUserData(account, SERVICES);
+            if (stored == null || stored.trim().isEmpty()) accountManager.setUserData(account, SERVICES, services);
+        } catch (Exception e) {
+            Log.w(TAG, "Could not record the account's services", e);
+        }
     }
 
     @Override
