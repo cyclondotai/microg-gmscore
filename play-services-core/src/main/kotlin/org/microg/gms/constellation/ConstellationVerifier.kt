@@ -231,20 +231,22 @@ internal class ConstellationVerifier(
 
     override suspend fun verify(request: FullVerificationRequest): List<VerifiedNumber> = withContext(ioDispatcher) {
         lock.withLock {
-            withTimeoutOrNull(runTimeoutMillis) {
-                verifyLocked(request)
-            } ?: run {
-                Log.w(TAG, "Phone number verification timed out after ${runTimeoutMillis}ms")
-                emptyList()
+            val verified = mutableListOf<VerifiedNumber>()
+            val completed = withTimeoutOrNull(runTimeoutMillis) {
+                verifyLocked(request, verified)
             }
+            if (completed == null) {
+                Log.w(TAG, "Phone number verification timed out after ${runTimeoutMillis}ms (${verified.size} SIM(s) verified)")
+            }
+            verified
         }
     }
 
-    private suspend fun verifyLocked(request: FullVerificationRequest): List<VerifiedNumber> {
+    private suspend fun verifyLocked(request: FullVerificationRequest, verified: MutableList<VerifiedNumber>) {
         val sims = sims()
         if (sims.isEmpty()) {
             Log.i(TAG, "No active SIM to verify")
-            return emptyList()
+            return
         }
         val session = VerificationSession(newSessionId(), iidToken(), sims)
         inbox.open(sims)
@@ -252,7 +254,6 @@ internal class ConstellationVerifier(
             ensureConsent(session, request)
             val proposals = sims.map { proposedVerification(it, request, inbox.appSmsToken(it.subscriptionId)) }
             val response = sync(session, proposals)
-            val verified = mutableListOf<VerifiedNumber>()
             response.results.forEachIndexed { index, result ->
                 val verification = result.verification ?: return@forEachIndexed
                 val sim = simFor(verification, sims, index)
@@ -268,7 +269,6 @@ internal class ConstellationVerifier(
                     Log.i(TAG, "SIM in slot ${sim?.slotIndex} not verified: ${final.state} ${final.unverified?.reason}")
                 }
             }
-            return verified
         } finally {
             inbox.close()
         }
