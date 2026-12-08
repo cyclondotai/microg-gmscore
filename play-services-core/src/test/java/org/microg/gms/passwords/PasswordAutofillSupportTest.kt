@@ -55,51 +55,162 @@ class PasswordAutofillSupportTest {
         assertEquals("Spotify", formatAutofillSaveDescription("Spotify", "   "))
     }
 
-    @Test fun formatsFillPresentationWithUsernameAndVaultSubtitle() {
-        assertEquals(
-            "alice@example.com" to "Spotify",
-            formatAutofillFillPresentation(
-                username = "alice@example.com",
-                targetLabel = "Spotify",
-                fallbackLabel = "Use saved password",
-                accountName = null,
-                onDeviceLabel = "On this device",
-                multipleVaults = false,
-            ),
+    private fun fillText(username: String, accountName: String?, multipleVaults: Boolean, targetLabel: String = "Spotify") =
+        formatAutofillFillText(
+            username = username,
+            targetLabel = targetLabel,
+            fallbackLabel = "Use saved password",
+            accountName = accountName,
+            onDeviceLabel = "On this device",
+            multipleVaults = multipleVaults,
+        )
+
+    @Test fun fillChipWithOneVaultShowsOnlyTheUsername() {
+        // The app's name is already on screen: one vault means no subtitle at all.
+        assertEquals(AutofillFillText("alice@example.com", null), fillText("alice@example.com", null, multipleVaults = false))
+        assertEquals(AutofillFillText("alice@example.com", null), fillText("  alice@example.com ", "alice@gmail.com", multipleVaults = false))
+    }
+
+    @Test fun fillChipWithoutUsernameFallsBackToAppThenGenericLabel() {
+        assertEquals(AutofillFillText("Spotify", null), fillText("", null, multipleVaults = false))
+        assertEquals(AutofillFillText("Spotify", null), fillText("   ", null, multipleVaults = false))
+        assertEquals(AutofillFillText("Use saved password", null), fillText("", null, multipleVaults = false, targetLabel = " "))
+    }
+
+    @Test fun fillChipWithSeveralVaultsNamesTheVault() {
+        assertEquals(AutofillFillText("alice@example.com", "alice@gmail.com"), fillText("alice@example.com", "alice@gmail.com", multipleVaults = true))
+        assertEquals(AutofillFillText("alice@example.com", "On this device"), fillText("alice@example.com", null, multipleVaults = true))
+        assertEquals(AutofillFillText("alice@example.com", "On this device"), fillText("alice@example.com", "  ", multipleVaults = true))
+        assertEquals(AutofillFillText("Spotify", "work@corp.example"), fillText("", "work@corp.example", multipleVaults = true))
+    }
+
+    /** What Android's FillUi and InlineFillUi do with a dataset filter: lowercase the typed text, then matches(). */
+    private fun keepsShowing(filter: java.util.regex.Pattern, typed: String) =
+        typed.isEmpty() || filter.matcher(typed.lowercase()).matches()
+
+    @Test fun prefixFilterIsNullForBlankUsername() {
+        assertNull(buildUsernamePrefixFilter(""))
+        assertNull(buildUsernamePrefixFilter("   "))
+    }
+
+    @Test fun prefixFilterMatchesEveryPrefixOfTheUsername() {
+        val filter = buildUsernamePrefixFilter("alex@gmail.com")!!
+        for (end in 0.."alex@gmail.com".length) {
+            assertTrue("prefix of length $end", keepsShowing(filter, "alex@gmail.com".substring(0, end)))
+        }
+        assertTrue(filter.matcher("").matches())
+    }
+
+    @Test fun prefixFilterRejectsTextThatIsNotAPrefix() {
+        val filter = buildUsernamePrefixFilter("alex@gmail.com")!!
+        assertFalse(keepsShowing(filter, "b"))
+        assertFalse(keepsShowing(filter, "alx"))
+        assertFalse(keepsShowing(filter, "lex"))
+        assertFalse(keepsShowing(filter, "alex@gmail.comm"))
+        assertFalse(keepsShowing(filter, "alex@gmail.com "))
+    }
+
+    @Test fun prefixFilterIgnoresCase() {
+        val filter = buildUsernamePrefixFilter("Alex.Smith@Example.COM")!!
+        assertTrue(keepsShowing(filter, "ALEX.S"))
+        assertTrue(keepsShowing(filter, "alex.smith@example.com"))
+        // Case-insensitive even when matched without Android's own lowercasing.
+        assertTrue(filter.matcher("ALEX.SMITH@EXAMPLE").matches())
+        assertTrue(buildUsernamePrefixFilter("ÉLODIE")!!.matcher("él").matches())
+    }
+
+    @Test fun prefixFilterTreatsRegexCharactersLiterally() {
+        val filter = buildUsernamePrefixFilter("a.b+c*(d)?[e]\\E\\Q|^$")!!
+        assertTrue(keepsShowing(filter, "a.b+c*(d)?[e]\\E\\Q|^$"))
+        assertTrue(keepsShowing(filter, "a.b+"))
+        assertFalse(keepsShowing(filter, "axb"))
+        assertFalse(keepsShowing(filter, "a.bbc"))
+        val plus = buildUsernamePrefixFilter("me+news@mail.example")!!
+        assertTrue(keepsShowing(plus, "me+n"))
+        assertFalse(keepsShowing(plus, "meen"))
+    }
+
+    @Test fun prefixFilterKeepsSurrogatePairsWhole() {
+        val filter = buildUsernamePrefixFilter("a\uD83D\uDE00b")!!
+        assertTrue(keepsShowing(filter, "a\uD83D\uDE00"))
+        assertTrue(keepsShowing(filter, "a\uD83D\uDE00b"))
+        assertFalse(keepsShowing(filter, "a\uD83D"))
+    }
+
+    @Test fun prefixFilterIsCappedAtSixtyFourCharacters() {
+        val long = "x".repeat(50) + "@" + "y".repeat(40) + ".example"
+        val filter = buildUsernamePrefixFilter(long)!!
+        assertTrue(keepsShowing(filter, long.substring(0, AUTOFILL_PREFIX_FILTER_MAX_CHARS)))
+        assertFalse(keepsShowing(filter, long.substring(0, AUTOFILL_PREFIX_FILTER_MAX_CHARS + 1)))
+        assertFalse(keepsShowing(filter, long))
+    }
+
+    @Test fun prioritizesExactRealmThenNewestKeepingVaultOrderOtherwise() {
+        data class Login(val name: String, val exact: Boolean, val micros: Long)
+        val logins = listOf(
+            Login("affiliated-new", exact = false, micros = 900),
+            Login("exact-old", exact = true, micros = 100),
+            Login("exact-new", exact = true, micros = 500),
+            Login("affiliated-old", exact = false, micros = 200),
+            Login("exact-new-second", exact = true, micros = 500),
         )
         assertEquals(
-            "Spotify" to null,
-            formatAutofillFillPresentation(
-                username = "",
-                targetLabel = "Spotify",
-                fallbackLabel = "Use saved password",
-                accountName = null,
-                onDeviceLabel = "On this device",
-                multipleVaults = false,
-            ),
+            listOf("exact-new", "exact-new-second", "exact-old", "affiliated-new", "affiliated-old"),
+            prioritizeAutofillChoices(logins) { AutofillChoiceRank(it.exact, it.micros) }.map { it.name },
         )
+        assertTrue(prioritizeAutofillChoices(emptyList<Login>()) { AutofillChoiceRank(it.exact, it.micros) }.isEmpty())
+    }
+
+    private fun destination(decision: AutofillSaveDecision, googleAccounts: Int) = formatAutofillSaveDestination(
+        decision = decision,
+        googleAccountCount = googleAccounts,
+        onDeviceLabel = "On this device",
+        syncedLabel = "Synced to Google",
+        chooseLabel = "Choose account on next step",
+    )
+
+    @Test fun saveDestinationNamesWhereThePasswordGoes() {
+        assertEquals("On this device", destination(AutofillSaveDecision.Direct(null), googleAccounts = 0))
+        assertEquals("On this device", destination(AutofillSaveDecision.Direct(null), googleAccounts = 2))
+        assertEquals("Synced to Google", destination(AutofillSaveDecision.Direct("alice@gmail.com"), googleAccounts = 1))
+        assertEquals("bob@gmail.com", destination(AutofillSaveDecision.Direct("bob@gmail.com"), googleAccounts = 2))
         assertEquals(
-            "alice@example.com" to "alice@gmail.com",
-            formatAutofillFillPresentation(
-                username = "alice@example.com",
-                targetLabel = "Spotify",
-                fallbackLabel = "Use saved password",
-                accountName = "alice@gmail.com",
-                onDeviceLabel = "On this device",
-                multipleVaults = true,
-            ),
+            "Choose account on next step",
+            destination(AutofillSaveDecision.Choose(listOf("alice@gmail.com", "bob@gmail.com", null)), googleAccounts = 2),
         )
-        assertEquals(
-            "alice@example.com" to "On this device",
-            formatAutofillFillPresentation(
-                username = "alice@example.com",
-                targetLabel = "Spotify",
-                fallbackLabel = "Use saved password",
-                accountName = null,
-                onDeviceLabel = "On this device",
-                multipleVaults = true,
-            ),
-        )
+        assertNull(destination(AutofillSaveDecision.None, googleAccounts = 1))
+    }
+
+    @Test fun saveCardLineJoinsUsernameAndDestination() {
+        assertEquals("alex@gmail.com · On this device", formatAutofillSaveCardLine("alex@gmail.com", "On this device"))
+        assertEquals("alex@gmail.com · Synced to Google", formatAutofillSaveCardLine("  alex@gmail.com  ", "Synced to Google"))
+        assertEquals("Alex Smith · Choose account on next step", formatAutofillSaveCardLine("Alex Smith", "Choose account on next step"))
+    }
+
+    @Test fun saveCardLineWithoutUsernameIsTheDestinationAloneWithoutAMiddot() {
+        assertEquals("On this device", formatAutofillSaveCardLine("", "On this device"))
+        assertEquals("On this device", formatAutofillSaveCardLine("   ", "On this device"))
+        assertEquals("On this device", formatAutofillSaveCardLine(null, " On this device "))
+        assertEquals("Synced to Google", formatAutofillSaveCardLine("line\nbreak", "Synced to Google"))
+    }
+
+    @Test fun saveCardReplacementQuotesDestinationGroupReferences() {
+        // A "$" or "\\" in an account name must not be read as a group reference by Android's replaceAll.
+        assertEquals("alex · pay\$1@x\\y", formatAutofillSaveCardLine("alex", "pay\$1@x\\y"))
+        val matcher = AUTOFILL_SAVE_USERNAME_PATTERN.matcher("alex")
+        assertTrue(matcher.find())
+        assertEquals("alex · On this device", matcher.replaceAll(autofillSaveCardReplacement("On this device")))
+        assertFalse(AUTOFILL_SAVE_USERNAME_PATTERN.matcher("").find())
+    }
+
+    @Test fun monogramLetterSkipsWwwAndPunctuation() {
+        assertEquals("E", autofillMonogramLetter("www.example.com"))
+        assertEquals("A", autofillMonogramLetter("accounts.google.com"))
+        assertEquals("S", autofillMonogramLetter("  spotify"))
+        assertEquals("1", autofillMonogramLetter("1password.com"))
+        assertEquals("É", autofillMonogramLetter("élan.fr"))
+        assertEquals("?", autofillMonogramLetter(""))
+        assertEquals("?", autofillMonogramLetter("--"))
     }
 
     @Test fun choosesDirectSaveWhenOnlyDeviceVaultIsEligible() {

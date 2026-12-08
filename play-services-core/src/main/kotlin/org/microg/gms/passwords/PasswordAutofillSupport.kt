@@ -7,6 +7,9 @@ import android.content.Context
 import androidx.annotation.RequiresApi
 import org.microg.gms.cyclon.DeviceAccount
 import java.net.URI
+import java.util.Locale
+import java.util.regex.Matcher
+import java.util.regex.Pattern
 
 /** Cyclon's own launcher/core/GMS packages never have user logins for microG autofill to fill or save. */
 internal val AUTOFILL_EXCLUDED_PACKAGES = setOf(
@@ -63,23 +66,102 @@ internal fun formatAutofillSaveDescription(targetLabel: String, destinationLabel
     }
 }
 
-internal fun formatAutofillFillPresentation(
+/** What one saved login shows in the keyboard's fill chip and in the dropdown under the field. */
+internal data class AutofillFillText(val title: String, val subtitle: String?)
+
+/**
+ * The words on one saved login's fill chip (keyboard strip) and dropdown row. The title is the login's username, or the
+ * app/site name when it has none. The subtitle names the vault the login comes from, and only when two or more vaults
+ * offer logins here; with one vault (the common case) it is null, as the app's name would only repeat what is on screen.
+ */
+internal fun formatAutofillFillText(
     username: String,
     targetLabel: String,
     fallbackLabel: String,
     accountName: String?,
     onDeviceLabel: String,
     multipleVaults: Boolean,
-): Pair<String, String?> {
-    val user = username.trim()
-    val target = targetLabel.trim()
-    val primary = user.ifEmpty { target }.ifEmpty { fallbackLabel }
-    val secondary = when {
-        multipleVaults -> accountName?.trim()?.takeIf { it.isNotEmpty() } ?: onDeviceLabel
-        user.isNotEmpty() && target.isNotEmpty() -> target
-        else -> null
+): AutofillFillText {
+    val title = username.trim().ifEmpty { targetLabel.trim() }.ifEmpty { fallbackLabel }
+    val subtitle = if (multipleVaults) accountName?.trim()?.takeIf { it.isNotEmpty() } ?: onDeviceLabel else null
+    return AutofillFillText(title, subtitle)
+}
+
+/** Usernames longer than this only match on their first [AUTOFILL_PREFIX_FILTER_MAX_CHARS] characters. */
+internal const val AUTOFILL_PREFIX_FILTER_MAX_CHARS = 64
+
+/**
+ * A dataset filter that keeps a saved login visible while the owner types the start of its [username].
+ *
+ * Authenticated datasets carry no value, so without a filter Android's dropdown (FillUi) and keyboard strip
+ * (InlineFillUi) hide every saved login on the first keystroke. Both lowercase the typed text and call
+ * `filter.matcher(typed).matches()`, so the pattern must match the whole typed text when it is any prefix of the
+ * username: nested optional groups, one quoted code point each, `(?:a(?:l(?:e(?:x)?)?)?)?`. Null for a blank username
+ * (no filter: Android's default hides it on typing, as before).
+ */
+internal fun buildUsernamePrefixFilter(username: String): Pattern? {
+    val name = username.trim().lowercase(Locale.ROOT)
+    if (name.isEmpty()) return null
+    val codePoints = name.codePoints().limit(AUTOFILL_PREFIX_FILTER_MAX_CHARS.toLong()).toArray()
+    val regex = StringBuilder()
+    for (codePoint in codePoints) regex.append("(?:").append(Pattern.quote(String(Character.toChars(codePoint))))
+    repeat(codePoints.size) { regex.append(")?") }
+    return Pattern.compile(regex.toString(), Pattern.CASE_INSENSITIVE or Pattern.UNICODE_CASE)
+}
+
+/** How a saved login ranks for this field: logins saved for exactly this app or site first, then the newest. */
+internal data class AutofillChoiceRank(val exactRealm: Boolean, val recencyMicros: Long)
+
+/** Orders [choices] most relevant first (see [AutofillChoiceRank]); equal ranks keep their vault order. */
+internal fun <T> prioritizeAutofillChoices(choices: List<T>, rank: (T) -> AutofillChoiceRank): List<T> =
+    choices.map { it to rank(it) }
+        .sortedWith(compareByDescending<Pair<T, AutofillChoiceRank>> { it.second.exactRealm }.thenByDescending { it.second.recencyMicros })
+        .map { it.first }
+
+/**
+ * Where the save card says a new password goes: "On this device", "Synced to Google" for the only Google account (or
+ * the account's name when there are several), and [chooseLabel] when the owner picks on the next step.
+ */
+internal fun formatAutofillSaveDestination(
+    decision: AutofillSaveDecision,
+    googleAccountCount: Int,
+    onDeviceLabel: String,
+    syncedLabel: String,
+    chooseLabel: String,
+): String? = when (decision) {
+    is AutofillSaveDecision.Direct -> when {
+        decision.accountName == null -> onDeviceLabel
+        googleAccountCount > 1 -> decision.accountName
+        else -> syncedLabel
     }
-    return primary to secondary
+    is AutofillSaveDecision.Choose -> chooseLabel
+    AutofillSaveDecision.None -> null
+}
+
+/**
+ * The save card's second line is built by Android at save time from the username the owner typed, with a
+ * CharSequenceTransformation: [AUTOFILL_SAVE_USERNAME_PATTERN] on the username field, replaced by
+ * [autofillSaveCardReplacement]. A blank or missing username does not match, so the template's own text (the
+ * destination alone) stays, without a stray middot.
+ */
+internal val AUTOFILL_SAVE_USERNAME_PATTERN: Pattern = Pattern.compile("^\\s*(\\S(?:.*\\S)?)\\s*$")
+
+internal fun autofillSaveCardReplacement(destination: String): String =
+    "\$1 · " + Matcher.quoteReplacement(destination.trim())
+
+/** The save card's second line as Android renders it: "username · destination", or the destination alone. */
+internal fun formatAutofillSaveCardLine(username: String?, destination: String): String {
+    val matcher = AUTOFILL_SAVE_USERNAME_PATTERN.matcher(username ?: return destination.trim())
+    return if (matcher.find()) matcher.replaceAll(autofillSaveCardReplacement(destination)) else destination.trim()
+}
+
+/** The letter a website's monogram shows: its host's first letter or digit, past a leading "www.". */
+internal fun autofillMonogramLetter(label: String): String {
+    val text = label.trim().removePrefix("www.").removePrefix("WWW.")
+    val index = text.indexOfFirst { it.isLetterOrDigit() }
+    if (index < 0) return "?"
+    val codePoint = text.codePointAt(index)
+    return String(Character.toChars(codePoint)).uppercase(Locale.ROOT)
 }
 
 internal data class SaveVaultCandidate(

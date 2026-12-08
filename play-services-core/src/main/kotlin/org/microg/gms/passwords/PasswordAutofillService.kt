@@ -3,10 +3,9 @@ package org.microg.gms.passwords
 
 import android.accounts.Account
 import android.accounts.AccountManager
+import android.os.Build
 import android.os.CancellationSignal
 import android.service.autofill.*
-import android.view.View
-import android.widget.RemoteViews
 import androidx.annotation.RequiresApi
 import com.google.android.gms.R
 import kotlinx.coroutines.*
@@ -74,8 +73,20 @@ class PasswordAutofillService : AutofillService() {
                 }
 
                 val multipleVaults = activeVaults.size > 1
-                choices.forEach { (account, entry) ->
-                    val (primary, secondary) = formatAutofillFillPresentation(
+                // Keyboard chips: one per saved login up to the keyboard's limit, the most relevant first; the rest
+                // (and keyboards without inline support) keep the dropdown row.
+                val inlineRequest = request.inlineSuggestionsRequest
+                val inlineSpecs = inlineRequest?.inlinePresentationSpecs.orEmpty()
+                val inlineLimit = if (inlineSpecs.isEmpty()) 0 else inlineRequest?.maxSuggestionCount ?: 0
+                val attribution = if (inlineLimit > 0) autofillInlineAttribution(this@PasswordAutofillService) else null
+                val ordered = prioritizeAutofillChoices(choices) { (_, entry) ->
+                    AutofillChoiceRank(
+                        exactRealm = entry.data.realm == target.realm,
+                        recencyMicros = maxOf(entry.data.createdWindowsMicros, entry.data.passwordModifiedWindowsMicros),
+                    )
+                }
+                ordered.forEachIndexed { index, (account, entry) ->
+                    val text = formatAutofillFillText(
                         username = entry.data.username,
                         targetLabel = targetLabel,
                         fallbackLabel = fallbackFillLabel,
@@ -83,35 +94,58 @@ class PasswordAutofillService : AutofillService() {
                         onDeviceLabel = onDeviceLabel,
                         multipleVaults = multipleVaults,
                     )
-                    val presentation = RemoteViews(packageName, R.layout.password_autofill_item).apply {
-                        setTextViewText(R.id.autofill_item_title, primary)
-                        if (secondary != null) {
-                            setTextViewText(R.id.autofill_item_subtitle, secondary)
-                            setViewVisibility(R.id.autofill_item_subtitle, View.VISIBLE)
-                        } else {
-                            setViewVisibility(R.id.autofill_item_subtitle, View.GONE)
-                        }
-                    }
+                    val inline = if (attribution != null && index < inlineLimit) runCatching {
+                        autofillInlinePresentation(this@PasswordAutofillService, inlineSpecs[minOf(index, inlineSpecs.lastIndex)], text, attribution)
+                    }.getOrNull() else null
+                    val presentations = Presentations.Builder()
+                        .setMenuPresentation(autofillMenuPresentation(this@PasswordAutofillService, text))
+                        .apply { inline?.let { setInlinePresentation(it) } }
+                        .build()
                     val auth = tickets.issueAutofill(account, entry.id, target.realm, target.caller, false, target.payload(false))
-                    @Suppress("DEPRECATION")
-                    val dataset = Dataset.Builder(presentation).setValue(target.passwordId, null).apply {
-                        target.usernameId?.let { setValue(it, null) }
-                        setAuthentication(auth.intentSender)
-                    }.build()
+                    val dataset = Dataset.Builder(presentations)
+                        .setField(target.passwordId, Field.Builder().build())
+                        .apply {
+                            // Keeps this login on screen while the owner types the start of its username; without a
+                            // filter Android hides every value-less (authenticated) dataset on the first keystroke.
+                            target.usernameId?.let { id ->
+                                val filter = buildUsernamePrefixFilter(entry.data.username)
+                                setField(id, Field.Builder().apply { if (filter != null) setFilter(filter) }.build())
+                            }
+                        }
+                        .setAuthentication(auth.intentSender)
+                        .build()
                     response.addDataset(dataset)
                 }
 
                 val saveDecision = chooseAutofillSaveVault(saveCandidates)
-                val canSave = saveDecision !is AutofillSaveDecision.None
-                if (canSave) {
+                val destination = formatAutofillSaveDestination(
+                    decision = saveDecision,
+                    googleAccountCount = saveCandidates.count { it.accountName != null },
+                    onDeviceLabel = onDeviceLabel,
+                    syncedLabel = getString(R.string.passwords_synced_to_google),
+                    chooseLabel = getString(R.string.passwords_save_choose_next),
+                )
+                val canSave = destination != null
+                if (destination != null) {
                     val saveTypes = SaveInfo.SAVE_DATA_TYPE_PASSWORD or
                         if (target.usernameId != null) SaveInfo.SAVE_DATA_TYPE_USERNAME else 0
                     val ids = listOfNotNull(target.usernameId, target.passwordId).toTypedArray()
-                    val destination = (saveDecision as? AutofillSaveDecision.Direct)?.let { it.accountName ?: onDeviceLabel }
-                    val description = formatAutofillSaveDescription(targetLabel, destination)
+                    val card = runCatching {
+                        autofillSaveCard(
+                            context = this@PasswordAutofillService,
+                            targetLabel = targetLabel,
+                            iconPackage = autofillPackageFromRealm(target.realm, target.packageName),
+                            usernameId = target.usernameId,
+                            destination = destination,
+                        )
+                    }.getOrNull()
+                    // setDescription and setCustomDescription exclude each other: the plain line only if the card failed.
                     val builder = SaveInfo.Builder(saveTypes, ids)
-                    if (description.isNotEmpty()) builder.setDescription(description)
+                    if (card != null) builder.setCustomDescription(card)
+                    else builder.setDescription(formatAutofillSaveDescription(targetLabel, destination))
                     response.setSaveInfo(builder.build())
+                    // The sheet's own 60dp provider icon only repeats the card's app icon.
+                    if (Build.VERSION.SDK_INT >= 34) response.setShowSaveDialogIcon(false)
                 }
                 if (!cancellationSignal.isCanceled) {
                     callback.onSuccess(if (choices.isNotEmpty() || canSave) response.build() else null)
@@ -160,7 +194,7 @@ class PasswordAutofillService : AutofillService() {
             } catch (_: PasswordSaveBlockedException) {
                 callback.onFailure(getString(R.string.passwords_saving_disabled))
             } catch (_: Exception) {
-                callback.onFailure(getString(R.string.passwords_sync_failed))
+                callback.onFailure(getString(R.string.passwords_save_failed))
             }
         }
     }

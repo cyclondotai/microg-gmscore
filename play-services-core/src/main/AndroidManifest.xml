@@ -851,7 +851,8 @@
         </receiver>
 
         <service android:name="org.microg.gms.passwords.PasswordAutofillService" android:exported="true"
-            android:label="@string/passwords_title" android:permission="android.permission.BIND_AUTOFILL_SERVICE" tools:targetApi="28">
+            android:label="@string/passwords_title" android:icon="@mipmap/ic_cyclon_services"
+            android:permission="android.permission.BIND_AUTOFILL_SERVICE" tools:targetApi="28">
             <intent-filter><action android:name="android.service.autofill.AutofillService" /></intent-filter>
             <meta-data android:name="android.autofill" android:resource="@xml/password_autofill_service" />
         </service>
