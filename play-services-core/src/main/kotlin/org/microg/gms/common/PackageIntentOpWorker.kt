@@ -25,15 +25,17 @@ class PackageIntentOpWorker(
     companion object {
         private const val TAG = "PackageIntentOpWorker"
         const val PACKAGE_NAME = "packageName"
+        const val EVENT_TIME_MS = "eventTimeMs"
     }
 
     override suspend fun doWork(): Result {
         val packageName = inputData.getString(PACKAGE_NAME) ?: return Result.failure()
+        val eventTimeMs = inputData.getLong(EVENT_TIME_MS, -1L).takeIf { it >= 0L }
         Log.d(TAG, "doWork: $packageName clearing.")
 
+        clearContactKeys(packageName, eventTimeMs)
         clearGcmData(packageName)
         clearAuthInfo(packageName)
-        clearContactKeys(packageName)
 
         Log.d(TAG, "doWork: $packageName cleared.")
         return Result.success()
@@ -70,7 +72,7 @@ class PackageIntentOpWorker(
         AccountUtils.get(appContext).removeSelectedAccount(packageName)
     }
 
-    private suspend fun clearContactKeys(packageName: String) = withContext(Dispatchers.IO) {
-        ContactKeyStore.clearForPackage(appContext, packageName)
+    private suspend fun clearContactKeys(packageName: String, eventTimeMs: Long?) = withContext(Dispatchers.IO) {
+        ContactKeyStore.clearForPackage(appContext, packageName, eventTimeMs)
     }
 }

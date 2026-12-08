@@ -17,8 +17,16 @@ private const val TAG = "GmsContactKeys"
  * to one of them. Clients unregister on their side only, so a registration ends when its binder dies, when it fails,
  * or when the app has [MAX_PER_OWNER] newer ones.
  */
-internal class AccountKeyListeners(private val store: ContactKeyStore) {
-    private class Registration(val owner: String, val accountIds: Set<String>, val listener: IOnAccountContactKeysUpdatedListener) :
+internal class AccountKeyListeners(
+    private val store: ContactKeyStore,
+    private val clock: () -> Long = System::currentTimeMillis,
+) {
+    private class Registration(
+        val owner: String,
+        val accountIds: Set<String>,
+        val listener: IOnAccountContactKeysUpdatedListener,
+        val registeredAt: Long,
+    ) :
         IBinder.DeathRecipient {
         var onDeath: (Registration) -> Unit = {}
         override fun binderDied() = onDeath(this)
@@ -36,7 +44,7 @@ internal class AccountKeyListeners(private val store: ContactKeyStore) {
     }
 
     fun register(owner: String, accountIds: Collection<String>, listener: IOnAccountContactKeysUpdatedListener) {
-        val registration = Registration(owner, accountIds.toSet(), listener)
+        val registration = Registration(owner, accountIds.toSet(), listener, clock())
         registration.onDeath = ::remove
         val binder = listener.asBinder()
         runCatching { binder.linkToDeath(registration, 0) }.onFailure {
@@ -73,10 +81,15 @@ internal class AccountKeyListeners(private val store: ContactKeyStore) {
         observers.forEach { runCatching { it(owner, emptyList()) } }
     }
 
-    /** Removes every listener registered by [owner], unlinking its death recipient, and notifies in-process screens. */
-    fun removeOwner(owner: String) {
+    /**
+     * Removes listeners registered by [owner] (or only those registered at or before [registeredAtOrBefore] when set),
+     * unlinking their death recipients, and notifies in-process screens.
+     */
+    fun removeOwner(owner: String, registeredAtOrBefore: Long? = null) {
         val removed = synchronized(registrations) {
-            val matching = registrations.filter { it.owner == owner }
+            val matching = registrations.filter {
+                it.owner == owner && (registeredAtOrBefore == null || it.registeredAt <= registeredAtOrBefore)
+            }
             registrations.removeAll(matching)
             matching
         }

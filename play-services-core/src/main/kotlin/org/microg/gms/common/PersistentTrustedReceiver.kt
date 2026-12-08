@@ -33,6 +33,7 @@ class PersistentTrustedReceiver : BroadcastReceiver() {
             Log.d(TAG, "Package removed or data cleared: $pkg")
             val data = Data.Builder()
                 .putString(PackageIntentOpWorker.PACKAGE_NAME, pkg)
+                .putLong(PackageIntentOpWorker.EVENT_TIME_MS, System.currentTimeMillis())
                 .build()
             val request = OneTimeWorkRequestBuilder<PackageIntentOpWorker>()
                 .setInputData(data)

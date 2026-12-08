@@ -114,8 +114,24 @@ internal class ContactKeyStore(private val helper: SQLiteOpenHelper, private val
 
     enum class LocalStateUpdate { UPDATED, UNCHANGED, KEY_MISMATCH }
 
-    fun setContactKeyLocalState(owner: String, deviceId: String, accountId: String, state: Int): Boolean =
-        setState(ACCOUNT_KEYS, LOCAL_STATE, Key(owner, deviceId, accountId), state)
+    data class AccountVerificationOutcome(val verified: Int, val failed: Int, val changed: Boolean)
+
+    fun setContactKeyLocalState(owner: String, deviceId: String, accountId: String, state: Int): Boolean = inTransaction { db ->
+        val key = Key(owner, deviceId, accountId)
+        val current = db.query(ACCOUNT_KEYS, arrayOf(LOCAL_STATE), KEY_WHERE, key.args(), null, null, null).use { c ->
+            if (c.moveToFirst()) c.getInt(0) else null
+        } ?: return@inTransaction false
+        if (current != state) {
+            db.update(ACCOUNT_KEYS, ContentValues().apply {
+                put(LOCAL_STATE, state)
+                put(TIME_UPDATED, clock())
+            }, KEY_WHERE, key.args())
+        }
+        if (state != VERIFIED) {
+            removeVerifiedKeyIn(db, owner, accountId, deviceId)
+        }
+        true
+    }
 
     /**
      * Updates the local verification state only if the stored row still holds [expectedKeyValue]. Prevents a concurrent
@@ -134,12 +150,61 @@ internal class ContactKeyStore(private val helper: SQLiteOpenHelper, private val
         } ?: return@inTransaction LocalStateUpdate.KEY_MISMATCH
         val (storedKey, currentState) = row
         if (!storedKey.contentEquals(expectedKeyValue)) return@inTransaction LocalStateUpdate.KEY_MISMATCH
-        if (currentState == state) return@inTransaction LocalStateUpdate.UNCHANGED
-        db.update(ACCOUNT_KEYS, ContentValues().apply {
-            put(LOCAL_STATE, state)
-            put(TIME_UPDATED, clock())
-        }, KEY_WHERE, key.args())
-        LocalStateUpdate.UPDATED
+        if (currentState != state) {
+            db.update(ACCOUNT_KEYS, ContentValues().apply {
+                put(LOCAL_STATE, state)
+                put(TIME_UPDATED, clock())
+            }, KEY_WHERE, key.args())
+        }
+        if (state != VERIFIED) {
+            removeVerifiedKeyIn(db, owner, accountId, deviceId)
+        }
+        if (currentState == state) LocalStateUpdate.UNCHANGED else LocalStateUpdate.UPDATED
+    }
+
+    /**
+     * Atomically applies verified/failed local states for [updates] (`(deviceId, expectedKeyValue, targetState)`) and,
+     * when [recordReplay] is true, updates the account's replay record in the same transaction so owner cleanup cannot
+     * interleave between key-state writes and verification-history writes.
+     */
+    fun applyAccountVerification(
+        owner: String,
+        accountId: String,
+        updates: List<Triple<String, ByteArray, Int>>,
+        recordReplay: Boolean,
+    ): AccountVerificationOutcome = inTransaction { db ->
+        var verified = 0
+        var failed = 0
+        var changed = false
+        val verifiedDeviceKeys = linkedMapOf<String, ByteArray>()
+        for ((deviceId, expectedKeyValue, state) in updates) {
+            val key = Key(owner, deviceId, accountId)
+            val row = db.query(ACCOUNT_KEYS, arrayOf(KEY_VALUE, LOCAL_STATE), KEY_WHERE, key.args(), null, null, null).use { c ->
+                if (c.moveToFirst()) c.getBlob(0) to c.getInt(1) else null
+            }
+            if (row == null || !row.first.contentEquals(expectedKeyValue)) {
+                // Stored key rotated or was removed between snapshot and write; never treat it as verified.
+                failed++
+                continue
+            }
+            if (row.second != state) {
+                db.update(ACCOUNT_KEYS, ContentValues().apply {
+                    put(LOCAL_STATE, state)
+                    put(TIME_UPDATED, clock())
+                }, KEY_WHERE, key.args())
+                changed = true
+            }
+            if (state == VERIFIED) {
+                verified++
+                verifiedDeviceKeys[deviceId] = expectedKeyValue
+            } else {
+                failed++
+            }
+        }
+        if (recordReplay && (verified > 0 || failed > 0)) {
+            recordVerificationIn(db, owner, accountId, verifiedDeviceKeys)
+        }
+        AccountVerificationOutcome(verified, failed, changed)
     }
 
     fun setContactKeyRemoteState(owner: String, deviceId: String, accountId: String, state: Int): Boolean =
@@ -151,8 +216,12 @@ internal class ContactKeyStore(private val helper: SQLiteOpenHelper, private val
      * deleting and re-uploading the same key bytes replays [VERIFIED] without requiring a fresh scan.
      */
     fun recordVerification(owner: String, accountId: String, verifiedKeys: Map<String, ByteArray>) = inTransaction { db ->
+        recordVerificationIn(db, owner, accountId, verifiedKeys)
+    }
+
+    private fun recordVerificationIn(db: SQLiteDatabase, owner: String, accountId: String, verifiedKeys: Map<String, ByteArray>) {
         deleteVerificationsIn(db, "$OWNER = ? AND $ACCOUNT_ID = ?", arrayOf(owner, accountId))
-        if (verifiedKeys.isEmpty()) return@inTransaction
+        if (verifiedKeys.isEmpty()) return
         val verificationId = db.insertOrThrow(VERIFICATIONS, null, ContentValues().apply {
             put(OWNER, owner)
             put(ACCOUNT_ID, accountId)
@@ -167,15 +236,47 @@ internal class ContactKeyStore(private val helper: SQLiteOpenHelper, private val
         }
     }
 
-    /** Removes all contact keys, self keys, contact links, and verification records owned by [owner]. */
-    fun removeAllForOwner(owner: String): Boolean = inTransaction { db ->
-        val where = "$OWNER = ?"
-        val args = arrayOf(owner)
+    private fun removeVerifiedKeyIn(db: SQLiteDatabase, owner: String, accountId: String, deviceId: String) {
+        db.delete(
+            VERIFIED_KEYS,
+            "$DEVICE_ID = ? AND $VERIFICATION_ID IN (SELECT $ID FROM $VERIFICATIONS WHERE $OWNER = ? AND $ACCOUNT_ID = ?)",
+            arrayOf(deviceId, owner, accountId),
+        )
+        db.delete(
+            VERIFICATIONS,
+            "$OWNER = ? AND $ACCOUNT_ID = ? AND NOT EXISTS (SELECT 1 FROM $VERIFIED_KEYS WHERE $VERIFICATION_ID = $VERIFICATIONS.$ID)",
+            arrayOf(owner, accountId),
+        )
+    }
+
+    /**
+     * Removes contact keys, self keys, contact links, and verification records owned by [owner]. When
+     * [modifiedAtOrBefore] is given, only rows written at or before that timestamp are removed so keys uploaded after
+     * a data-clear or reinstall broadcast are preserved.
+     */
+    fun removeAllForOwner(owner: String, modifiedAtOrBefore: Long? = null): Boolean = inTransaction { db ->
         var deleted = 0
-        deleted += db.delete(ACCOUNT_KEY_CONTACTS, where, args)
-        deleted += db.delete(ACCOUNT_KEYS, where, args)
-        deleted += db.delete(SELF_KEYS, where, args)
-        deleted += deleteVerificationsIn(db, where, args)
+        if (modifiedAtOrBefore == null) {
+            val where = "$OWNER = ?"
+            val args = arrayOf(owner)
+            deleted += db.delete(ACCOUNT_KEY_CONTACTS, where, args)
+            deleted += db.delete(ACCOUNT_KEYS, where, args)
+            deleted += db.delete(SELF_KEYS, where, args)
+            deleted += deleteVerificationsIn(db, where, args)
+        } else {
+            val cutoff = modifiedAtOrBefore.toString()
+            deleted += db.delete(ACCOUNT_KEYS, "$OWNER = ? AND $TIME_UPDATED <= ?", arrayOf(owner, cutoff))
+            deleted += db.delete(
+                ACCOUNT_KEY_CONTACTS,
+                "$OWNER = ? AND NOT EXISTS (SELECT 1 FROM $ACCOUNT_KEYS k " +
+                    "WHERE k.$OWNER = $ACCOUNT_KEY_CONTACTS.$OWNER " +
+                    "AND k.$DEVICE_ID = $ACCOUNT_KEY_CONTACTS.$DEVICE_ID " +
+                    "AND k.$ACCOUNT_ID = $ACCOUNT_KEY_CONTACTS.$ACCOUNT_ID)",
+                arrayOf(owner),
+            )
+            deleted += db.delete(SELF_KEYS, "$OWNER = ? AND $TIME_UPDATED <= ?", arrayOf(owner, cutoff))
+            deleted += deleteVerificationsIn(db, "$OWNER = ? AND $TIME_VERIFIED <= ?", arrayOf(owner, cutoff))
+        }
         deleted > 0
     }
 
@@ -428,14 +529,14 @@ internal class ContactKeyStore(private val helper: SQLiteOpenHelper, private val
         }
 
         /** Removes stored keys and active listeners for an uninstalled or data-cleared package without creating an empty DB. */
-        fun clearForPackage(context: Context, owner: String) {
+        fun clearForPackage(context: Context, owner: String, modifiedAtOrBefore: Long? = null) {
             val existing = instance
             if (existing != null) {
-                existing.removeAllForOwner(owner)
+                existing.removeAllForOwner(owner, modifiedAtOrBefore)
             } else if (context.getDatabasePath(DATABASE_NAME).exists()) {
-                get(context).removeAllForOwner(owner)
+                get(context).removeAllForOwner(owner, modifiedAtOrBefore)
             }
-            ContactKeyService.listenersOrNull()?.removeOwner(owner)
+            ContactKeyService.listenersOrNull()?.removeOwner(owner, modifiedAtOrBefore)
         }
     }
 }

@@ -6,6 +6,7 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.google.android.gms.contactkeys.E2eeAccountKeyInfo
 import com.google.android.gms.contactkeys.E2eeContactKeyParcelable.VERIFICATION_STATE_UNVERIFIED
+import com.google.android.gms.contactkeys.E2eeContactKeyParcelable.VERIFICATION_STATE_VERIFICATION_FAILED
 import com.google.android.gms.contactkeys.E2eeContactKeyParcelable.VERIFICATION_STATE_VERIFIED
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -317,5 +318,98 @@ class ContactKeyStoreTest {
         listeners.onChanged(OTHER_APP, listOf(ALICE))
         assertEquals(messagesCountBefore, messagesListener.updates.size)
         assertEquals(otherCountBefore + 1, otherListener.updates.size)
+    }
+
+    @Test
+    fun explicitLocalStateWithdrawalClearsReplayHistory() {
+        store.upsertAccountKey(MESSAGES, "d1", ALICE, key(1), listOf(contact("lk1")))
+        store.upsertAccountKey(MESSAGES, "d2", ALICE, key(2), listOf(contact("lk1")))
+        store.upsertAccountKey(MESSAGES, "d3", ALICE, key(3), listOf(contact("lk1")))
+        store.recordVerification(MESSAGES, ALICE, mapOf("d1" to key(1), "d2" to key(2), "d3" to key(3)))
+        store.setContactKeyLocalState(MESSAGES, "d1", ALICE, VERIFICATION_STATE_VERIFIED)
+        store.setContactKeyLocalState(MESSAGES, "d2", ALICE, VERIFICATION_STATE_VERIFIED)
+        store.setContactKeyLocalState(MESSAGES, "d3", ALICE, VERIFICATION_STATE_VERIFIED)
+
+        // Explicitly withdraw d1 (UNVERIFIED) and d2 (VERIFICATION_FAILED); leave d3 VERIFIED.
+        assertTrue(store.setContactKeyLocalState(MESSAGES, "d1", ALICE, VERIFICATION_STATE_UNVERIFIED))
+        assertTrue(store.setContactKeyLocalState(MESSAGES, "d2", ALICE, VERIFICATION_STATE_VERIFICATION_FAILED))
+
+        // Delete and re-upload all three keys: d1 and d2 must stay UNVERIFIED, only d3 replays VERIFIED.
+        assertTrue(store.removeAccountKey(MESSAGES, "d1", ALICE))
+        assertTrue(store.removeAccountKey(MESSAGES, "d2", ALICE))
+        assertTrue(store.removeAccountKey(MESSAGES, "d3", ALICE))
+        store.upsertAccountKey(MESSAGES, "d1", ALICE, key(1), listOf(contact("lk1")))
+        store.upsertAccountKey(MESSAGES, "d2", ALICE, key(2), listOf(contact("lk1")))
+        store.upsertAccountKey(MESSAGES, "d3", ALICE, key(3), listOf(contact("lk1")))
+
+        val states = store.accountKeys(MESSAGES, listOf(ALICE)).associate { it.deviceId to it.localVerificationState }
+        assertEquals(VERIFICATION_STATE_UNVERIFIED, states["d1"])
+        assertEquals(VERIFICATION_STATE_UNVERIFIED, states["d2"])
+        assertEquals(VERIFICATION_STATE_VERIFIED, states["d3"])
+    }
+
+    @Test
+    fun atomicVerificationDoesNotResurrectClearedOwnerHistory() {
+        store.upsertAccountKey(MESSAGES, DEVICE, ALICE, key(1), listOf(contact("lk1")))
+        // Owner is cleared right before the verification transaction runs.
+        assertTrue(store.removeAllForOwner(MESSAGES))
+
+        val outcome = store.applyAccountVerification(
+            MESSAGES,
+            ALICE,
+            listOf(Triple(DEVICE, key(1), VERIFICATION_STATE_VERIFIED)),
+            recordReplay = true,
+        )
+        assertEquals(0, outcome.verified)
+        assertEquals(1, outcome.failed)
+
+        // Re-uploading the same key after reinstall must stay UNVERIFIED.
+        store.upsertAccountKey(MESSAGES, DEVICE, ALICE, key(1), listOf(contact("lk1")))
+        assertEquals(VERIFICATION_STATE_UNVERIFIED, store.accountKeys(MESSAGES).single().localVerificationState)
+    }
+
+    @Test
+    fun removeAllForOwnerWithCutoffPreservesFreshKeysAndListeners() {
+        val listeners = AccountKeyListeners(store) { time }
+
+        time = 1_000L
+        store.upsertAccountKey(MESSAGES, "old-dev", ALICE, key(1), listOf(contact("lk1")))
+        store.upsertSelfKey(MESSAGES, "old-self", BOB, key(2))
+        store.recordVerification(MESSAGES, ALICE, mapOf("old-dev" to key(1)))
+        val oldListener = RecordingListener()
+        listeners.register(MESSAGES, listOf(ALICE), oldListener)
+
+        val eventTimeMs = 2_000L
+
+        // App is reopened and uploads fresh keys + registers a fresh listener before the worker runs.
+        time = 3_000L
+        store.upsertAccountKey(MESSAGES, "new-dev", ALICE, key(9), listOf(contact("lk1")))
+        store.upsertSelfKey(MESSAGES, "new-self", BOB, key(8))
+        val newListener = RecordingListener()
+        listeners.register(MESSAGES, listOf(ALICE), newListener)
+
+        assertTrue(store.removeAllForOwner(MESSAGES, modifiedAtOrBefore = eventTimeMs))
+        listeners.removeOwner(MESSAGES, registeredAtOrBefore = eventTimeMs)
+
+        // Old keys, old self key, old verification record, and old listener are removed.
+        assertEquals(listOf("new-dev"), store.accountKeys(MESSAGES).map { it.deviceId })
+        assertEquals(listOf("new-dev"), store.contactKeys(MESSAGES).map { it.deviceId })
+        assertEquals(listOf("new-self"), store.selfKeys(MESSAGES).map { it.deviceId })
+        assertEquals(1, listeners.size)
+
+        // Re-uploading old-dev must not replay the cleared pre-event verification.
+        time = 4_000L
+        store.upsertAccountKey(MESSAGES, "old-dev", ALICE, key(1), listOf(contact("lk1")))
+        assertEquals(
+            VERIFICATION_STATE_UNVERIFIED,
+            store.accountKeys(MESSAGES).single { it.deviceId == "old-dev" }.localVerificationState,
+        )
+
+        // Fresh listener still receives updates; old listener does not.
+        val oldCount = oldListener.updates.size
+        val newCount = newListener.updates.size
+        listeners.onChanged(MESSAGES, listOf(ALICE))
+        assertEquals(oldCount, oldListener.updates.size)
+        assertEquals(newCount + 1, newListener.updates.size)
     }
 }
