@@ -456,6 +456,37 @@ class ContactKeyStoreTest {
     }
 
     @Test
+    fun cutoffCleanupPreservesPostClearExplicitVerificationAndDelayedWorkerRerun() {
+        // Pre-clear key + verification for ALICE.
+        time = 1_000L
+        store.upsertAccountKey(MESSAGES, DEVICE, ALICE, key(1), listOf(contact("lk1")))
+        store.recordVerification(MESSAGES, ALICE, mapOf(DEVICE to key(1)))
+        store.setContactKeyLocalState(MESSAGES, DEVICE, ALICE, VERIFICATION_STATE_VERIFIED)
+
+        val eventTimeMs = 2_000L
+
+        // Immediate cleanup runs on broadcast receipt.
+        time = 2_100L
+        assertTrue(store.removeAllForOwner(MESSAGES, modifiedAtOrBefore = eventTimeMs))
+
+        // User reopens app after clear, uploads fresh key for BOB (and even ALICE's new key), and verifies via direct
+        // updateE2eeContactKeyLocalVerificationState (which creates no replay record).
+        time = 3_000L
+        store.upsertAccountKey(MESSAGES, DEVICE, BOB, key(2), listOf(contact("lk2")))
+        assertTrue(store.setContactKeyLocalState(MESSAGES, DEVICE, BOB, VERIFICATION_STATE_VERIFIED))
+        store.upsertAccountKey(MESSAGES, DEVICE, ALICE, key(9), listOf(contact("lk1")))
+        assertTrue(store.setContactKeyLocalState(MESSAGES, DEVICE, ALICE, VERIFICATION_STATE_VERIFIED))
+
+        // Delayed PackageIntentOpWorker reruns cutoff cleanup with the same eventTimeMs: must preserve both!
+        time = 4_000L
+        val (changed, affected) = store.removeAllForOwnerWithAffectedAccounts(MESSAGES, modifiedAtOrBefore = eventTimeMs)
+        assertFalse(changed)
+        assertTrue(affected.isEmpty())
+        assertEquals(VERIFICATION_STATE_VERIFIED, store.accountKeys(MESSAGES, listOf(BOB)).single().localVerificationState)
+        assertEquals(VERIFICATION_STATE_VERIFIED, store.accountKeys(MESSAGES, listOf(ALICE)).single().localVerificationState)
+    }
+
+    @Test
     fun persistentTrustedReceiverRequiresExactProtectedAction() {
         assertTrue(PersistentTrustedReceiver.isPackageWipeBroadcast(Intent(Intent.ACTION_PACKAGE_DATA_CLEARED)))
         assertTrue(PersistentTrustedReceiver.isPackageWipeBroadcast(Intent(Intent.ACTION_PACKAGE_FULLY_REMOVED)))

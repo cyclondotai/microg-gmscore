@@ -273,27 +273,35 @@ internal class ContactKeyStore(private val helper: SQLiteOpenHelper, private val
             deleted += deleteVerificationsIn(db, where, args)
         } else {
             val cutoff = modifiedAtOrBefore.toString()
+
+            // Before deleting pre-cutoff verification records, downgrade any surviving post-cutoff account_keys row
+            // whose VERIFIED state could have been replayed from those exact pre-cutoff records (unless a post-cutoff
+            // verification record also covers it). Post-clear explicit local-state updates or partial scans without a
+            // matching pre-cutoff record are untouched, and delayed worker re-runs become no-ops once pre-cutoff
+            // verification records have been removed.
+            val replayedVerifiedWhere = "$OWNER = ? AND $LOCAL_STATE = ? AND $TIME_UPDATED > ? AND EXISTS (" +
+                "SELECT 1 FROM $VERIFICATIONS v JOIN $VERIFIED_KEYS vk ON vk.$VERIFICATION_ID = v.$ID " +
+                "WHERE v.$OWNER = $ACCOUNT_KEYS.$OWNER AND v.$ACCOUNT_ID = $ACCOUNT_KEYS.$ACCOUNT_ID " +
+                "AND v.$TIME_VERIFIED <= ? AND vk.$DEVICE_ID = $ACCOUNT_KEYS.$DEVICE_ID AND vk.$KEY_VALUE = $ACCOUNT_KEYS.$KEY_VALUE" +
+                ") AND NOT EXISTS (" +
+                "SELECT 1 FROM $VERIFICATIONS v JOIN $VERIFIED_KEYS vk ON vk.$VERIFICATION_ID = v.$ID " +
+                "WHERE v.$OWNER = $ACCOUNT_KEYS.$OWNER AND v.$ACCOUNT_ID = $ACCOUNT_KEYS.$ACCOUNT_ID " +
+                "AND v.$TIME_VERIFIED > ? AND vk.$DEVICE_ID = $ACCOUNT_KEYS.$DEVICE_ID AND vk.$KEY_VALUE = $ACCOUNT_KEYS.$KEY_VALUE)"
+            val replayedVerifiedArgs = arrayOf(owner, VERIFIED.toString(), cutoff, cutoff, cutoff)
+            db.query(true, ACCOUNT_KEYS, arrayOf(ACCOUNT_ID), replayedVerifiedWhere, replayedVerifiedArgs, null, null, null, null).use { c ->
+                while (c.moveToNext()) affectedAccounts += c.getString(0)
+            }
+            deleted += db.update(ACCOUNT_KEYS, ContentValues().apply {
+                put(LOCAL_STATE, UNVERIFIED)
+                put(TIME_UPDATED, clock())
+            }, replayedVerifiedWhere, replayedVerifiedArgs)
+
             deleted += deleteVerificationsIn(db, "$OWNER = ? AND $TIME_VERIFIED <= ?", arrayOf(owner, cutoff))
 
             db.query(true, ACCOUNT_KEYS, arrayOf(ACCOUNT_ID), "$OWNER = ? AND $TIME_UPDATED <= ?", arrayOf(owner, cutoff), null, null, null, null).use { c ->
                 while (c.moveToNext()) affectedAccounts += c.getString(0)
             }
             deleted += db.delete(ACCOUNT_KEYS, "$OWNER = ? AND $TIME_UPDATED <= ?", arrayOf(owner, cutoff))
-
-            // If a post-cutoff re-upload replayed pre-clear verification before cleanup ran, downgrade it back to UNVERIFIED
-            // unless a surviving post-cutoff verification record covers the exact (device_id, key_value).
-            val staleVerifiedWhere = "$OWNER = ? AND $LOCAL_STATE = ? AND NOT EXISTS (" +
-                "SELECT 1 FROM $VERIFICATIONS v JOIN $VERIFIED_KEYS vk ON vk.$VERIFICATION_ID = v.$ID " +
-                "WHERE v.$OWNER = $ACCOUNT_KEYS.$OWNER AND v.$ACCOUNT_ID = $ACCOUNT_KEYS.$ACCOUNT_ID " +
-                "AND vk.$DEVICE_ID = $ACCOUNT_KEYS.$DEVICE_ID AND vk.$KEY_VALUE = $ACCOUNT_KEYS.$KEY_VALUE)"
-            val staleVerifiedArgs = arrayOf(owner, VERIFIED.toString())
-            db.query(true, ACCOUNT_KEYS, arrayOf(ACCOUNT_ID), staleVerifiedWhere, staleVerifiedArgs, null, null, null, null).use { c ->
-                while (c.moveToNext()) affectedAccounts += c.getString(0)
-            }
-            deleted += db.update(ACCOUNT_KEYS, ContentValues().apply {
-                put(LOCAL_STATE, UNVERIFIED)
-                put(TIME_UPDATED, clock())
-            }, staleVerifiedWhere, staleVerifiedArgs)
 
             deleted += db.delete(
                 ACCOUNT_KEY_CONTACTS,
