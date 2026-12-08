@@ -15,7 +15,7 @@ import java.security.MessageDigest
 import java.util.Base64
 
 @RequiresApi(28)
-class PasswordAutofillTarget private constructor(val realm: String, val caller: ByteArray, private val packageName: String, private val certificate: ByteArray,
+class PasswordAutofillTarget private constructor(val realm: String, val caller: ByteArray, val packageName: String, private val certificate: ByteArray,
     val usernameId: AutofillId?, val passwordId: AutofillId, val username: String, val password: String, val isBrowser: Boolean) {
     fun payload(save: Boolean): ByteArray {
         val parcel = Parcel.obtain()
