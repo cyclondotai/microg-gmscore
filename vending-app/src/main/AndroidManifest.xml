@@ -299,6 +299,15 @@
                 <action android:name="com.google.android.play.core.expressintegrityservice.BIND_EXPRESS_INTEGRITY_SERVICE"/>
             </intent-filter>
         </service>
+
+        <!-- Pairip VM encryption's key import (KeyImportActiveClient) binds this by action, without a permission. -->
+        <service
+            android:name="com.google.android.finsky.securedatatransfer.AntiTamperKeyTransferService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.android.vending.securedatatransfer.IAntiTamperKeyTransferService" />
+            </intent-filter>
+        </service>
       
         <receiver
             android:name="com.google.android.finsky.accounts.impl.AccountsChangedReceiver"
