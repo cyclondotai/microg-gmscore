@@ -133,8 +133,27 @@ class VaultState(
     }
 }
 
+/** Read-only snapshot of a vault; cannot be passed to [VaultSession.save]. */
+class VaultSnapshot(private val state: VaultState) {
+    val metadata: ByteArray? get() = state.metadata
+    val records: List<ByteArray> get() = state.records
+    val mutations: List<Mutation> get() = state.mutations
+    val chromeLocalData: Map<String, ByteArray> get() = state.chromeLocalData
+    val customKey: ByteArray? get() = state.customKey
+    val pendingMetadata: ByteArray? get() = state.pendingMetadata
+    val trustedVaultKeys: List<ByteArray> get() = state.trustedVaultKeys
+    val affiliationCache: ByteArray? get() = state.affiliationCache
+    val directAffiliationProofs: ByteArray? get() = state.directAffiliationProofs
+    fun checkPendingPassphrase() = VaultRecovery.checkPendingPassphrase(state)
+    override fun toString(): String = "VaultSnapshot[redacted]"
+}
+
 interface VaultSession { fun load(): VaultState; fun save(state: VaultState) }
-interface VaultStore { fun <T> locked(action: (VaultSession) -> T): T }
+interface VaultStore {
+    fun <T> locked(action: (VaultSession) -> T): T
+    /** Read-only snapshot; implementations may read without acquiring the write lock. */
+    fun readSnapshot(): VaultSnapshot = locked { VaultSnapshot(it.load()) }
+}
 
 /** Network execution is serialized per account, with a durable launch fence before every mutation. */
 class VaultSync(private val api: PasswordApi, private val store: VaultStore, private val device: DeviceTokenProvider? = null,

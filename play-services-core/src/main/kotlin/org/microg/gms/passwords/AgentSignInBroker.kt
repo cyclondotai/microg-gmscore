@@ -42,10 +42,11 @@ internal class AgentSignInBroker(private val context: Context) {
                 if (approval != null && approval !in setOf("once", "always")) throw SecurityException()
                 val request = PasswordAgentFillRequest.from(context, extras)
                 val vault = vault(choice)
-                val before = vault.list().singleOrNull { it.id == choice.tag } ?: throw SecurityException()
-                if (!PasswordAffiliationMatcher(context, vault).canFill(before.data, request.realm)) throw SecurityException()
-                val realm = before.data.realm
-                val username = before.data.username
+                val lookup = vault.readLookupSnapshot()
+                val before = lookup.entries.singleOrNull { it.first == choice.tag }?.second ?: throw SecurityException()
+                if (!PasswordAffiliationMatcher(context, vault, lookup.snapshot).canFill(before, request.realm)) throw SecurityException()
+                val realm = before.realm
+                val username = before.username
                 claimHandle(request.handle, request.deadline)
                 PasswordAgentFillRequests.put(request)
                 try { deliver(choice, request, realm, username) }
@@ -71,33 +72,45 @@ internal class AgentSignInBroker(private val context: Context) {
     private fun candidates(target: PasswordAgentFillTarget): Bundle {
         val rows = arrayListOf<Bundle>()
         val owners: List<Account?> = listOf(null) + DeviceAccount.visible(context, accounts.getAccountsByType("com.google")).take(20)
+        val budget = NetworkBudget(elapsedRealtime = SystemClock::elapsedRealtime)
+        val links = PasswordAssetLinks(context.applicationContext)
         for (account in owners) {
             // A locked/disabled account must not prevent using a separate available vault.
             try {
                 val userId = stableId(account)
                 val vault = vault(account, userId)
                 if (!vault.enabled) continue
-                val matcher = PasswordAffiliationMatcher(context, vault)
-                for (entry in vault.list()) {
-                    if (rows.size >= 200) break
-                    if (entry.data.username.length > 1000 || !matcher.canFill(entry.data, target.realm)) continue
-                    val initial = Choice(account, userId, entry.id, "")
-                    withChoice(initial, vault, checkIncarnation = false) { current ->
-                        if (current.realm != entry.data.realm || current.username != entry.data.username ||
-                            current.blocked || current.password.isEmpty()) return@withChoice
+                val vaultKey = AgentSignInAccess.vaultKey(userId)
+                for (attempt in 0..1) {
+                    val lookup = vault.readLookupSnapshot()
+                    val matcher = PasswordAffiliationMatcher(context, vault, lookup.snapshot, budget, links)
+                    val vaultRows = arrayListOf<Bundle>()
+                    var stale = false
+                    for ((tag, data) in lookup.entries) {
+                        if (rows.size + vaultRows.size >= 200) break
+                        if (data.username.length > 1000 || data.blocked || data.password.isEmpty() ||
+                            !matcher.canFill(data, target.realm)) continue
                         requireStorageOpen()
-                        if (!target.valid(context)) throw SecurityException()
-                        val state = access.get(initial.vaultKey, entry.id)
-                        val choice = Choice(account, userId, entry.id, state.incarnation)
+                        if (stableId(account) != userId || !vault.enabled || !target.valid(context)) throw SecurityException()
+                        val state = access.getIfCurrent(vaultKey, tag) { vault.ciphertextMatches(lookup.ciphertextDigest) }
+                        if (state == null) {
+                            stale = true
+                            break
+                        }
+                        val choice = Choice(account, userId, tag, state.incarnation)
                         val ref = remember(choice)
-                        rows.add(Bundle().apply {
-                            putString("ref", ref); putString("username", current.username)
+                        vaultRows.add(Bundle().apply {
+                            putString("ref", ref); putString("username", data.username)
                             putString("account", account?.name ?: context.getString(com.google.android.gms.R.string.passwords_on_device))
                             // Wire compatibility: every saved login is Always with no device-auth prompt (CYC-3345).
                             putString("access", "always")
                             putBoolean("require_authentication", false)
                             state.lastUsed?.let { putLong("last_used", it) }
                         })
+                    }
+                    if (!stale) {
+                        rows.addAll(vaultRows)
+                        break
                     }
                 }
             } catch (_: Exception) { /* Account disabled, removed or locked while enumerating. */ }
