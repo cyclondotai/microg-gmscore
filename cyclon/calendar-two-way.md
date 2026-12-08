@@ -1,11 +1,16 @@
 # Google Calendar sync and Transfer Phone
 
-Calendar sync is on by default, download only, for every visible Google account
-that has no saved choice (CYC-2073); existing phones get the default with the
+Calendar sync is on by default, two-way, for every visible Google account that
+has no saved choice (CYC-2073); existing phones get the default with the
 update (`BOOT_COMPLETED`, `MY_PACKAGE_REPLACED`, account changes and the first sync
 of an account). The default is stored apart from the owner's choice
 (`defaultEnabled`, not `enabled`), so a saved on, off or two-way choice is never
-overridden and "no saved choice" stays distinguishable. Android's own account
+overridden and "no saved choice" stays distinguishable. Only the **Two-way** switch
+saves two-way as the owner's choice: turning sync off and on again or **Reconnect**
+keeps a default account two-way by default (so it can still hand over), and keeps a
+saved mode as it is. An account two-way only by default whose calendars an earlier
+download-only build stored read-only syncs at once with the update, so they turn
+writable without waiting for the hourly sync. Android's own account
 switch for the authority is set once, when the default is recorded; turning it
 off later is respected. An account Android marks not syncable for the authority
 (`getIsSyncable` 0, which only an explicit choice sets) gets no default, and
@@ -13,12 +18,39 @@ Cyclon's device account never gets one, whatever `debug.cyclon.show_device_accou
 says. Android's automatic switch alone is not read as an owner's off: Android
 starts it off for every authority of a new account, microG's sign-in does not turn
 it on, and our adapter's auto-initialization sets only `isSyncable` 1, so an
-off switch is what every account that never opted in looks like. Existing download-only opt-ins keep their mode. Enable
-**Two-way event sync** in Cyclon Services → Calendar sync to
-authorize `https://www.googleapis.com/auth/calendar`; download-only mode uses
-`https://www.googleapis.com/auth/calendar.readonly`. The authorization screen
-finishes before two-way background scheduling is enabled. Turning sync off keeps
-local events and saves the off choice.
+off switch is what every account that never opted in looks like. An account on
+only by default from an earlier build (whose default was download only) becomes
+two-way with the update; an owner's saved download-only choice keeps its mode.
+Two-way uses `https://www.googleapis.com/auth/calendar`; download-only mode uses
+`https://www.googleapis.com/auth/calendar.readonly`. Turning **Two-way event
+sync** on in Cyclon Services → Calendar sync finishes its authorization screen
+before two-way background scheduling is enabled. Turning sync off keeps local
+events and saves the off choice.
+
+What syncs matches Google Calendar's own adapter (`com.google.android.syncadapters.calendar`):
+each calendar's primary flag, Google colour key (the account's `Colors` table
+holds Google's calendar and event palettes) and access level (free/busy 100,
+reader 200, writer 600, owner 700), with `ownerAccount` set to the calendar's own
+id; and per event its guests and their responses (this account's own entry
+carries the calendar's `ownerAccount`, so `selfAttendeeStatus` and an RSVP another
+app writes work), tentative status, event colour, popup, e-mail and alarm
+reminders, shared/private extended properties and the Meet link. Uploads follow
+Google's rules too: a PATCH of the fields the phone changed, the phone's field
+winning over a concurrent Google edit of the same field (HTTP 412 is read again and
+re-sent), nothing held for the owner; a change Google refuses for good stops being
+a change instead of being retried for ever (a create it refuses stays as a
+local event, a 403 included; a changed occurrence of a series not yet on Google waits for it). A change in a
+calendar this account may only read (holidays, a shared or downgraded calendar) is settled the same way without
+being sent: it takes Google's copy back, except during a transfer hold. A changed occurrence an app saved with its
+own guest and property rows (Etar's "this event only") keeps its series' guests, responses and properties, changed
+only where its rows say something. An all-day event that inherits the calendar's defaults gets no reminders: they
+are timed-event defaults. A 403 for the
+account's own authorization (`insufficientPermissions`, `authError`) is no refusal of one event: it stops the sync,
+which reports `authorization`, as a 401 does. A write reply that lists only part of the guests
+(`attendeesOmitted`) is completed from Google's own copy before it is stored. A full download asks only for
+events that end after a year ago, as Google's adapter does; a single event that ended before stays on the phone, and
+so does a series whose last occurrence ended before (`LAST_DATE`), with its exceptions.
+An update to this version downloads every calendar in full once (`two-way-v3`).
 
 The default needs no screen for the OAuth token, but not for the permission:
 
@@ -41,7 +73,9 @@ A calendar new to the phone syncs events when Google marks it shown in Google
 Calendar (`selected`, not `hidden`) and the owner owns or writes it, when it is a
 holiday calendar, and always for the primary calendar. Other calendars are
 created with sync and visibility off; the owner's per-calendar choice on the
-phone then wins, as before. In download-only mode Google's version replaces a
+phone then wins, as before. Free/busy calendars get a row too, without event
+sync; one whose events Google refuses to list is skipped ("partial"), not an
+authorization failure. In download-only mode Google's version replaces a
 locally changed event (and Google's deletion removes it) instead of holding it as
 a conflict for ever; a journal from an earlier two-way run still waits.
 
@@ -59,17 +93,21 @@ aside and Google's fills the store; ours remains the fallback.
   open; Google's adapter does not run without them), and declares an enabled
   `android.content.SyncAdapter` service whose meta-data names account type
   `com.google` and authority `com.android.calendar`.
-- **Not while any account syncs two-way** (rule 1): the slot is per account type
-  and authority, so it is all accounts or none. If any Google account has
-  two-way on, ours keeps the slot for every account and Calendar sync says why
-  ("Two-way sync is on for …, so the Google Calendar app's sync is not used").
+- **Not while any account has two-way chosen** (rule 1): the slot is per account
+  type and authority, so it is all accounts or none. If any Google account has
+  two-way saved as the owner's choice, ours keeps the slot for every account and
+  Calendar sync says why ("Two-way sync was chosen for …"). Two-way only by
+  default keeps ours just while our calendars still hold rows that never reached
+  Google; once they are uploaded, Google's adapter (two-way itself) takes over.
   A transfer upload hold keeps ours the same way, because Google's adapter has no
   hold and would upload what Switch copies at once. An account whose sync is off
   but still marked two-way or held keeps ours the same way while our calendars
   hold unsent or conflicting rows for it (turning sync off keeps local events,
   and the hand-over would remove them). Otherwise there is no check of unsent
-  rows at hand-over time: only download-only accounts are ever handed over, and
-  in download only a local edit is not an upload (Google's copy wins).
+  rows at hand-over time: in download only a local edit is not an upload
+  (Google's copy wins). An event Google refused to create (marked
+  `SYNC_DATA5=cyclon-calendar-failed-create`) is the event's only copy, so it keeps
+  ours in download only too, until the owner deletes it or edits it in two-way.
 - **Order of a hand-over** (rules 2 and 7):
   1. The hourly check is scheduled (WorkManager, unique, kept), so a process
      death later in the hand-over still leaves something that decides again.
@@ -100,9 +138,11 @@ aside and Google's fills the store; ours remains the fallback.
   calendar permission, it takes the slot back like a hand-back (rule 2's undo,
   with a rebuild, since Google's adapter may have held the slot meanwhile).
 
-  If the removal leaves a row with our marker, ours undoes: it enables its
-  component again, registers its periodic syncs again, keeps the slot, and
-  Calendar sync says so. Ours never steps aside while rows with our marker
+  If the removal leaves a row with our marker, ours undoes like a hand-back: it
+  enables its component again, registers its periodic syncs again, rebuilds and
+  requests a sync (a calendar that already left downloads again at once), keeps
+  the slot, and Calendar sync says so. A sync of ours does not try the hand-over
+  again within the hour. Ours never steps aside while rows with our marker
   remain. Without calendar permission ours cannot remove them: it then does not
   try at all while it may hold rows (it created a calendar since its rows last
   left; a phone from before this change counts if any account ever synced), and
@@ -145,13 +185,17 @@ aside and Google's fills the store; ours remains the fallback.
   every account is marked for a rebuild.
 - **Hand-back cleanup** (rule 4) runs inside the account's first sync. Once the
   calendar list has been fetched from Google and before any calendar syncs, ours
-  drops its checkpoints and finds the calendars of the account without our
+  drops its checkpoints and Google's adapter's sync state once per hand-back (a
+  retry for one failing calendar does not download the others in full again)
+  and finds the calendars of the account without our
   marker that match a calendar in that list: its `CAL_SYNC1` (where Google's
   adapter puts the Google calendar id; seen on a Pixel 7a) or `_SYNC_ID` equals a
   listed id, or, when the list has a primary calendar, equals the account name.
   A row of this Google account carrying Google's own calendar id is that
-  adapter's copy by definition, so no further test is applied. A calendar that
-  matches nothing (another app's under the same account) is left untouched. A
+  adapter's copy by definition, so no further test is applied. A copy whose
+  `CAL_SYNC1` is a Google calendar id (an address) that the list no longer has
+  is cleaned in the same way at once, since no download is coming for it. Any
+  other calendar (another app's under the same account) is left untouched. A
   matched copy is cleaned only after ours has stored that calendar's download in
   the same run (`CalendarStore.calendarSynced`), so no event is missing in
   between; for that short time the calendar shows twice. If a calendar's
@@ -162,8 +206,9 @@ aside and Google's fills the store; ours remains the fallback.
   condition when it runs: an event only while `DIRTY=0`; a recurring master (or
   any row an exception points at) only in the batch that asserts no row with
   `ORIGINAL_ID` / `ORIGINAL_SYNC_ID` pointing at it is dirty; a calendar only in
-  the batch that asserts no event is left in it. An absent local row is still
-  never a server delete.
+  the batch that asserts no event is left in it. An event the download could not
+  read (and the series it belongs to) stays in the copy, which then stays too:
+  ours has no copy of it. An absent local row is still never a server delete.
 - **Edits Google's adapter had not uploaded** stay on the phone after a hand-back,
   in Google's old calendar next to our fresh copy. Ours does not upload them.
   Calendar sync counts them ("N changes made while the Google Calendar app was

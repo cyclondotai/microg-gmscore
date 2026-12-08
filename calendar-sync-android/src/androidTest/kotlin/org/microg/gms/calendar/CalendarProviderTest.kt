@@ -9,12 +9,15 @@ import android.content.Intent
 import android.os.Build
 import android.provider.BaseColumns
 import android.provider.CalendarContract
+import android.provider.CalendarContract.Attendees
 import android.provider.CalendarContract.Calendars
 import android.provider.CalendarContract.Events
+import android.provider.CalendarContract.ExtendedProperties
 import android.provider.CalendarContract.Instances
 import android.provider.CalendarContract.Reminders
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.*
 import org.junit.Assert.*
@@ -31,10 +34,12 @@ class CalendarProviderTest {
     // Primary: shown and syncing on first creation whatever its access role (CYC-2073 defaults).
     private val calendar = RemoteCalendar("fixture", "Cyclon calendar fixture", "UTC", "#64748b", listOf(10), primary = true)
     @Before fun setup() {
-        check(Build.HARDWARE in listOf("ranchu", "goldfish") && context.packageName == "org.microg.gms.calendar.sync.android.test")
+        val allowed = Build.HARDWARE in listOf("ranchu", "goldfish") ||
+            Build.TYPE == "userdebug" && InstrumentationRegistry.getArguments().getString("allowDevPhone") == "true"
+        check(allowed && context.packageName == "org.microg.gms.calendar.sync.android.test")
         account = Account("fixture-" + UUID.randomUUID(), "org.microg.gms.calendar.fixture")
         assertTrue(AccountManager.get(context).addAccountExplicitly(account, null, null))
-        prefs = CalendarSyncPreferences(context, account); prefs.configure(true)
+        prefs = CalendarSyncPreferences(context, account); prefs.configure(true, twoWay = false)
     }
     @After fun cleanup() {
         if (!::account.isInitialized) return
@@ -78,9 +83,10 @@ class CalendarProviderTest {
         })))
     private fun count(uri: android.net.Uri, selection: String, vararg args: String) =
         resolver.query(uri, arrayOf(BaseColumns._ID), selection, arrayOf(*args), null)!!.use { it.count }
-    // CYC-2073 hand-over: on the real provider, removing our calendars as the sync adapter leaves no DELETED=1 row (a dirty and a
-    // locally deleted event included), and touches neither a LOCAL calendar nor another account.
+    // CYC-2073 hand-over: on the real provider in download-only mode, removing our calendars as the sync adapter leaves
+    // no DELETED=1 row (a dirty and a locally deleted event included), and touches neither a LOCAL calendar nor another account.
     @Test fun handOverRemovalLeavesNoDeletedRowsAndTouchesNothingElse() {
+        prefs.configure(true, false)
         store { assertTrue(it.event(calendar, event())); assertTrue(it.event(calendar, event("edited"))); assertTrue(it.event(calendar, event("gone"))) }
         val (clean, edited, gone) = ids()
         resolver.update(ContentUris.withAppendedId(Events.CONTENT_URI, edited), ContentValues().apply { put(Events.TITLE, "Local edit") }, null, null)
@@ -243,11 +249,12 @@ class CalendarProviderTest {
     }
     @Test fun dirtyRowsSurviveUpdatesAndRemoteDeletion() {
         prefs.configure(true, twoWay = true) // download only lets Google's copy win since CYC-2073
-        store { it.event(calendar, event()) }
+        val writable = writableCalendar()
+        store { it.calendar(writable); it.event(writable, event()) }
         val id = ids().single()
-        resolver.update(ContentUris.withAppendedId(Events.CONTENT_URI,id), ContentValues().apply { put(Events.TITLE,"Local edit") }, null,null)
-        store { assertFalse(it.event(calendar,event())); assertEquals(1,it.reconcile(calendar,emptySet())) }
-        assertEquals(listOf(id),ids())
+        resolver.update(ContentUris.withAppendedId(Events.CONTENT_URI, id), ContentValues().apply { put(Events.TITLE, "Local edit") }, null, null)
+        store { assertFalse(it.event(writable, event())); assertEquals(1, it.reconcile(writable, emptySet())) }
+        assertEquals(listOf(id), ids())
     }
     @Test fun identicalRemoteIdsInAnotherAccountAreIsolated() {
         val other = Account("fixture-" + UUID.randomUUID(),account.type)
@@ -347,8 +354,7 @@ class CalendarProviderTest {
         prefs.beginMigration()
         store { assertFalse(it.uploadAllowed(writable)) }
         prefs.ownerResumeUploads()
-        val uri = Calendars.CONTENT_URI.buildUpon().appendQueryParameter(CalendarContract.CALLER_IS_SYNCADAPTER, "true").build()
-        resolver.update(uri, ContentValues().apply { put(Calendars.SYNC_EVENTS, 0) }, "${Calendars._ID}=?", arrayOf(fixtureCalendarId().toString()))
+        resolver.update(asAdapter(Calendars.CONTENT_URI, account), ContentValues().apply { put(Calendars.SYNC_EVENTS, 0) }, "${Calendars._ID}=?", arrayOf(fixtureCalendarId().toString()))
         store { assertFalse(it.uploadAllowed(writable)); assertTrue(it.localEvents(writable).isEmpty()) }
     }
     @Test fun journaledCreateIdentitySurvivesRestartAndDefinitiveRejectionAllowsCorrection() {
@@ -486,16 +492,21 @@ class CalendarProviderTest {
             ContentValues().apply {
                 putNull(Events.SYNC_DATA3); putNull(Events.SYNC_DATA6); putNull(Events.EVENT_END_TIMEZONE)
                 put(Events.ACCESS_LEVEL, Events.ACCESS_DEFAULT); put(Events.AVAILABILITY, Events.AVAILABILITY_BUSY)
+                // v1 named no organizer: CalendarProvider2 filled in the account.
+                put(Events.ORGANIZER, account.name)
             }, "${Events._ID}=?", arrayOf(id.toString()))
         resolver.update(ContentUris.withAppendedId(Events.CONTENT_URI, id), ContentValues().apply { put(Events.TITLE, "Phone title") }, null, null)
     }
     @Test fun firstTwoWaySyncReplacesLegacyCheckpointWithOneFullSnapshot() {
         store { it.event(calendar, event()); it.checkpoint(calendar.id, "v1-checkpoint") }
+        // Simulate an earlier store version (CAL_SYNC5 != two-way-v3) whose checkpoint is dropped once on upgrade.
+        resolver.update(asAdapter(Calendars.CONTENT_URI, account), ContentValues().apply { put(Calendars.CAL_SYNC5, "two-way-v1") },
+            "${Calendars._ID}=?", arrayOf(fixtureCalendarId().toString()))
         prefs.configure(true, twoWay = true)
         store {
             assertNull(it.checkpoint(calendar.id))
-            it.checkpoint(calendar.id, "v2-checkpoint")
-            assertEquals("v2-checkpoint", it.checkpoint(calendar.id))
+            it.checkpoint(calendar.id, "v3-checkpoint")
+            assertEquals("v3-checkpoint", it.checkpoint(calendar.id))
         }
     }
     @Test fun legacyHydrationDoesNotInterpretOldPrivacyAndEndZoneDefaultsAsOwnerChanges() {
@@ -515,7 +526,8 @@ class CalendarProviderTest {
             assertFalse(hydrated.unsupported)
         }
     }
-    @Test fun legacyInheritedReminderMismatchHoldsForExplicitOwnerChoice() {
+    // Held once, then settled with the phone's reminders without asking the owner (local wins, as Google's adapter).
+    @Test fun legacyInheritedReminderMismatchIsHeldThenSettledWithThePhonesReminders() {
         prefs.configure(true, twoWay = true)
         val writable = writableCalendar()
         val remote = event().copy(etag = "unchanged-etag", useDefaultReminders = true, reminders = listOf(10))
@@ -526,10 +538,76 @@ class CalendarProviderTest {
             val hydrated = it.hydrate(writable, legacy, remote.copy(reminders = listOf(30)))
             assertEquals(listOf(10), hydrated.event.reminders); assertEquals(listOf(30), hydrated.base!!.reminders)
             assertEquals("conflict", hydrated.pending!!.getString("kind")); assertEquals("legacy-reminders", hydrated.pending!!.getString("reason"))
-            assertEquals(CalendarConflictChoice.HOLD, it.conflictChoice(writable, hydrated))
-            prefs.resolveConflicts(true)
             assertEquals(CalendarConflictChoice.LOCAL, it.conflictChoice(writable, hydrated))
         }
     }
 
+    // Real CalendarProvider2 verification of attendees (joined _id item-URI assertions & no SELF_ATTENDEE_STATUS writes),
+    // Colors seeding, popup/email/alarm reminders, Etar unprefixed URL extended properties, and LAST_DATE window reconcile.
+    @Test fun realProviderAttendeesColorsExtendedPropertiesAndWindowReconcile() {
+        prefs.configure(true, twoWay = true)
+        val writable = writableCalendar()
+        val guestless = event("guestless")
+        val inviteJson = JSONObject("""{"id":"invite","etag":"e1","summary":"Team sync","colorId":"7","status":"tentative",
+            "start":{"dateTime":"2026-10-26T16:00:00Z","timeZone":"UTC"},
+            "end":{"dateTime":"2026-10-26T17:00:00Z","timeZone":"UTC"},
+            "attendees":[{"email":"fixture","self":true,"responseStatus":"accepted"},{"email":"bob@example.invalid","responseStatus":"needsAction","optional":true}],
+            "reminders":{"useDefault":false,"overrides":[{"method":"popup","minutes":10},{"method":"email","minutes":30}]},
+            "extendedProperties":{"shared":{"team":"blue"},"private":{"note":"keep","alarmReminder-0":"15"}},
+            "hangoutLink":"https://meet.google.com/abc-defg-hij"}""")
+        val invite = GoogleCalendarApi.parseEvent(inviteJson, writable)
+        store {
+            it.calendar(writable)
+            assertTrue(it.event(writable, guestless))
+            assertTrue(it.event(writable, invite))
+        }
+        val guestlessId = resolver.query(Events.CONTENT_URI, arrayOf(Events._ID), "${Events._SYNC_ID}=? AND ${Events.CALENDAR_ID}=?",
+            arrayOf("guestless", fixtureCalendarId().toString()), null)!!.use { assertTrue(it.moveToFirst()); it.getLong(0) }
+        val inviteId = resolver.query(Events.CONTENT_URI, arrayOf(Events._ID), "${Events._SYNC_ID}=? AND ${Events.CALENDAR_ID}=?",
+            arrayOf("invite", fixtureCalendarId().toString()), null)!!.use { assertTrue(it.moveToFirst()); it.getLong(0) }
+        // Guestless insert must not auto-insert a phantom self-attendee row; invite insert must have exactly 2 attendee rows.
+        assertEquals(0, count(Attendees.CONTENT_URI, "${Attendees.EVENT_ID}=?", guestlessId.toString()))
+        assertEquals(2, count(Attendees.CONTENT_URI, "${Attendees.EVENT_ID}=?", inviteId.toString()))
+        resolver.query(Events.CONTENT_URI, arrayOf(Events.SELF_ATTENDEE_STATUS, Events.EVENT_COLOR_KEY), "${Events._ID}=?",
+            arrayOf(inviteId.toString()), null)!!.use {
+            assertTrue(it.moveToFirst())
+            assertEquals(Attendees.ATTENDEE_STATUS_ACCEPTED, it.getInt(0))
+            assertEquals("7", it.getString(1))
+        }
+        // Second download update over existing row with attendees (tests joined Attendees item-URI assertions & no SELF_ATTENDEE_STATUS update).
+        val inviteV2 = GoogleCalendarApi.parseEvent(JSONObject(inviteJson.toString()).put("etag", "e2").put("summary", "Team sync v2"), writable)
+        store { assertTrue(it.event(writable, inviteV2)) }
+        assertEquals(2, count(Attendees.CONTENT_URI, "${Attendees.EVENT_ID}=?", inviteId.toString()))
+        // Etar unprefixed URL + reserved local property + local title edit -> begin() + acknowledge() against real CalendarProvider2.
+        val urlKey = "vnd.android.cursor.item/vnd.ical4android.url"
+        resolver.insert(asAdapter(ExtendedProperties.CONTENT_URI, account), ContentValues().apply {
+            put(ExtendedProperties.EVENT_ID, inviteId); put(ExtendedProperties.NAME, urlKey); put(ExtendedProperties.VALUE, "https://example.invalid/doc")
+        })
+        resolver.insert(asAdapter(ExtendedProperties.CONTENT_URI, account), ContentValues().apply {
+            put(ExtendedProperties.EVENT_ID, inviteId); put(ExtendedProperties.NAME, "conferenceData"); put(ExtendedProperties.VALUE, "{\"local\":true}")
+        })
+        resolver.update(ContentUris.withAppendedId(Events.CONTENT_URI, inviteId), ContentValues().apply { put(Events.TITLE, "Team sync v3") }, null, null)
+        store {
+            val local = it.localEvents(writable).single { row -> row.id == inviteId }
+            assertEquals("https://example.invalid/doc", local.event.privateProperties[urlKey])
+            val pending = JSONObject().put("kind", "update").put("id", "invite").put("etag", "e2").put("sequence", 0)
+                .put("fingerprint", local.fingerprint).put("creationId", "").put("payload", JSONObject().put("summary", "Team sync v3"))
+            val journaled = it.begin(writable, local, pending)
+            val inviteV3 = inviteV2.copy(etag = "e3", title = "Team sync v3",
+                privateProperties = inviteV2.privateProperties + (urlKey to "https://example.invalid/doc"))
+            assertTrue(it.acknowledge(writable, journaled, inviteV3))
+        }
+        assertEquals(1, count(ExtendedProperties.CONTENT_URI, "${ExtendedProperties.EVENT_ID}=? AND ${ExtendedProperties.NAME}=?", inviteId.toString(), "private:$urlKey"))
+        assertEquals(1, count(ExtendedProperties.CONTENT_URI, "${ExtendedProperties.EVENT_ID}=? AND ${ExtendedProperties.NAME}=?", inviteId.toString(), "conferenceData"))
+        // Ended >1y recurring series (LAST_DATE < timeMin) survives window reconcile; recent absent event is pruned.
+        val oldSeries = GoogleCalendarApi.parseEvent(JSONObject("""{"id":"old-series","etag":"o1","summary":"Old standup",
+            "start":{"date":"2024-01-01"},"end":{"date":"2024-01-02"},"recurrence":["RRULE:FREQ=DAILY;COUNT=3"]}"""), writable)
+        store {
+            assertTrue(it.event(writable, oldSeries))
+            val timeMin = 1_760_000_000_000L // Oct 2025: after old-series (Jan 2024), before guestless/invite (Oct 2026)
+            assertEquals(0, it.reconcile(writable, setOf("invite"), timeMin))
+        }
+        assertEquals(1, count(Events.CONTENT_URI, "${Events.CALENDAR_ID}=? AND ${Events._SYNC_ID}=?", fixtureCalendarId().toString(), "old-series"))
+        assertEquals(0, count(Events.CONTENT_URI, "${Events.CALENDAR_ID}=? AND ${Events._SYNC_ID}=?", fixtureCalendarId().toString(), "guestless"))
+    }
 }
