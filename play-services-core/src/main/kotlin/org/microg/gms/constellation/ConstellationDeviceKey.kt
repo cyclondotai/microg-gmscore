@@ -22,6 +22,7 @@ private const val TAG = "ConstellationKey"
 private const val PREFS_NAME = "constellation_device_key"
 private const val KEY_PRIVATE = "private_key"
 private const val KEY_PUBLIC = "public_key"
+private const val KEY_PUBLIC_KEY_ACKED = "is_public_key_acked"
 
 /** A signature and the time it covers. */
 internal class ClientSignature(val signature: ByteArray, val timeMillis: Long) {
@@ -31,11 +32,40 @@ internal class ClientSignature(val signature: ByteArray, val timeMillis: Long) {
 
 /**
  * Constellation's device key: a P-256 key pair whose public half Play services sends to the verification backend
- * (ClientInfo.public_key in Sync) and whose signatures prove later requests come from the same instance.
+ * (ClientInfo.public_key in Sync) and whose signatures prove later requests come from the same instance. The backend
+ * accepts signatures (ClientAuth, and the GetVerifiedPhoneNumbers read) only after it acknowledged the public half in
+ * a Sync or Proceed answer ([isPublicKeyAcked]).
  */
 internal class ConstellationDeviceKey(private val prefs: SharedPreferences, private val now: () -> Long = System::currentTimeMillis) {
 
-    val keyPair: KeyPair by lazy { load() ?: generate() }
+    @Volatile
+    private var current: KeyPair? = null
+
+    val keyPair: KeyPair
+        get() = current ?: synchronized(this) { current ?: (load() ?: generate()).also { current = it } }
+
+    /** Whether the verification backend acknowledged the current public key. */
+    val isPublicKeyAcked: Boolean get() = prefs.getBoolean(KEY_PUBLIC_KEY_ACKED, false)
+
+    /** Records the ack for the current key; a key that is generated later starts unacknowledged again. */
+    fun markPublicKeyAcked() = synchronized(this) {
+        keyPair
+        prefs.edit().putBoolean(KEY_PUBLIC_KEY_ACKED, true).apply()
+    }
+
+    /** Clears the ack flag so the next Sync registers the public key without ClientAuth (e.g. after an IID reset). */
+    fun clearAck() = synchronized(this) {
+        prefs.edit().putBoolean(KEY_PUBLIC_KEY_ACKED, false).apply()
+    }
+
+    /**
+     * Replaces the key pair, as Play services does when Sync is rejected as unauthenticated without a clock-skew
+     * detail: the next Sync registers the new public half.
+     */
+    fun reset() = synchronized(this) {
+        Log.i(TAG, "Making a new device key")
+        current = generate()
+    }
 
     /** The X.509 encoding of the public key. */
     val publicKey: ByteArray get() = keyPair.public.encoded
@@ -69,6 +99,8 @@ internal class ConstellationDeviceKey(private val prefs: SharedPreferences, priv
         prefs.edit()
             .putString(KEY_PRIVATE, Base64.encodeToString(generated.private.encoded, Base64.NO_WRAP))
             .putString(KEY_PUBLIC, Base64.encodeToString(generated.public.encoded, Base64.NO_WRAP))
+            // A new key is unknown to the backend until a Sync answer acknowledges it.
+            .putBoolean(KEY_PUBLIC_KEY_ACKED, false)
             .commit()
         return generated
     }

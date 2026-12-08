@@ -46,6 +46,13 @@ internal const val EXTRA_VERIFICATION_MODE = "verification_mode"
 internal const val EXTRA_POLICY_ID = "policy_id"
 internal const val EXTRA_ID_TOKEN = "id_token"
 internal const val EXTRA_RCS_STATE = "rcs_state"
+internal const val EXTRA_SIM_SLOT_INDEX = "sim_slot_index"
+internal const val EXTRA_VERIFICATION_METHOD = "verification_method"
+
+/** Play services' names of PhoneNumberVerification method codes, as the first API's `verification_method` extra. */
+private val VERIFICATION_METHOD_NAMES = mapOf(
+    1 to "MO_SMS", 2 to "MT_SMS", 3 to "CARRIER_ID", 5 to "IMSI_LOOKUP", 7 to "REGISTERED_SMS", 8 to "FLASH_CALL", 9 to "TS43"
+)
 
 /** How a verification request is answered. */
 internal enum class VerifyRoute {
@@ -78,15 +85,27 @@ internal fun selectionsFromBundle(extras: Bundle?): List<Int> {
 /** The value of the `rcs_state` extra: the wire value, or -1 for one this client does not know. */
 internal fun rcsStateValue(state: RcsState?): Int = state?.value ?: -1
 
-/** A number the server returned, as stored and handed to callers. */
-internal data class VerifiedNumber(val phoneNumber: String, val verificationTimeMillis: Long, val idToken: String?, val rcsState: Int) {
+/**
+ * A number the server returned, as stored and handed to callers. [method] (a PhoneNumberVerification method code) and
+ * [slotIndex] are known when this phone verified the number itself (Sync/Proceed), not for a read.
+ */
+internal data class VerifiedNumber(
+    val phoneNumber: String,
+    val verificationTimeMillis: Long,
+    val idToken: String?,
+    val rcsState: Int,
+    val method: Int = PhoneNumberVerification.METHOD_UNKNOWN,
+    val slotIndex: Int = -1,
+) {
     fun toPhoneNumberInfo(): PhoneNumberInfo = PhoneNumberInfo(phoneNumber, verificationTimeMillis, Bundle().apply {
         if (!idToken.isNullOrEmpty()) putString(EXTRA_ID_TOKEN, idToken)
         putInt(EXTRA_RCS_STATE, rcsState)
+        if (slotIndex >= 0) putString(EXTRA_SIM_SLOT_INDEX, slotIndex.toString())
+        VERIFICATION_METHOD_NAMES[method]?.let { putString(EXTRA_VERIFICATION_METHOD, it) }
     })
 
     fun toPhoneNumberVerification(): PhoneNumberVerification = PhoneNumberVerification(
-        phoneNumber, verificationTimeMillis, PhoneNumberVerification.METHOD_UNKNOWN, -1, idToken?.takeIf { it.isNotEmpty() },
+        phoneNumber, verificationTimeMillis, method, slotIndex, idToken?.takeIf { it.isNotEmpty() },
         Bundle().apply { putInt(EXTRA_RCS_STATE, rcsState) }, PhoneNumberVerification.STATUS_VERIFIED, -1
     )
 
@@ -135,7 +154,12 @@ internal fun getVerifiedPhoneNumbersRequest(
     }.build())
     .build()
 
-/** Reads from phonedeviceverification-pa.googleapis.com, authenticated by Play services' token for [ConstellationProjects.READ_ONLY]. */
+/**
+ * Reads from phonedeviceverification-pa.googleapis.com, authenticated by Play services' token for
+ * [ConstellationProjects.READ_ONLY] and a device-key signature. The server checks the signature against the public key
+ * a Sync registered for the same Instance ID, so the read only succeeds after this instance's first Sync
+ * ([ConstellationVerifier]).
+ */
 internal class GrpcVerifiedNumbersReader(private val context: Context) : VerifiedNumbersReader {
     override suspend fun read(request: ReadRequest): List<VerifiedNumber> {
         val token = ConstellationIidTokens.get(context).token(ConstellationProjects.READ_ONLY).token
