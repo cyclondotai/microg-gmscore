@@ -41,6 +41,7 @@ internal object KeyVerifierText {
     const val SCAN_PARTIAL = "Some of your contact's keys match, others don't. Ask your contact to show their code again once their apps are up to date."
     const val SCAN_FAILED = "The keys don't match. Your contact may have a new phone or app; check with them in person before you trust this conversation."
     const val SCAN_NO_MATCHING_KEYS = "This code has no keys for this contact. Make sure you scan the right person's code."
+    fun scanProgress(scanned: Int, total: Int) = "Scanned code $scanned of $total. Scan the remaining codes to finish."
 
     const val COMPARE_TITLE = "Or compare digits"
     const val COMPARE_HINT = "Your contact opens the same screen for you. If both phones show the same digits, the keys match."

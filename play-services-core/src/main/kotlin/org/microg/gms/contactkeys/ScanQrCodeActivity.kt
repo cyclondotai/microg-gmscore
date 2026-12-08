@@ -39,9 +39,18 @@ class ScanQrCodeActivity : ComponentActivity() {
     private lateinit var status: TextView
     private lateinit var comparisons: LinearLayout
     private var scanner: QrScanner? = null
-    private val scans = mutableListOf<ScannedAccount>()
+    private var sequencePageCount = 0
+    private val sequencePages = linkedMapOf<Int, List<ScannedAccount>>()
     private var lastText: String? = null
     private var busy = false
+    private val keyObserver: (String, Collection<String>) -> Unit = { _, _ ->
+        runOnUiThread {
+            if (!isDestroyed && !busy) {
+                lastText = null
+                loadComparisons()
+            }
+        }
+    }
 
     private val cameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) startScanner() else showCameraUnavailable(KeyVerifierText.SCAN_NO_PERMISSION, canAsk = true)
@@ -91,6 +100,16 @@ class ScanQrCodeActivity : ComponentActivity() {
         loadComparisons()
     }
 
+    override fun onStart() {
+        super.onStart()
+        environment.listeners.addLocalObserver(keyObserver)
+    }
+
+    override fun onStop() {
+        environment.listeners.removeLocalObserver(keyObserver)
+        super.onStop()
+    }
+
     private fun startScanner() {
         if (scanner != null) return
         cameraUnavailable.visibility = View.GONE
@@ -100,7 +119,16 @@ class ScanQrCodeActivity : ComponentActivity() {
         scanner = created
         scannerFrame.addView(created.view, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         scannerFrame.visibility = View.VISIBLE
-        created.start(::onScannedText)
+        created.start(::onScannedText) { error ->
+            Log.w(TAG, "Camera scanner initialization failed", error)
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                scannerFrame.removeAllViews()
+                scannerFrame.visibility = View.GONE
+                scanner = null
+                showCameraUnavailable(KeyVerifierText.SCAN_NO_CAMERA, canAsk = false)
+            }
+        }
     }
 
     private fun showCameraUnavailable(message: String, canAsk: Boolean) {
@@ -114,23 +142,28 @@ class ScanQrCodeActivity : ComponentActivity() {
         if (busy || isFinishing || text == lastText) return
         lastText = text
         val decoded = try {
-            ContactKeyQrCodec.decode(text)
+            ContactKeyQrCodec.decodePage(text)
         } catch (e: ContactKeyQrCodec.InvalidCode) {
             Log.d(TAG, "Not a verification code: ${e.message}")
             return showStatus(KeyVerifierText.SCAN_INVALID)
         }
         busy = true
         showStatus(KeyVerifierText.SCAN_CHECKING)
-        // Earlier codes count only for the accounts this code lists (their other pages), so the result is this code's.
-        val accounts = decoded.mapTo(HashSet()) { it.packageName to it.accountId }
-        val all = decoded + scans.filter { (it.packageName to it.accountId) in accounts }
+        // Fresh single-page codes or a changed sequence count reset prior pages so stale evidence is never reused.
+        val nextPages = if (decoded.pageCount <= 1 || decoded.pageCount != sequencePageCount || decoded.page in sequencePages) {
+            linkedMapOf(decoded.page to decoded.accounts)
+        } else {
+            LinkedHashMap(sequencePages).apply { put(decoded.page, decoded.accounts) }
+        }
+        val completeSequence = decoded.pageCount <= 1 || nextPages.size >= decoded.pageCount
+        val all = nextPages.values.flatten()
         val forTarget = target
         environment.background.execute {
-            val result = runCatching { environment.verifier.verify(all, forTarget) }
+            val result = runCatching { environment.verifier.verify(all, forTarget, failUnlisted = completeSequence) }
             runOnUiThread {
                 busy = false
                 if (isDestroyed) return@runOnUiThread
-                result.onSuccess { onVerified(decoded, it) }.onFailure {
+                result.onSuccess { onVerified(decoded, nextPages, completeSequence, it) }.onFailure {
                     Log.w(TAG, "Verification failed", it)
                     lastText = null
                     showStatus(KeyVerifierText.SCAN_ERROR)
@@ -139,8 +172,20 @@ class ScanQrCodeActivity : ComponentActivity() {
         }
     }
 
-    private fun onVerified(decoded: List<ScannedAccount>, result: VerificationResult) {
-        scans += decoded
+    private fun onVerified(
+        decoded: ContactKeyQrCodec.DecodedQrPage,
+        pages: Map<Int, List<ScannedAccount>>,
+        completeSequence: Boolean,
+        result: VerificationResult,
+    ) {
+        if (completeSequence) {
+            sequencePageCount = 0
+            sequencePages.clear()
+        } else {
+            sequencePageCount = decoded.pageCount
+            sequencePages.clear()
+            sequencePages.putAll(pages)
+        }
         // A screen opened for nobody stays with the contact the first matching code was for.
         if (target == VerificationTarget.Unknown && result.target != null && result.accounts.isNotEmpty()) {
             target = result.target
@@ -148,7 +193,11 @@ class ScanQrCodeActivity : ComponentActivity() {
         } else if (result.accounts.isNotEmpty()) {
             loadComparisons()
         }
-        showStatus(describe(result.outcome))
+        if (!completeSequence && result.outcome != Outcome.NO_MATCHING_KEYS) {
+            showStatus(KeyVerifierText.scanProgress(pages.size, decoded.pageCount))
+        } else {
+            showStatus(describe(result.outcome))
+        }
     }
 
     private fun showStatus(message: String) {

@@ -138,10 +138,58 @@ class ScanQrCodeActivityTest {
         val activity = launch().get()
         val scanner = environment.scanners.single()
         scanner.sees(pages[0].text)
-        assertEquals(KeyVerifierText.SCAN_PARTIAL, activity.status())
+        assertEquals(KeyVerifierText.scanProgress(1, 2), activity.status())
+        assertEquals(VERIFICATION_STATE_VERIFIED, state("d1"))
+        assertEquals("page 2 keys must not be prematurely marked FAILED", VERIFICATION_STATE_UNVERIFIED, state("d11"))
         scanner.sees(pages[1].text)
         assertEquals(KeyVerifierText.SCAN_VERIFIED, activity.status())
         theirs.forEach { assertEquals(VERIFICATION_STATE_VERIFIED, state(it.deviceId)) }
+    }
+
+    @Test
+    fun freshSinglePageScanDoesNotReuseStaleEvidence() {
+        storeBob("d1", key(1))
+        storeBob("d2", key(2))
+        val activity = launch().get()
+        val scanner = environment.scanners.single()
+        // First scan verifies both keys.
+        scanner.sees(codeText(theirKey("d1", BOB, key(1)), theirKey("d2", BOB, key(2))))
+        assertEquals(KeyVerifierText.SCAN_VERIFIED, activity.status())
+        // Fresh single-page scan only lists d1: d2 must fail, not inherit stale verification from the prior scan.
+        scanner.sees(codeText(theirKey("d1", BOB, key(1))))
+        assertEquals(KeyVerifierText.SCAN_PARTIAL, activity.status())
+        assertEquals(VERIFICATION_STATE_VERIFIED, state("d1"))
+        assertEquals(VERIFICATION_STATE_VERIFICATION_FAILED, state("d2"))
+    }
+
+    @Test
+    fun refreshedKeysUpdateComparisonsAndAllowRescanningSameCode() {
+        store.upsertSelfKey(MESSAGES, DEVICE, ALICE, key(10))
+        val activity = launch().get()
+        val scanner = environment.scanners.single()
+        val code = codeText(theirKey(DEVICE, BOB, key(20)))
+        // Before keys arrive: no keys to compare and scan has no matching keys.
+        scanner.sees(code)
+        assertEquals(KeyVerifierText.SCAN_NO_MATCHING_KEYS, activity.status())
+        // App refreshes keys asynchronously in response to ACTION_LAUNCH.
+        storeBob(DEVICE, key(20))
+        environment.listeners.onChanged(MESSAGES, listOf(BOB))
+        shadowOf(Looper.getMainLooper()).idle()
+        val expected = ContactKeyNumbers.compute(listOf(ComparedKey(MESSAGES, DEVICE, ALICE, key(10))), listOf(ComparedKey(MESSAGES, DEVICE, BOB, key(20))))!!
+        assertEquals(ContactKeyNumbers.format(expected), activity.viewWithTag<TextView>("${KeyVerifierTags.CODE}:0").text.toString())
+        // Same QR can now be re-evaluated and verifies the newly arrived key.
+        scanner.sees(code)
+        assertEquals(KeyVerifierText.SCAN_VERIFIED, activity.status())
+        assertEquals(VERIFICATION_STATE_VERIFIED, state(DEVICE))
+    }
+
+    @Test
+    fun cameraInitFailureFallsBackWithoutCrashing() {
+        val activity = launch().get()
+        environment.scanners.single().fail(IllegalStateException("CameraX init failed"))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(View.GONE, activity.viewWithTag<View>(KeyVerifierTags.SCANNER).visibility)
+        assertEquals(KeyVerifierText.SCAN_NO_CAMERA, activity.viewWithTag<TextView>(KeyVerifierTags.CAMERA_UNAVAILABLE).text.toString())
     }
 
     @Test

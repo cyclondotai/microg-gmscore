@@ -88,17 +88,22 @@ class ShowQrCodeActivity : ComponentActivity() {
     private fun showPage(index: Int) {
         page = index
         val current = pages[index]
-        val side = minOf(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels) * 3 / 4
-        val bitmap = runCatching { ContactKeyQrRenderer.bitmap(current.text, side.coerceAtLeast(MIN_QR_PX)) }
-            .onFailure { Log.w(TAG, "Drawing the code failed", it) }.getOrNull()
-        qr.setImageBitmap(bitmap)
-        qr.visibility = if (bitmap != null) View.VISIBLE else View.GONE
+        val side = (minOf(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels) * 3 / 4).coerceAtLeast(MIN_QR_PX)
         val several = current.count > 1
         pageLabel.text = KeyVerifierText.showPage(current.index, current.count)
         pageLabel.visibility = if (several) View.VISIBLE else View.GONE
         nextCode.visibility = if (several) View.VISIBLE else View.GONE
         apps.text = describe(current)
         apps.visibility = View.VISIBLE
+        environment.background.execute {
+            val bitmap = runCatching { ContactKeyQrRenderer.bitmap(current.text, side) }
+                .onFailure { Log.w(TAG, "Drawing the code failed", it) }.getOrNull()
+            runOnUiThread {
+                if (isDestroyed || page != index) return@runOnUiThread
+                qr.setImageBitmap(bitmap)
+                qr.visibility = if (bitmap != null) View.VISIBLE else View.GONE
+            }
+        }
     }
 
     /** Which apps and own accounts the code holds keys of. */

@@ -244,4 +244,32 @@ class ContactKeyVerifierTest {
         assertNull(other.ownAccountId)
         assertTrue(verifier.comparisons(VerificationTarget.Unknown).isEmpty())
     }
+
+    @Test
+    fun conditionalStateUpdateRejectsRotatedKeyBytes() {
+        stored(DEVICE, BOB, key(1))
+        // Rotate key to key(2), resetting state to UNVERIFIED.
+        stored(DEVICE, BOB, key(2))
+        val result = store.setContactKeyLocalStateIfKeyMatches(MESSAGES, DEVICE, BOB, key(1), VERIFICATION_STATE_VERIFIED)
+        assertEquals(ContactKeyStore.LocalStateUpdate.KEY_MISMATCH, result)
+        assertEquals("rotated key must never inherit VERIFIED from old key bytes", VERIFICATION_STATE_UNVERIFIED, state(DEVICE))
+        // Matching key bytes succeed.
+        val ok = store.setContactKeyLocalStateIfKeyMatches(MESSAGES, DEVICE, BOB, key(2), VERIFICATION_STATE_VERIFIED)
+        assertEquals(ContactKeyStore.LocalStateUpdate.UPDATED, ok)
+        assertEquals(VERIFICATION_STATE_VERIFIED, state(DEVICE))
+    }
+
+    @Test
+    fun partialMultiPageVerifyDoesNotFailUnlistedKeys() {
+        val theirs = (1..12).map { theirKey("d$it", BOB, key(it)) }
+        theirs.forEach { stored(it.deviceId, BOB, it.keyValue) }
+        val pages = ContactKeyQrCodec.encode(theirs)
+        val first = ContactKeyQrCodec.decode(pages[0].text)
+        val partial = verifier.verify(first, bob, failUnlisted = false)
+        assertEquals(10, partial.verified)
+        assertEquals(0, partial.failed)
+        assertEquals(VERIFICATION_STATE_VERIFIED, state("d1"))
+        assertEquals("page 2 keys stay UNVERIFIED until all pages arrive", VERIFICATION_STATE_UNVERIFIED, state("d11"))
+        assertEquals(VERIFICATION_STATE_UNVERIFIED, state("d12"))
+    }
 }

@@ -15,14 +15,15 @@ import java.util.concurrent.Executors
 /** A live camera view that reports the text of QR codes it sees. */
 internal interface QrScanner {
     val view: View
-    fun start(onText: (String) -> Unit)
+    fun start(onText: (String) -> Unit, onError: (Exception) -> Unit = {})
 }
 
 /** The CameraX and ZXing scanner of play-services-vision-core; it needs a lifecycle-owning activity. */
 internal class CameraQrScanner(activity: ComponentActivity) : QrScanner {
     private val scanner = QRCodeScannerView(activity)
     override val view: View get() = scanner
-    override fun start(onText: (String) -> Unit) = scanner.startScanner { barcode -> barcode?.rawValue?.let(onText) }
+    override fun start(onText: (String) -> Unit, onError: (Exception) -> Unit) =
+        scanner.startScanner({ barcode -> barcode?.rawValue?.let(onText) }, onError)
 }
 
 /**

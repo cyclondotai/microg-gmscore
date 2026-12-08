@@ -12,12 +12,15 @@ import java.util.concurrent.Executor
 internal class FakeScanner(context: Context) : QrScanner {
     override val view: View = View(context)
     private var onText: ((String) -> Unit)? = null
+    private var onError: ((Exception) -> Unit)? = null
     val started: Boolean get() = onText != null
-    override fun start(onText: (String) -> Unit) {
+    override fun start(onText: (String) -> Unit, onError: (Exception) -> Unit) {
         this.onText = onText
+        this.onError = onError
     }
 
     fun sees(text: String) = onText!!.invoke(text)
+    fun fail(error: Exception) = onError!!.invoke(error)
 }
 
 /** The screens' environment on an in-memory database, running database work right away, with fake scanners. */

@@ -66,7 +66,7 @@ internal class KeyComparison(
  */
 internal class ContactKeyVerifier(private val store: ContactKeyStore, private val listeners: AccountKeyListeners) {
 
-    fun verify(scans: List<ScannedAccount>, target: VerificationTarget): VerificationResult {
+    fun verify(scans: List<ScannedAccount>, target: VerificationTarget, failUnlisted: Boolean = true): VerificationResult {
         val merged = ScannedAccount.merge(scans)
         val resolved = if (target == VerificationTarget.Unknown) guess(merged) else target
         val candidates = resolved?.let(::keysOf).orEmpty().groupBy { Digest.of(it.ownerPackageName) to Digest.of(it.accountId) }
@@ -83,15 +83,25 @@ internal class ContactKeyVerifier(private val store: ContactKeyStore, private va
             var failed = 0
             for (key in stored) {
                 val listed = ScannedKey(Digest.of(key.deviceId), Digest.of(key.keyValue)) in scan.keys
+                if (!listed && !failUnlisted) continue
                 val state = if (listed) VERIFICATION_STATE_VERIFIED else VERIFICATION_STATE_VERIFICATION_FAILED
-                if (listed) verified++ else failed++
-                if (key.localVerificationState != state &&
-                    store.setContactKeyLocalState(key.ownerPackageName, key.deviceId, key.accountId, state)
-                ) {
-                    changed.getOrPut(key.ownerPackageName) { linkedSetOf() } += key.accountId
+                when (store.setContactKeyLocalStateIfKeyMatches(key.ownerPackageName, key.deviceId, key.accountId, key.keyValue, state)) {
+                    ContactKeyStore.LocalStateUpdate.UPDATED -> {
+                        if (listed) verified++ else failed++
+                        changed.getOrPut(key.ownerPackageName) { linkedSetOf() } += key.accountId
+                    }
+                    ContactKeyStore.LocalStateUpdate.UNCHANGED -> {
+                        if (listed) verified++ else failed++
+                    }
+                    ContactKeyStore.LocalStateUpdate.KEY_MISMATCH -> {
+                        // The stored key rotated or was removed between snapshot and write; never treat it as verified.
+                        failed++
+                    }
                 }
             }
-            accounts += AccountVerification(stored.first().ownerPackageName, stored.first().accountId, verified, failed)
+            if (verified > 0 || failed > 0) {
+                accounts += AccountVerification(stored.first().ownerPackageName, stored.first().accountId, verified, failed)
+            }
         }
         changed.forEach { (owner, accountIds) -> listeners.onChanged(owner, accountIds) }
         Log.d(TAG, "Scan of ${merged.size} accounts for ${resolved?.javaClass?.simpleName}: ${accounts.sumOf { it.verified }} verified, ${accounts.sumOf { it.failed }} failed, $ignored ignored")

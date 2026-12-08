@@ -118,17 +118,24 @@ internal object ContactKeyQrCodec {
         return payload
     }
 
+    /** A decoded QR page together with its header pagination (1-based). */
+    data class DecodedQrPage(val page: Int, val pageCount: Int, val accounts: List<ScannedAccount>)
+
     /**
      * The accounts and keys of a scanned code. Takes the code's text as scanned (the prefix in either case, as some
      * scanners lower-case links). Anything else, or a payload that is not a version 1 SHA-256 code, is an [InvalidCode].
      */
-    fun decode(text: String): List<ScannedAccount> {
+    fun decode(text: String): List<ScannedAccount> = decodePage(text).accounts
+
+    fun decodePage(text: String): DecodedQrPage {
         val trimmed = text.trim()
         if (!trimmed.startsWith(PREFIX, ignoreCase = true)) throw InvalidCode("Not a key verification code")
-        return decodePayload(fromBase36(trimmed.substring(PREFIX.length)))
+        return decodePayloadPage(fromBase36(trimmed.substring(PREFIX.length)))
     }
 
-    fun decodePayload(payload: ByteArray): List<ScannedAccount> {
+    fun decodePayload(payload: ByteArray): List<ScannedAccount> = decodePayloadPage(payload).accounts
+
+    fun decodePayloadPage(payload: ByteArray): DecodedQrPage {
         if (payload.isEmpty()) throw InvalidCode("Empty code")
         if (payload[0].toInt() != VERSION) throw InvalidCode("Unsupported code version ${payload[0].toInt() and 0xff}")
         if (payload.size < 2) throw InvalidCode("Code too short")
@@ -136,7 +143,9 @@ internal object ContactKeyQrCodec {
         if (payload.size < HEADER_SIZE) throw InvalidCode("Code too short")
         val body = payload.size - HEADER_SIZE
         if (body % KeyHash.SIZE != 0) throw InvalidCode("Code of $body key bytes, not a multiple of ${KeyHash.SIZE}")
-        // The page bytes only tell people which code to scan next; keys are matched whatever page they are on.
+        val rawPage = payload[2].toInt() and 0xff
+        val rawCount = payload[3].toInt() and 0xff
+        val (page, pageCount) = if (rawPage in 1..rawCount && rawCount <= MAX_CODES) rawPage to rawCount else 1 to 1
         val groups = LinkedHashMap<Pair<Digest, Digest>, LinkedHashSet<ScannedKey>>()
         for (i in 0 until body / KeyHash.SIZE) {
             val offset = HEADER_SIZE + i * KeyHash.SIZE
@@ -146,7 +155,7 @@ internal object ContactKeyQrCodec {
             val key = Digest.read(payload, offset + 3 * Digest.SIZE)
             groups.getOrPut(packageName to accountId) { LinkedHashSet() } += ScannedKey(deviceId, key)
         }
-        return groups.map { (ids, keys) -> ScannedAccount(ids.first, ids.second, keys) }
+        return DecodedQrPage(page, pageCount, groups.map { (ids, keys) -> ScannedAccount(ids.first, ids.second, keys) })
     }
 
     fun toBase36(payload: ByteArray): String {
