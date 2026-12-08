@@ -264,8 +264,7 @@ class PasswordEncryptionActivity : PasswordOwnerActivity() {
             .putExtra(GenericActivity.EXTRA_ACCOUNT_ID, accountId)
             .putExtra(GenericActivity.EXTRA_SECURITY_DOMAIN, "chromesync")
             .putExtra(GenericActivity.EXTRA_OPERATION, 1)
-            .putExtra(GenericActivity.EXTRA_OFFER_RESET, false)
-            .putExtra(GenericActivity.EXTRA_PASSWORD_OWNER_RECOVERY, true))
+            .putExtra(GenericActivity.EXTRA_OFFER_RESET, true))
     }
 
     /** Every change asks first: setting up can't be undone without deleting all passwords, and the resets delete data. */

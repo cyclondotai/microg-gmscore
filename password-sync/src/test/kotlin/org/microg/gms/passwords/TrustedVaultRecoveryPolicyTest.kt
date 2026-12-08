@@ -5,29 +5,38 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TrustedVaultRecoveryPolicyTest {
-    @Test fun recoveryMessagesRequireExactGoogleOriginMainFrameStableAccountAndRequestedDomain() {
-        val policy = TrustedVaultRecoveryPolicy("fixture-gaia-id", "chromesync")
-        assertTrue(policy.acceptsMessage("https://accounts.google.com", true, "fixture-gaia-id", "chromesync"))
-        assertFalse(policy.acceptsMessage("https://accounts.google.com", false, "fixture-gaia-id", "chromesync"))
-        assertFalse(policy.acceptsMessage("https://accounts.google.com", true, "replacement-gaia-id", "chromesync"))
-        assertFalse(policy.acceptsMessage("https://accounts.google.com", true, "fixture-gaia-id", "gpm_passkeys"))
-        for (origin in listOf("https://evilgoogle.com", "https://accounts.google.com.attacker.invalid", "http://accounts.google.com",
-            "https://accounts.google.com:444", "https://fixture@accounts.google.com", "https://accounts.google.com/path", "https://accounts.google.com?query")) {
-            assertFalse(origin, policy.acceptsMessage(origin, true, "fixture-gaia-id", "chromesync"))
+    @Test fun recoveryWebViewOpensOnlyPolicyAndSupportPagesInTheBrowser() {
+        for (url in listOf("https://policies.google.com/privacy", "https://policies.google.com/terms?hl=de",
+            "https://support.google.com/accounts?p=settings_password_ode", "HTTPS://SUPPORT.GOOGLE.COM/accounts/answer/1")) {
+            assertTrue(url, TrustedVaultRecoveryPolicy.opensInBrowser(url))
         }
     }
-    @Test fun webNavigationKeepsAccountRecoveryOnItsExactHttpsHost() {
+
+    @Test fun recoveryWebViewKeepsPostPasswordRedirectsInTheWebView() {
+        for (url in listOf(
+            "https://accounts.google.com/encryption/unlock/android?kdi=fixture",
+            "https://accounts.youtube.com/accounts/SetSID?ssdc=1",
+            "https://accounts.google.de/accounts/SetSID",
+            "https://accounts.google.co.uk/accounts/SetSID",
+            "https://myaccount.google.com/security",
+            "https://passwords.google.com/embedded/encryption/enroll/intro",
+            "https://www.google.com/",
+            // The pattern requires the .com suffix and a path, exactly like GMS.
+            "https://policies.google/privacy",
+            "https://support.google.com",
+            "",
+        )) {
+            assertFalse(url, TrustedVaultRecoveryPolicy.opensInBrowser(url))
+        }
+    }
+
+    @Test fun passkeyReauthNavigationStaysOnTheExactAccountsHost() {
         assertTrue(TrustedVaultRecoveryPolicy.navigationAllowed("https://accounts.google.com/encryption/unlock/android?kdi=fixture"))
         assertFalse(TrustedVaultRecoveryPolicy.navigationAllowed("https://examplegoogle.com/encryption/unlock/android"))
         assertFalse(TrustedVaultRecoveryPolicy.navigationAllowed("intent://accounts.google.com"))
         assertFalse(TrustedVaultRecoveryPolicy.navigationAllowed("javascript:fixture"))
         assertFalse(TrustedVaultRecoveryPolicy.navigationAllowed("https://accounts.google.com.attacker.invalid/"))
-    }
-    @Test fun multiDomainGoogleDeliveryImportsOnlyTheRequestedDomain() {
-        val policy = TrustedVaultRecoveryPolicy("fixture-gaia-id", "chromesync")
-        assertTrue(policy.selectsKeys(setOf("chromesync", "hw_protected")))
-        assertFalse(policy.selectsKeys(setOf("hw_protected")))
-        assertFalse(policy.selectsKeys(emptySet()))
-        assertFalse(policy.selectsKeys((1..33).map { "domain$it" }.toSet() + "chromesync"))
+        assertTrue(TrustedVaultRecoveryPolicy.exactGoogleOrigin("https://accounts.google.com"))
+        assertFalse(TrustedVaultRecoveryPolicy.exactGoogleOrigin("https://accounts.google.com/path"))
     }
 }

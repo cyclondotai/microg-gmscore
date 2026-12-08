@@ -190,6 +190,7 @@ class PublicKeyProxyActivity : CredentialProviderActivity() {
                 .putExtra(GenericActivity.EXTRA_ACCOUNT_NAME, account.name)
                 .putExtra(GenericActivity.EXTRA_ACCOUNT_ID, stableId)
                 .putExtra(GenericActivity.EXTRA_SECURITY_DOMAIN, "hw_protected")
+                .putExtra(GenericActivity.EXTRA_OPERATION, 1)
                 .putExtra(GenericActivity.EXTRA_SESSION_ID, java.util.UUID.randomUUID().toString())
                 .putExtra(GenericActivity.EXTRA_OFFER_RESET, false), REQUEST_CODE_PASSKEY_RECOVERY)
             withTimeoutOrNull(120_000) { result.await() } == true

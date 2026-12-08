@@ -105,7 +105,7 @@ class VaultKeys private constructor(private val keys: Map<String, NigoriKey>, va
                 catch (_: VaultLockedException) { /* One bounded fresh retrieval after a stale local keybag. */ }
                 finally { shared.forEach { it.fill(0) } }
             }
-            throw VaultLockedException()
+            throw KeyRetrievalRequiredException()
         }
 
         fun keyForPassphrase(metadata: ByteArray, password: ByteArray): NigoriKey {

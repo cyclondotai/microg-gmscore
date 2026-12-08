@@ -926,7 +926,9 @@
             </intent-filter>
         </service>
 
+        <!-- Recovery survives rotation and resizing; the WebView fragment is retained for anything else. -->
         <activity android:name="org.microg.gms.auth.folsom.ui.GenericActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density"
             android:exported="false"
             android:process=":ui"/>
 

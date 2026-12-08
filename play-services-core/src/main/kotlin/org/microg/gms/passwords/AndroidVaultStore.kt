@@ -42,10 +42,11 @@ class AndroidVaultStore private constructor(context: Context, identity: String, 
 
     val enabled: Boolean get() = database.readableDatabase.query("accounts", arrayOf("enabled"), "account_id=?",
         arrayOf(id), null, null, null).use { it.moveToFirst() && it.getInt(0) == 1 }
+    /** A newly seen account syncs, as in GMS, which has no password sync switch; an existing row keeps its value. */
     fun registerAccount() = locked {
         verifyAccess()
         it.load()
-        val values = ContentValues().apply { put("account_id", id); put("enabled", 0) }
+        val values = ContentValues().apply { put("account_id", id); put("enabled", 1) }
         database.writableDatabase.insertWithOnConflict("accounts", null, values, SQLiteDatabase.CONFLICT_IGNORE)
         Unit
     }

@@ -5,133 +5,103 @@
 
 package org.microg.gms.auth.folsom.ui
 
-import android.app.Activity
-import android.util.Base64
+import android.accounts.Account
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.util.Log
 import android.webkit.CookieManager
-import android.webkit.WebResourceRequest
 import android.webkit.WebView
-import androidx.core.net.toUri
-import androidx.annotation.RequiresApi
-import androidx.fragment.app.Fragment
-import androidx.lifecycle.lifecycleScope
-import androidx.webkit.WebResourceErrorCompat
-import androidx.webkit.WebViewClientCompat
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import android.webkit.WebViewClient
+import org.microg.gms.accountaction.Reauthenticate
+import org.microg.gms.accountaction.RetryFunction
+import org.microg.gms.accountaction.initiateFromForegroundBlocking
+import org.microg.gms.accountaction.resolveAuthErrorMessage
+import org.microg.gms.auth.AuthConstants
 import org.microg.gms.auth.AuthManager
-import org.microg.gms.auth.folsom.SECURITY_WEB_BASE_URL
-import org.microg.gms.auth.folsom.buildKeyDeliveryInfo
+import org.microg.gms.auth.AuthResponse
+import org.microg.gms.auth.login.LoginActivity
 import org.microg.gms.common.Constants.GMS_PACKAGE_NAME
+import org.microg.gms.common.NotOkayException
 import org.microg.gms.passwords.TrustedVaultRecoveryPolicy
-import org.microg.gms.profile.Build.VERSION.SDK_INT
 import java.net.URLEncoder
-import java.util.Locale
 
 private const val TAG = "FolsomWebViewHelper"
 
-class FolsomWebViewHelper(
-    private val fragment: Fragment,
-    private val webView: WebView,
-    private val accountName: String
-) {
-    fun prepareWebViewSettings() {
-        if (android.os.Build.VERSION.SDK_INT < 21) throw org.microg.gms.passwords.VaultLockedException()
+/** How signing the recovery page in went. */
+internal sealed class FolsomSignIn {
+    /** Load this URL; it signs the WebView in and continues to the recovery page. */
+    class Load(val url: String) : FolsomSignIn()
+    /** The account must be signed in again first; retry after this activity returns RESULT_OK. */
+    class Resolve(val intent: Intent) : FolsomSignIn()
+    object Failed : FolsomSignIn()
+}
+
+/** WebView setup and sign-in for the recovery page (GMS 26.45.31 WebViewFragment / its WebViewClient). */
+internal object FolsomWebViewHelper {
+    fun prepare(webView: WebView) {
         webView.settings.apply {
             javaScriptEnabled = true
             allowFileAccess = false
             allowContentAccess = false
-            mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
-            databaseEnabled = false
-            setNeedInitialFocus(false)
-            useWideViewPort = false
-            setSupportZoom(false)
-            javaScriptCanOpenWindowsAutomatically = false
         }
     }
 
-    fun setupWebViewClient(
-        onPageStarted: (() -> Unit)? = null,
-        onPageFinished: (() -> Unit)? = null
-    ) {
-        webView.webViewClient = object : WebViewClientCompat() {
-            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceErrorCompat) {
-                Log.w(TAG, "Recovery page load failed")
-            }
-
-            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
-                super.onPageStarted(view, url, favicon)
-                onPageStarted?.invoke()
-            }
-
-            override fun onPageFinished(view: WebView?, url: String?) {
-                super.onPageFinished(view, url)
-                onPageFinished?.invoke()
-            }
-
-            override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean {
-                return !TrustedVaultRecoveryPolicy.navigationAllowed(url)
-            }
-            @RequiresApi(21)
-            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-                !TrustedVaultRecoveryPolicy.navigationAllowed(request.url.toString())
-        }
-    }
-
-    fun loadUrlWithAuthentication(targetUrl: String) {
-        fragment.lifecycleScope.launch {
-            val authUrl = withContext(Dispatchers.IO) {
-                getAuthenticatedUrl(targetUrl)
-            }
-            if (authUrl != null && TrustedVaultRecoveryPolicy.navigationAllowed(authUrl)) {
-                setupCookies()
-                webView.loadUrl(authUrl)
-            } else {
-                Log.w(TAG, "Failed to get authenticated URL")
-                fragment.requireActivity().setResult(Activity.RESULT_CANCELED)
-                fragment.requireActivity().finish()
-            }
-        }
-    }
-
-    private fun getAuthenticatedUrl(targetUrl: String): String? = runCatching {
-        val service = "weblogin:continue=" + URLEncoder.encode(targetUrl, "UTF-8")
-        AuthManager(fragment.requireContext(), accountName, GMS_PACKAGE_NAME, service)
-            .requestAuthWithForegroundResolution(false)
-            .auth
-            ?.takeUnless { it.contains("WILL_NOT_SIGN_IN") }
-    }.getOrNull()
-
-    private fun setupCookies() {
+    /** GMS starts and ends every recovery with an empty cookie jar. */
+    fun clearCookies() {
         CookieManager.getInstance().apply {
-            setAcceptCookie(true)
-            if (SDK_INT >= 21) {
-                setAcceptThirdPartyCookies(webView, false)
+            removeAllCookies(null)
+            flush()
+        }
+    }
+
+    /** Blocking; run off the main thread. */
+    fun signIn(context: Context, accountName: String, targetUrl: String): FolsomSignIn {
+        val account = Account(accountName, AuthConstants.DEFAULT_ACCOUNT_TYPE)
+        val manager = AuthManager(context, accountName, GMS_PACKAGE_NAME, "weblogin:continue=" + URLEncoder.encode(targetUrl, "UTF-8"))
+        val response: AuthResponse? = try {
+            manager.requestAuth(false)
+        } catch (e: NotOkayException) {
+            when (val resolution = e.message?.let { context.resolveAuthErrorMessage(it) }) {
+                null -> null
+                Reauthenticate -> return FolsomSignIn.Resolve(Intent(context, LoginActivity::class.java)
+                    .putExtra(LoginActivity.EXTRA_RE_AUTH_ACCOUNT, account))
+                else -> try {
+                    resolution.initiateFromForegroundBlocking(context, account, object : RetryFunction<AuthResponse> {
+                        override fun run(): AuthResponse = manager.requestAuth(false)
+                    })
+                } catch (_: Exception) { null }
             }
+        } catch (e: Exception) {
+            Log.w(TAG, "Recovery sign-in failed: ${e::class.simpleName}")
+            null
         }
+        val url = response?.auth?.takeUnless { it.contains("WILL_NOT_SIGN_IN") } ?: return FolsomSignIn.Failed
+        return FolsomSignIn.Load(url)
     }
 
-    fun buildKeyRetrievalUrl(
-        sessionId: String,
-        securityDomain: String,
-        offerReset: Boolean,
-        darkMode: Boolean
-    ): String {
-        val locale = if (SDK_INT >= 21) {
-            Locale.getDefault().toLanguageTag()
-        } else {
-            Locale.getDefault().language
+    fun client(onPageFinished: () -> Unit, onMainFrameError: () -> Unit): WebViewClient = object : WebViewClient() {
+        override fun onPageFinished(view: WebView, url: String?) {
+            onPageFinished()
         }
-        val kdi = buildKeyDeliveryInfo(sessionId, securityDomain, offerReset)
-        return SECURITY_WEB_BASE_URL.toUri().buildUpon().apply {
-            appendQueryParameter("kdi", Base64.encodeToString(kdi, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING))
-            if (locale.isNotEmpty()) appendQueryParameter("hl", locale)
-            if (darkMode) appendQueryParameter("color_scheme", "dark")
-        }.build().toString()
-    }
 
-    fun destroy() {
-        webView.stopLoading()
+        /** Called for main-frame failures only. */
+        @Deprecated("Deprecated in Java")
+        override fun onReceivedError(view: WebView, errorCode: Int, description: String?, failingUrl: String?) {
+            Log.w(TAG, "WebViewClient.onReceivedError: errorCode:$errorCode")
+            onMainFrameError()
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean {
+            if (!TrustedVaultRecoveryPolicy.opensInBrowser(url)) return false
+            try {
+                view.context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            } catch (_: ActivityNotFoundException) {
+                Log.w(TAG, "Can't open url in a browser")
+            }
+            return true
+        }
     }
 }

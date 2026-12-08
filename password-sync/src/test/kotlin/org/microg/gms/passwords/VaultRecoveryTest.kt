@@ -132,12 +132,24 @@ class VaultRecoveryTest {
             assertArrayEquals(key2, rotated.current().customKey)
             assertTrue(VaultRecovery.needsCustomKeyRefresh(rotated.current()))
 
-            // 4) Wrong key: throws PassphraseRequiredException and leaves stored customKey/pendingMetadata intact.
-            assertThrows(PassphraseRequiredException::class.java) {
+            // 4) Wrong key: GMS WRONG_PASSPHRASE (11001); stored customKey/pendingMetadata stay intact.
+            assertThrows(WrongPassphraseException::class.java) {
                 VaultRecovery.acceptCustomKey(rotated, wrongKey) { fetches++; meta2 }
             }
             assertEquals(3, fetches)
             assertArrayEquals(key2, rotated.current().customKey)
+
+            // 4b) A keybag that is not custom-passphrase protected rejects any key (GMS INVALID_DATA, 11011).
+            val trustedWrap = NigoriKey.derive(Base64.getEncoder().encode(ByteArray(32) { 3 }))
+            val trustedMeta = Proto.field(1, "users/me/birthdays/fixture2") + Proto.field(3,
+                Proto.field(1, trustedWrap.encrypt(Proto.field(2, trustedWrap.export()))) + Proto.integer(2, 5))
+            trustedWrap.destroy()
+            val trustedStore = MemoryStore(VaultState(metadata = trustedMeta))
+            assertThrows(NotCustomPassphraseException::class.java) {
+                VaultRecovery.acceptCustomKey(trustedStore, key2) { fetches++; trustedMeta }
+            }
+            assertEquals("a cached non-custom keybag is re-checked against the server", 4, fetches)
+            assertNull(trustedStore.current().customKey)
 
             // 5) Remote reset with pending local outbox: needsCustomKeyRefresh stays false so outbox is not discarded silently.
             val pendingOutbox = Mutation("m1", MutationKind.DELETE, "tag1", "name1", byteArrayOf(1), null)

@@ -18,13 +18,8 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.app.PendingIntent
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.app.PendingIntentCompat
-import androidx.core.app.NotificationCompat
-import androidx.core.app.NotificationManagerCompat
 import android.util.Log
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -56,13 +51,10 @@ import com.google.android.gms.common.api.internal.IStatusCallback
 import com.google.android.gms.common.internal.ConnectionInfo
 import com.google.android.gms.common.internal.GetServiceRequest
 import com.google.android.gms.common.internal.IGmsCallbacks
-import com.google.android.gms.R
 import org.microg.gms.AbstractGmsServiceBroker
 import org.microg.gms.auth.folsom.utils.LocalKeyManager
 import org.microg.gms.auth.folsom.utils.FolsomDomainPolicy
-import org.microg.gms.auth.folsom.utils.SecureBox
 import org.microg.gms.auth.folsom.ui.SecurityDomainLifecycleActivity
-import org.microg.gms.auth.folsom.ui.FolsomConsentActivity
 import org.microg.gms.auth.folsom.utils.FolsomConsentPhase
 import org.microg.gms.passwords.DomainLifecycleKind
 import org.microg.gms.passwords.RecoveryRestoreClient
@@ -70,9 +62,8 @@ import org.microg.gms.passwords.RecoveryRestoreFailure
 import org.microg.gms.passwords.RecoverableVaultTransport
 import org.microg.gms.common.GmsService
 import org.microg.gms.common.PackageUtils
-import org.microg.gms.phenotype.FolsomPhenotypeConfiguration
+import org.microg.gms.common.negotiatedFeatures
 import org.microg.gms.utils.warnOnTransactionIssues
-import java.security.MessageDigest
 import java.util.UUID
 import java.util.EnumSet
 import java.util.concurrent.atomic.AtomicBoolean
@@ -88,8 +79,12 @@ private const val TAG = "KeyRetrievalService"
 private const val KEY_SECURITY_DOMAIN = "SECURITY_DOMAIN"
 private const val KEY_SESSION_ID = "SESSION_ID"
 private const val KEY_OFFER_RESET = "OFFER_RESET"
+private const val KEY_UTM_SOURCE = "UTM_SOURCE"
+private const val KEY_UTM_MEDIUM = "UTM_MEDIUM"
+private const val KEY_UTM_CAMPAIGN = "UTM_CAMPAIGN"
 private const val LSKF_CHANNEL = "folsom_screen_lock_recovery"
 
+/** The folsom module features (GMS 26.45.31 ChimeraManifest) of the operations implemented here. */
 internal val FOLSOM_SUPPORTED_FEATURES = arrayOf(
     Feature("key_retrieval", 2L),
     Feature("get_domain_state", 1),
@@ -98,7 +93,45 @@ internal val FOLSOM_SUPPORTED_FEATURES = arrayOf(
     Feature("start_recovery", 3L),
     Feature("generate_open_vault_request", 1L),
     Feature("list_recovered_security_domains", 1L),
+    Feature("recoverability_fix", 2L),
 )
+
+/** GMS answers getKeyMaterial without keys by the domain's recoverability, always with the recovery ticket. */
+internal fun noKeysStatus(domainStatus: DomainStatus, resolution: PendingIntent?): Status = when (domainStatus) {
+    DomainStatus.NO_KEYS -> Status(ERROR_CODE_EMPTY_DOMAIN, "Empty domain", resolution)
+    DomainStatus.NOT_RECOVERABLE -> Status(ERROR_CODE_DOMAIN_NOT_RETRIEVABLE, "Domain is not retrievable", resolution)
+    else -> Status(ERROR_CODE_NO_KEYS, "No shared keys available", resolution)
+}
+
+/**
+ * getProductDetails returns the security domain's state as GMS stores it (proto3 SecurityDomainState): the
+ * degraded marker is present even when false, and its flag is written only when set.
+ */
+internal fun productDetails(state: SecurityDomainState?): ByteArray {
+    if (state == null) return byteArrayOf()
+    val out = java.io.ByteArrayOutputStream()
+    state.degraded?.let { degraded ->
+        out.write(0x0a)
+        if (degraded.isDegraded == true) { out.write(2); out.write(0x08); out.write(1) } else out.write(0)
+    }
+    state.stateEnum?.let { value ->
+        out.write(0x18)
+        var v = value.toLong() and 0xffffffffL
+        if (value < 0) v = value.toLong()
+        while (v and 0x7fL.inv() != 0L) { out.write(((v and 0x7f) or 0x80).toInt()); v = v ushr 7 }
+        out.write(v.toInt())
+    }
+    return out.toByteArray()
+}
+
+/** joinSecurityDomain failures as GMS reports them. */
+internal fun joinFailureStatus(failure: Throwable): Status = Status(when {
+    failure is java.io.IOException -> CommonStatusCodes.NETWORK_ERROR
+    failure is com.squareup.wire.GrpcException && failure.grpcStatus in setOf(com.squareup.wire.GrpcStatus.UNAVAILABLE,
+        com.squareup.wire.GrpcStatus.DEADLINE_EXCEEDED) -> CommonStatusCodes.NETWORK_ERROR
+    failure is org.microg.gms.passwords.VaultLockedException -> ERROR_CODE_NO_KEYS
+    else -> CommonStatusCodes.INTERNAL_ERROR
+}, "Can't join security domain.")
 
 class KeyRetrievalService : LifecycleService() {
     // BaseService logs the complete GetServiceRequest, which may contain an account.
@@ -119,7 +152,7 @@ class KeyRetrievalService : LifecycleService() {
         val securityDomain = bundle?.getString(KEY_SECURITY_DOMAIN)
         if (securityDomain.isNullOrEmpty() || !FolsomDomainPolicy.valid(securityDomain)) {
             Log.w(TAG, "Security domain is not set")
-            callback.onPostInitComplete(ERROR_CODE_SECURITY_DOMAIN_NOT_SET, null, null)
+            callback.onPostInitComplete(CommonStatusCodes.DEVELOPER_ERROR, null, android.os.Bundle())
             return
         }
         val admission = try {
@@ -141,24 +174,31 @@ class KeyRetrievalService : LifecycleService() {
         }
         val sessionId = bundle.getString(KEY_SESSION_ID, UUID.randomUUID().toString())
         val offerReset = bundle.getBoolean(KEY_OFFER_RESET, false)
+        val utm = FolsomUtm(bundle.getString(KEY_UTM_SOURCE), bundle.getString(KEY_UTM_MEDIUM), bundle.getString(KEY_UTM_CAMPAIGN))
         callback.onPostInitCompleteWithConnectionInfo(
             CommonStatusCodes.SUCCESS,
-            KeyRetrievalServiceImpl(this, lifecycle, securityDomain, sessionId, offerReset, packageName!!, admission, selectedAccount),
-            ConnectionInfo().apply { features = FOLSOM_SUPPORTED_FEATURES }
+            KeyRetrievalServiceImpl(this, lifecycle, securityDomain, sessionId, offerReset, packageName!!, admission, selectedAccount, utm),
+            ConnectionInfo().apply { features = request.negotiatedFeatures(FOLSOM_SUPPORTED_FEATURES) }
         )
     }
 }
+
+/** The enrollment page's campaign parameters from the connection bundle. */
+internal data class FolsomUtm(val source: String? = null, val medium: String? = null, val campaign: String? = null)
 
 internal class KeyRetrievalServiceImpl(
     private val context: Context,
     override val lifecycle: Lifecycle,
     private val domainId: String,
     private val sessionId: String,
-    private val offerReset: Boolean,
+    offerReset: Boolean,
     private val callerPackage: String,
     private val admission: FolsomCallerAdmission,
-    private val selectedAccount: FolsomAccountFence?
+    private val selectedAccount: FolsomAccountFence?,
+    private val utm: FolsomUtm = FolsomUtm(),
 ) : IKeyRetrievalService.Stub(), LifecycleOwner {
+    /** GMS offers a reset in key retrieval for every domain but hw_protected unless the caller asks for it. */
+    private val offerReset = offerReset || domainId != "hw_protected"
     private fun checkCurrent(fence: FolsomAccountFence? = selectedAccount) {
         admission.checkCurrent(FolsomAndroidAdmission.identity(context, callerPackage))
         fence?.check()
@@ -198,22 +238,9 @@ internal class KeyRetrievalServiceImpl(
     }
 
     private fun consentResolution(fence: FolsomAccountFence, current: FolsomConsentOwnerStatus): Status {
-        val id = current.id ?: throw IllegalStateException("Recovery consent unavailable")
-        val domain = current.domain ?: throw IllegalStateException("Recovery consent unavailable")
-        val value = current.value ?: throw IllegalStateException("Recovery consent unavailable")
         checkCurrent(fence)
         val identity = FolsomAndroidAdmission.identity(context, callerPackage) ?: throw SecurityException()
-        val intent = Intent(context, FolsomConsentActivity::class.java).apply {
-            data = android.net.Uri.Builder().scheme("microg-folsom").authority("consent").appendPath(UUID.randomUUID().toString()).build()
-            putExtra("account", fence.name); putExtra("google_user_id", fence.userId); putExtra("domain", domain)
-            putExtra("consent_expected_id", id); putExtra("consent_expected_value", value)
-            putExtra("lifecycle_caller", callerPackage); putExtra("lifecycle_uid", identity.uid); putExtra("lifecycle_signer", identity.certificate)
-            putExtra("lifecycle_expires", SystemClock.elapsedRealtime() + 120_000L)
-            putExtra("lifecycle_boot", Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -2))
-        }
-        val pending = PendingIntentCompat.getActivity(context, 0, intent, PendingIntent.FLAG_ONE_SHOT, false) ?: throw SecurityException()
-        checkCurrent(fence)
-        return Status(38500, "Review recovery on this phone", pending)
+        return FolsomDirect.consentResolution(context, fence, current, identity) { checkCurrent(fence) }
     }
 
     override fun markLocalKeysAsStale(callback: IKeyRetrievalCallback?, accountName: String?, metadata: ApiMetadata?) {
@@ -245,14 +272,7 @@ internal class KeyRetrievalServiceImpl(
         val fence = accountFence(accountName)
         fun errorResult(domainStatus: DomainStatus) {
             checkCurrent(fence)
-            val errorStatus = context.buildKeyRetrievalStatus(accountName, domainId, 1, sessionId, offerReset) {
-                val statusMessage = when (domainStatus) {
-                    DomainStatus.NO_KEYS -> "Empty domain"
-                    DomainStatus.NOT_RECOVERABLE -> "Domain is not retrievable"
-                    else -> "No shared keys available"
-                }
-                Status(CommonStatusCodes.SIGN_IN_REQUIRED, statusMessage, it)
-            }
+            val errorStatus = noKeysStatus(domainStatus, context.recoveryPendingIntent(accountName, domainId, 1, sessionId, offerReset))
             checkCurrent(fence)
             callback?.onResult(errorStatus, emptyArray<SharedKey>())
         }
@@ -295,13 +315,28 @@ internal class KeyRetrievalServiceImpl(
                 } finally { if (!admission.sameUid) sharedKeys.forEach { it.keyMaterial?.fill(0) } }
             } catch (e: Exception) {
                 Log.e(TAG, "getKeyMaterial failed")
-                callback?.onResult(Status(ERROR_CODE_NO_KEYS, "No shared keys available"), emptyArray<SharedKey>())
+                callback?.onResult(Status(CommonStatusCodes.INTERNAL_ERROR), emptyArray<SharedKey>())
             }
         }
     }
 
     override fun setKeyMaterial(callback: IKeyRetrievalCallback?, accountName: String?, keys: Array<out SharedKey?>?, metadata: ApiMetadata?) {
-        callback?.onResult(Status.INTERNAL_ERROR)
+        if (accountName.isNullOrEmpty() || keys == null) { callback?.onResult(Status(CommonStatusCodes.DEVELOPER_ERROR)); return }
+        val fence = accountFence(accountName)
+        val delivered = keys.filterNotNull().map { SharedKey(it.key, it.keyMaterial?.copyOf()) }
+        lifecycleScope.launch(Dispatchers.IO) {
+            val status = try {
+                checkCurrent(fence)
+                FolsomDirect.saveSharedKeys(context, fence, domainId, delivered)
+                LocalKeyManager.getInstance(context).setDomainStatus(fence.name, domainId, DomainStatus.RECOVERABLE)
+                checkCurrent(fence)
+                Status.SUCCESS
+            } catch (e: Exception) {
+                Log.w(TAG, "setKeyMaterial failed: ${e::class.simpleName}")
+                Status(CommonStatusCodes.INTERNAL_ERROR)
+            } finally { delivered.forEach { it.keyMaterial?.fill(0) } }
+            try { callback?.onResult(status) } catch (_: Exception) { }
+        }
     }
 
     override fun getRecoveredSecurityDomains(callback: IStringListCallback?, accountName: String?, metadata: ApiMetadata?) {
@@ -313,7 +348,7 @@ internal class KeyRetrievalServiceImpl(
         }) { status, domains -> callback.onResult(status, domains ?: emptyArray()) }
     }
 
-    override fun startRecoveryOperation(callback: IRecoveryResultCallback?, metadata: ApiMetadata?, request: RecoveryRequest?) {
+    override fun startRecoveryOperation(callback: IRecoveryResultCallback?, request: RecoveryRequest?, metadata: ApiMetadata?) {
         if (callback == null) return
         sdkRecovery(callback.asBinder(), request, false) { status, result, _ -> callback.onResult(status, result) }
     }
@@ -469,12 +504,21 @@ internal class KeyRetrievalServiceImpl(
             callback?.onResult(Status(CommonStatusCodes.DEVELOPER_ERROR)); return
         }
         val fence = accountFence(accountName)
-        try {
-            // The Binder supplies only the recipient's public key. Sharing the account's
-            // recovery material requires a fresh protected owner decision for this exact key.
-            SecureBox.deserializePublicKey(bytes)
-            callback?.onResult(lifecycleResolution(fence, DomainLifecycleKind.ADD_MEMBER, bytes, type))
-        } catch (_: Exception) { callback?.onResult(Status.INTERNAL_ERROR) }
+        // A screen-lock (type 3) member of hw_protected is the device's own; there is nothing to add.
+        if (type == 3 && domainId == "hw_protected") { checkCurrent(fence); callback?.onResult(Status.SUCCESS); return }
+        val publicKey = bytes.copyOf()
+        lifecycleScope.launch(Dispatchers.IO) {
+            val status = try {
+                checkCurrent(fence)
+                FolsomDirect.joinSecurityDomain(context, fence, domainId, publicKey, type)
+                checkCurrent(fence)
+                Status.SUCCESS
+            } catch (e: Exception) {
+                Log.w(TAG, "joinSecurityDomain failed: ${e::class.simpleName}")
+                joinFailureStatus(e)
+            }
+            try { callback?.onResult(status) } catch (_: Exception) { }
+        }
     }
 
     override fun resetSecurityDomain(callback: IStatusCallback?, accountName: String?, metadata: ApiMetadata?) {
@@ -602,57 +646,41 @@ internal class KeyRetrievalServiceImpl(
             }) { status, result -> callback.onResult(if (status.isSuccess) result ?: Status.INTERNAL_ERROR else status) }
             return
         }
-        val status = context.buildKeyRetrievalStatus(accountName, domainId, type, sessionId, offerReset) {
-            Status(CommonStatusCodes.SUCCESS, "UX flow PendingIntent retrieved.", it)
+        when (type) {
+            2 -> lifecycleScope.launch(Dispatchers.IO) {
+                // The fix page needs to know whether this phone still holds the domain's keys.
+                val localKeyAvailable = try {
+                    val keys = LocalKeyManager.getInstance(context)
+                        .getLocalKeysOrSync(context, fence.name, domainId, sessionId, expectedUserId = fence.userId)
+                    keys.isNotEmpty() && !(keys.size == 1 && (keys[0].keyVersion ?: 0) == 0)
+                } catch (_: Exception) { false }
+                val status = try {
+                    checkCurrent(fence)
+                    uxFlowStatus(context.recoveryPendingIntent(fence.name, domainId, 2, sessionId, localKeyAvailable = localKeyAvailable))
+                } catch (_: Exception) { Status.INTERNAL_ERROR }
+                try { callback?.onResult(status) } catch (_: Exception) { }
+            }
+            4 -> {
+                val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                val inline = Build.VERSION.SDK_INT >= 23 && keyguard?.isDeviceSecure == true
+                val status = uxFlowStatus(context.recoveryPendingIntent(fence.name, domainId, 4, sessionId,
+                    inlineLskfConsentPossible = inline, utmSource = utm.source, utmMedium = utm.medium, utmCampaign = utm.campaign))
+                checkCurrent(fence)
+                callback?.onResult(status)
+            }
+            else -> callback?.onResult(Status(CommonStatusCodes.DEVELOPER_ERROR, "Did not recognize operation type."))
         }
-        checkCurrent(fence)
-        callback?.onResult(status)
     }
+
+    private fun uxFlowStatus(resolution: PendingIntent): Status =
+        Status(CommonStatusCodes.SUCCESS, "UX flow PendingIntent retrieved.", resolution)
 
     override fun promptForLskfConsent(callback: IKeyRetrievalCallback?, accountName: String?, metadata: ApiMetadata?) {
         if (callback == null) return
-        delegatedRead(accountName, callback.asBinder(), { fence, authorize, cancellation ->
-            val client = FolsomConsentClient(context, Account(fence.name, "com.google"), fence.userId, authorize)
-            cancellation.set(client::cancel)
+        delegatedRead(accountName, callback.asBinder(), { fence, authorize, _ ->
             // anqw checks stored coupled consent and locally readable positive-epoch keys first.
-            // No owner notification or backup setup is needed for either early-success case.
-            if (!client.needsConsentPrompt(domainId)) Status.SUCCESS else {
-                val flags = FolsomPhenotypeConfiguration.read(context)
-                if (!flags.promptEnabled || !LocalKeyManager.getInstance(context).consentNotificationEligible(
-                        fence.name, fence.userId, domainId, cooldownMillis = flags.notificationDelayMillis)) Status.SUCCESS
-                else postConsentNotification(fence, consentResolution(fence, client.prepare(domainId, true)), authorize)
-            }
+            FolsomDirect.promptForLskfConsent(context, fence, domainId, FolsomAndroidAdmission.identity(context, callerPackage), authorize)
         }) { status, result -> callback.onResult(if (status.isSuccess) result ?: Status.INTERNAL_ERROR else status) }
-    }
-
-    private fun postConsentNotification(fence: FolsomAccountFence, fallback: Status, authorize: () -> Unit): Status {
-        authorize(); checkCurrent(fence)
-        val resolution = fallback.resolution ?: throw SecurityException("Recovery approval unavailable")
-        val notifications = NotificationManagerCompat.from(context)
-        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val permission = Build.VERSION.SDK_INT < 33 ||
-            context.checkSelfPermission("android.permission.POST_NOTIFICATIONS") == PackageManager.PERMISSION_GRANTED
-        if (Build.VERSION.SDK_INT >= 26) manager.createNotificationChannel(NotificationChannel(LSKF_CHANNEL,
-            context.getString(R.string.passwords_recoverable_vault_title), NotificationManager.IMPORTANCE_DEFAULT))
-        val channelEnabled = Build.VERSION.SDK_INT < 26 || manager.getNotificationChannel(LSKF_CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
-        if (!permission || !notifications.areNotificationsEnabled() || !channelEnabled) {
-            checkCurrent(fence); return fallback
-        }
-        val notification = NotificationCompat.Builder(context, LSKF_CHANNEL)
-            .setSmallIcon(android.R.drawable.ic_lock_lock)
-            .setContentTitle(context.getString(R.string.passwords_recoverable_vault_title))
-            .setContentText(context.getString(R.string.passwords_recoverable_vault_confirm))
-            .setContentIntent(resolution).setAutoCancel(true).setOnlyAlertOnce(true)
-            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setLocalOnly(true).setTimeoutAfter(120_000).build()
-        val tag = "folsom-lskf-" + MessageDigest.getInstance("SHA-256")
-            .digest((fence.userId + ":" + domainId).toByteArray()).joinToString("") { "%02x".format(it.toInt() and 255) }
-        authorize(); checkCurrent(fence)
-        try { notifications.notify(tag, 1, notification) }
-        catch (_: SecurityException) { authorize(); checkCurrent(fence); return fallback }
-        LocalKeyManager.getInstance(context).recordConsentNotificationPosted(fence.name, fence.userId, domainId, authorize = authorize)
-        authorize(); checkCurrent(fence)
-        // SUCCESS means the owner notification was posted; the PREPARED attempt has not granted consent.
-        return Status.SUCCESS
     }
 
     override fun canSilentlyAddGaiaPassword(callback: IBooleanCallback?, accountName: String?, metadata: ApiMetadata?) {
@@ -664,7 +692,21 @@ internal class KeyRetrievalServiceImpl(
     }
 
     override fun getProductDetails(callback: IByteArrayCallback?, accountName: String?, metadata: ApiMetadata?) {
-        callback?.onResult(Status.INTERNAL_ERROR, byteArrayOf(), ApiMetadata.DEFAULT)
+        if (accountName.isNullOrEmpty()) { callback?.onResult(Status(CommonStatusCodes.DEVELOPER_ERROR), byteArrayOf(), ApiMetadata.DEFAULT); return }
+        val fence = accountFence(accountName)
+        lifecycleScope.launch(Dispatchers.IO) {
+            var details = byteArrayOf()
+            val status = try {
+                checkCurrent(fence)
+                details = productDetails(getSecurityDomain(context, fence.name, sessionId, domainId).state)
+                checkCurrent(fence)
+                Status.SUCCESS
+            } catch (e: Exception) {
+                Log.w(TAG, "getProductDetails failed: ${e::class.simpleName}")
+                if (e is java.io.IOException) Status(CommonStatusCodes.NETWORK_ERROR) else Status(CommonStatusCodes.INTERNAL_ERROR)
+            }
+            try { callback?.onResult(status, details, ApiMetadata.DEFAULT) } catch (_: Exception) { }
+        }
     }
 
     override fun getProductKeysOperation(callback: IProductKeyCallback?, accountName: String?, accountName2: String?, metadata: ApiMetadata?) {

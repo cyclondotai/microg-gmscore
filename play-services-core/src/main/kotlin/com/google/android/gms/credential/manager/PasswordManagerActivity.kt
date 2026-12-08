@@ -660,8 +660,8 @@ class PasswordManagerActivity : PasswordOwnerActivity() {
             .putExtra(GenericActivity.EXTRA_ACCOUNT_ID, identity.userId)
             .putExtra(GenericActivity.EXTRA_SECURITY_DOMAIN, "chromesync")
             .putExtra(GenericActivity.EXTRA_OPERATION, 1)
-            .putExtra(GenericActivity.EXTRA_OFFER_RESET, false)
-            .putExtra(GenericActivity.EXTRA_PASSWORD_OWNER_RECOVERY, true))
+            // GMS offers a reset for every chromesync key retrieval.
+            .putExtra(GenericActivity.EXTRA_OFFER_RESET, true))
     }
     override fun onOwnerAuthenticated() {
         unlocked = true; message = null

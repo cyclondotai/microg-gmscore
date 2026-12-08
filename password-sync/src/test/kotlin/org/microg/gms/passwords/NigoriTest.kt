@@ -128,7 +128,8 @@ class NigoriTest {
         VaultKeys.unlockTrustedVault(metadata) { force -> attempts.add(force); listOf(shared.copyOf()) }.destroy()
         assertEquals(listOf(false), attempts)
         attempts.clear()
-        assertThrows(VaultLockedException::class.java) {
+        // GMS KEY_RETRIEVAL_REQUIRED (11014): the keys must be retrieved through recovery.
+        assertThrows(KeyRetrievalRequiredException::class.java) {
             VaultKeys.unlockTrustedVault(metadata) { force -> attempts.add(force); emptyList() }
         }
         assertEquals(listOf(false, true), attempts)

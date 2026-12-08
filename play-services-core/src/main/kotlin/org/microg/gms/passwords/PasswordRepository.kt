@@ -32,9 +32,9 @@ class PasswordRepository private constructor(context: Context, val account: Acco
 
     init {
         // Cyclon's device account has no password vault for anyone (CYC-927).
-        if (account.type != "com.google" || !accounts.getAccountsByType("com.google").contains(account) ||
-            !DeviceAccount.mayShow(this.context, account)) throw VaultLockedException()
-        userId = accounts.getUserData(account, "GoogleUserId")?.takeIf { it.isNotBlank() } ?: throw VaultLockedException()
+        if (account.type != "com.google" || !accounts.getAccountsByType("com.google").contains(account)) throw AccountUnavailableException()
+        if (!DeviceAccount.mayShow(this.context, account)) throw AccountAccessDeniedException()
+        userId = accounts.getUserData(account, "GoogleUserId")?.takeIf { it.isNotBlank() } ?: throw AccountUnavailableException()
         marker = hash("google:$userId")
         store = AndroidVaultStore(this.context, "google:$userId", ::checkAccount) { state ->
             if (!encryptionOwner && PasswordEncryptionState.fences(state.passwordEncryptionFlow)) throw PendingMutationException()
@@ -43,6 +43,8 @@ class PasswordRepository private constructor(context: Context, val account: Acco
     }
 
     override val enabled: Boolean get() = store.enabled
+    /** GMS has no password sync switch: a first-party call for an account subscribes it and turns its sync on. */
+    fun enableForFirstParty() { if (!enabled) setEnabled(true) }
     override fun setEnabled(value: Boolean): Unit = LocalKeyManager.getInstance(context).withRecoveryAuthority(account.name, userId) {
         checkAccount()
         store.setEnabled(value)
@@ -137,8 +139,8 @@ class PasswordRepository private constructor(context: Context, val account: Acco
         checkEnabled()
         val wrapper = Proto.decode(chromePassword)
         val data = PasswordData.decode(wrapper.one(1))
-        val local = wrapper.optional(3)
-        if (local != null && Proto.decode(local).optional(2) != null) throw ProtocolException()
+        // Like GMS, a synced account never stores the "previously associated sync account" (field 2) of Chrome's local data.
+        val local = wrapper.optional(3)?.let { Proto.decode(it).replace(2, null).encode() }
         val tag = data.tag()
         store.locked { session ->
             val state = session.load()
@@ -177,9 +179,15 @@ class PasswordRepository private constructor(context: Context, val account: Acco
 
     override fun delete(chromePassword: ByteArray) {
         checkEnabled()
-        val data = PasswordData.decode(Proto.decode(chromePassword).one(1))
-        localEngine().enqueue(MutationKind.DELETE, data.tag())
-        schedule()
+        val tag = PasswordData.decode(Proto.decode(chromePassword).one(1)).tag()
+        val queued = store.locked { session ->
+            val state = session.load()
+            // Deleting a password that is already gone succeeds without a change, as in GMS.
+            if (state.records.none { Proto.decode(it).optionalString(2) == tag } && state.mutations.none { it.tag == tag }) return@locked false
+            localEngine().enqueue(session, MutationKind.DELETE, tag)
+            true
+        }
+        if (queued) schedule()
     }
 
     /** Read only the authenticated server snapshot, not optimistic local edits. */
@@ -304,6 +312,10 @@ class PasswordRepository private constructor(context: Context, val account: Acco
         if (store.locked { it.load().preferenceParent == null }) refreshPreferences()
         return localPreferences().value(name)
     }
+    override fun cachedPreference(name: String): String? {
+        checkEnabled()
+        return localPreferences().value(name)
+    }
     override fun setPreference(name: String, value: String) {
         checkEnabled()
         if (store.locked { it.load().preferenceParent == null }) refreshPreferences()
@@ -386,14 +398,17 @@ class PasswordRepository private constructor(context: Context, val account: Acco
         } }
     }
     private fun checkTrustedVaultDomainAuthority() {
-        if (LocalKeyManager.getInstance(context).hasPendingDomainReset(account.name, "chromesync")) throw VaultLockedException()
+        if (LocalKeyManager.getInstance(context).hasPendingDomainReset(account.name, "chromesync")) throw KeyRetrievalRequiredException()
     }
     private fun unlock(metadata: ByteArray, customKey: ByteArray? = null, cachedTrustedKeys: List<ByteArray> = emptyList()): VaultKeys {
         val type = Proto.decode(Proto.decode(metadata).one(3)).integer(2)
         if (type == 5L) checkTrustedVaultDomainAuthority()
         return if (type == 5L) VaultKeys.unlockTrustedVault(metadata) { force ->
             checkEnabled(); checkTrustedVaultDomainAuthority()
-            if (!force && cachedTrustedKeys.isNotEmpty()) cachedTrustedKeys.map { it.copyOf() } else runBlocking {
+            // Keys a recovery page just delivered live in the local key store, next to any older cached copy.
+            if (!force && cachedTrustedKeys.isNotEmpty()) cachedTrustedKeys.map { it.copyOf() } + runCatching {
+                LocalKeyManager.getInstance(context).getKeysForDomain(account.name, "chromesync").mapNotNull { it.keyMaterial?.toByteArray() }
+            }.getOrDefault(emptyList()) else runBlocking {
                 LocalKeyManager.getInstance(context).getLocalKeysOrSync(context, account.name, "chromesync", "password-sync", forceRefresh = force,
                     validateLegacyKeys = { candidates ->
                         val raw = candidates.mapNotNull { it.keyMaterial?.toByteArray() }
@@ -429,17 +444,18 @@ class PasswordRepository private constructor(context: Context, val account: Acco
         setPackageSignature(Constants.GMS_PACKAGE_SIGNATURE_SHA1)
     }
     private fun checkAccount() {
-        if (!accounts.getAccountsByType("com.google").contains(account) || accounts.getUserData(account, "GoogleUserId") != userId ||
-            !DeviceAccount.mayShow(context, account)) throw VaultLockedException()
+        if (!accounts.getAccountsByType("com.google").contains(account) || accounts.getUserData(account, "GoogleUserId") != userId)
+            throw AccountUnavailableException()
+        if (!DeviceAccount.mayShow(context, account)) throw AccountAccessDeniedException()
     }
     private fun requireMetadata(state: VaultState): ByteArray {
         VaultRecovery.checkPendingPassphrase(state)
-        return state.metadata ?: throw VaultLockedException()
+        return state.metadata ?: throw VaultNotSyncedException()
     }
     private fun checkSnapshotParent(metadata: ByteArray) {
         if (expectedVaultParent != null && Proto.decode(metadata).string(1) != expectedVaultParent) throw VaultResetException()
     }
-    private fun checkEnabled() { checkAccount(); if (!enabled) throw VaultLockedException() }
+    private fun checkEnabled() { checkAccount(); if (!enabled) throw PasswordSyncDisabledException() }
     private fun localEngine() = VaultSync(PasswordApi(PasswordTransport { _, _ -> error("enqueue is local") }), store)
     private fun localPreferences() = PreferenceSync(PasswordApi(PasswordTransport { _, _ -> error("enqueue is local") }), store)
     override fun toString(): String = "PasswordRepository[redacted]"

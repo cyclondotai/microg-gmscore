@@ -1,115 +1,91 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package org.microg.gms.auth.folsom.ui
 
-import android.accounts.Account
-import android.accounts.AccountManager
+import android.content.Intent
 import android.os.Bundle
+import android.view.MotionEvent
 import android.view.View
-import android.widget.Button
-import android.widget.LinearLayout
-import android.widget.TextView
-import androidx.lifecycle.lifecycleScope
-import com.google.android.gms.R
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import org.microg.gms.auth.folsom.Keys
-import org.microg.gms.auth.folsom.utils.LocalKeyManager
-import org.microg.gms.passwords.PasswordOwnerActivity
-import org.microg.gms.passwords.PasswordRepository
-import org.microg.gms.passwords.VaultLockedException
-import org.microg.gms.passwords.VersionedTrustedVaultKey
+import android.view.WindowManager
+import androidx.appcompat.app.AppCompatActivity
+import org.microg.gms.auth.folsom.FolsomAndroidAdmission
+import org.microg.gms.auth.folsom.FolsomRecoveryRequest
+import org.microg.gms.auth.folsom.FolsomRecoveryUrl
+import org.microg.gms.auth.folsom.utils.FolsomDomainPolicy
+import org.microg.gms.passwords.rejectsPasswordTouch
+import java.util.UUID
 
-/** Account-bound recovery is a foreground owner action. Password recovery never offers a reset. */
-class GenericActivity : PasswordOwnerActivity() {
-    // Also opened for apps (passkeys, key retrieval), on whatever display they use.
-    override val ownerDisplayOnly get() = false
-    private lateinit var account: Account
-    private lateinit var accountId: String
-    private lateinit var domain: String
-    private var started = false
-    private var passwordRecovery = false
-    private var recoveryParent: String? = null
-    private val accounts get() = AccountManager.get(this)
+/**
+ * Folsom recovery (GMS 26.45.31 GenericActivity): key retrieval (operation 1), the degraded-recoverability fix (2)
+ * and initial enrollment (4) run in Google's recovery page. As in GMS, nothing cancels the flow while the user
+ * switches to another app for a second factor, rotates the phone or resizes the window; only the page, the back
+ * key or a failure ends it. The window stays FLAG_SECURE and the account's Gaia ID is checked on every bridge call.
+ */
+class GenericActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         setResult(RESULT_CANCELED)
         val name = intent.getStringExtra(EXTRA_ACCOUNT_NAME)
-        val selected = accounts.getAccountsByType("com.google").singleOrNull { it.name == name }
-        val id = selected?.let { accounts.getUserData(it, "GoogleUserId") }
         val domain = intent.getStringExtra(EXTRA_SECURITY_DOMAIN)
-        if (selected == null || id.isNullOrBlank() || domain.isNullOrBlank() || domain.length > 256) { finish(); return }
-        account = selected; accountId = id; this.domain = domain
-        passwordRecovery = intent.getBooleanExtra(EXTRA_PASSWORD_OWNER_RECOVERY, false)
+        val fence = try { FolsomAndroidAdmission.account(this, name ?: throw SecurityException()) } catch (_: Exception) { null }
         val expected = intent.getStringExtra(EXTRA_ACCOUNT_ID)
-        if (expected != null && expected != accountId || passwordRecovery && (domain != "chromesync" || expected.isNullOrBlank())) { finish(); return }
-        supportFragmentManager.fragments.toList().forEach { supportFragmentManager.beginTransaction().remove(it).commitNowAllowingStateLoss() }
+        val operation = intent.getIntExtra(EXTRA_OPERATION, FolsomRecoveryUrl.OPERATION_START_KEY_RETRIEVAL)
+        if (fence == null || domain == null || !FolsomDomainPolicy.valid(domain) || expected != null && expected != fence.userId ||
+            operation !in SUPPORTED_OPERATIONS) {
+            finishRecovery(RESULT_CANCELED, FolsomJsBridge.ERROR_INVALID_DATA); return
+        }
         if (android.os.Build.VERSION.SDK_INT >= 26)
             window.decorView.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
-        val layout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(32, 32, 32, 32) }
-        layout.addView(TextView(this).apply { setText(R.string.passwords_unlock_description) })
-        layout.addView(Button(this).apply { setText(R.string.passwords_unlock); setOnClickListener { authenticateOwner() } })
-        setContentView(layout)
-        authenticateOwner()
-    }
-    internal fun requireRecoveryOwner() {
-        requireOwner()
-        if (!accounts.getAccountsByType("com.google").contains(account) || accounts.getUserData(account, "GoogleUserId") != accountId) throw VaultLockedException()
-    }
-    internal fun saveRecoveredKeys(keys: List<Keys>) {
-        requireRecoveryOwner()
-        if (passwordRecovery) {
-            val versioned = ArrayList<VersionedTrustedVaultKey>()
-            try {
-                for (key in keys) {
-                    val raw = key.keyMaterial?.toByteArray() ?: throw VaultLockedException()
-                    try { versioned.add(VersionedTrustedVaultKey(key.keyVersion ?: throw VaultLockedException(), raw)) }
-                    finally { raw.fill(0) }
-                }
-                val parent = recoveryParent ?: throw VaultLockedException()
-                PasswordRepository(this, account, parent).acceptVersionedTrustedVaultKeys(versioned, parent, accountId,
-                    scheduleRefresh = false, authorize = ::requireRecoveryOwner)
-            } finally { versioned.forEach { it.destroy() } }
-        } else LocalKeyManager.getInstance(this).saveKeysForDomain(account.name, domain, keys, expectedUserId = accountId)
-        requireRecoveryOwner()
-    }
-    override fun onOwnerAuthenticated() {
-        try { requireRecoveryOwner() } catch (_: Exception) { finish(); return }
-        if (started) return
-        started = true
-        if (passwordRecovery) {
-            // Another process can hold the vault lock while syncing. Capture the birthday
-            // without blocking the owner UI, then check the owner again before opening it.
-            lifecycleScope.launch {
-                try {
-                    val parent = withContext(Dispatchers.IO) { PasswordRepository(this@GenericActivity, account).trustedVaultRecoveryParent(accountId) }
-                    requireRecoveryOwner(); recoveryParent = parent; showRecovery()
-                } catch (_: Exception) { finish() }
-            }
-        } else showRecovery()
-    }
-    private fun showRecovery() {
-        requireRecoveryOwner()
-        if (isFinishing || isDestroyed) return
-        supportFragmentManager.beginTransaction().replace(android.R.id.content, FolsomWebFragment.newInstance(
-            account.name, domain, intent.getIntExtra(EXTRA_OPERATION, 0),
-            intent.getStringExtra(EXTRA_SESSION_ID).orEmpty(),
-            if (passwordRecovery) false else intent.getBooleanExtra(EXTRA_OFFER_RESET, false), accountId)).commit()
-    }
-    override fun onOwnerAuthenticationFailed() { finish() }
-    override fun onOwnerLocked() {
-        if (started) {
-            supportFragmentManager.fragments.filterIsInstance<FolsomWebFragment>().forEach { it.cancelRecovery() }
-            finish()
+        // A recreated activity finds the retained fragment, and with it the same WebView, already added.
+        if (supportFragmentManager.findFragmentByTag(FRAGMENT_TAG) == null) {
+            val request = FolsomRecoveryRequest(
+                operation = operation,
+                domain = domain,
+                sessionId = intent.getStringExtra(EXTRA_SESSION_ID) ?: UUID.randomUUID().toString(),
+                offerReset = intent.getBooleanExtra(EXTRA_OFFER_RESET, false),
+                localKeyAvailable = intent.getBooleanExtra(EXTRA_LOCAL_KEY_AVAILABLE, false),
+                inlineLskfConsentPossible = intent.getBooleanExtra(EXTRA_INLINE_LSKF_CONSENT, false),
+                utmSource = intent.getStringExtra(EXTRA_UTM_SOURCE),
+                utmMedium = intent.getStringExtra(EXTRA_UTM_MEDIUM),
+                utmCampaign = intent.getStringExtra(EXTRA_UTM_CAMPAIGN),
+            )
+            supportFragmentManager.beginTransaction()
+                .replace(android.R.id.content, FolsomWebFragment.newInstance(request, fence.name), FRAGMENT_TAG)
+                .commit()
         }
     }
+
+    /** Taps through an overlay never reach the recovery page. */
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (rejectsPasswordTouch(event.flags)) return false
+        return super.dispatchTouchEvent(event)
+    }
+
+    internal fun finishRecovery(resultCode: Int, errorCode: Int?) {
+        if (isFinishing) return
+        if (resultCode != RESULT_OK && errorCode != null) setResult(resultCode, Intent().putExtra(EXTRA_ERROR_CODE, errorCode))
+        else setResult(resultCode)
+        finish()
+    }
+
     companion object {
         const val EXTRA_ACCOUNT_NAME = "account_name"
         const val EXTRA_SECURITY_DOMAIN = "security_domain"
         const val EXTRA_OPERATION = "operation"
         const val EXTRA_SESSION_ID = "session_id"
         const val EXTRA_OFFER_RESET = "offer_reset"
+        const val EXTRA_LOCAL_KEY_AVAILABLE = "local_key_available"
+        const val EXTRA_INLINE_LSKF_CONSENT = "is_inline_lskf_consent_possible"
+        const val EXTRA_UTM_SOURCE = "utm_source"
+        const val EXTRA_UTM_MEDIUM = "utm_medium"
+        const val EXTRA_UTM_CAMPAIGN = "utm_campaign"
         const val EXTRA_ACCOUNT_ID = "google_user_id"
-        const val EXTRA_PASSWORD_OWNER_RECOVERY = "password_owner_recovery"
+        const val EXTRA_ERROR_CODE = "com.google.android.gms.auth.folsom.EXTRA_ERROR_CODE"
+        private const val FRAGMENT_TAG = "webview_fragment"
+        private val SUPPORTED_OPERATIONS = setOf(
+            FolsomRecoveryUrl.OPERATION_START_KEY_RETRIEVAL,
+            FolsomRecoveryUrl.OPERATION_DEGRADED_RECOVERABILITY_FIX,
+            FolsomRecoveryUrl.OPERATION_INITIAL_ENROLLMENT,
+        )
     }
 }

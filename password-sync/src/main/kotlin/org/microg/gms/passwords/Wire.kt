@@ -132,3 +132,19 @@ class Proto private constructor(private val parts: List<Part>) {
 class ProtocolException : Exception("Invalid password protocol data")
 open class VaultLockedException(message: String = "Password vault requires owner authentication") : Exception(message)
 class PassphraseRequiredException : VaultLockedException("Password vault requires explicit sync passphrase")
+/** No trusted vault key unlocks the keybag; the account's keys must be retrieved through Folsom recovery. */
+class KeyRetrievalRequiredException : VaultLockedException("Password vault requires trusted vault key retrieval")
+/** No password metadata has been synced for the account yet. */
+class VaultNotSyncedException : VaultLockedException("Password vault has not synced yet")
+/** Password sync is switched off for the account. */
+class PasswordSyncDisabledException : VaultLockedException("Password sync is off for this account")
+/** The account may not hold a password vault (Cyclon's device account). */
+class AccountAccessDeniedException : VaultLockedException("Account has no password vault")
+/** The account is no longer on the device or has no Google identity. */
+class AccountUnavailableException : VaultLockedException("Password account unavailable")
+/** No OAuth token could be obtained; the account must sign in again. */
+class AuthTokenUnavailableException : VaultLockedException("Password sync needs the account to sign in again")
+/** A custom passphrase key does not decrypt the account's keybag. */
+class WrongPassphraseException : Exception("Wrong custom passphrase")
+/** A custom passphrase key was supplied but the account's keybag is not protected by a custom passphrase. */
+class NotCustomPassphraseException : Exception("Password vault does not use a custom passphrase")

@@ -14,6 +14,8 @@ interface PasswordVault {
     fun setCustomKey(encryption: ByteArray, mac: ByteArray)
     fun unlockPassphrase(password: ByteArray)
     fun getPreference(name: String): String?
+    /** The setting as last synced to this device, without contacting the server. */
+    fun cachedPreference(name: String): String? = getPreference(name)
     fun setPreference(name: String, value: String)
 }
 
