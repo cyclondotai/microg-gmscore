@@ -89,6 +89,9 @@ internal class AndroidProtectionKeyStore(private val context: Context) : Protect
     }
 }
 
+/** A decrypted Pairip VM key and whether its protection key was imported wrapped (KeyMint) or unwrapped. */
+internal data class AntiTamperKey(val bytes: ByteArray, val wrapped: Boolean)
+
 /**
  * Anti-tamper keys Google handed out, per package and version code, kept the way Phonesky keeps them: the protection
  * key sits in [keyStore] under `anti_tamper_protection_key_<package>_<versionCode>` and only the payload it encrypts is
@@ -96,13 +99,17 @@ internal class AndroidProtectionKeyStore(private val context: Context) : Protect
  */
 internal class AntiTamperKeyCache(private val prefs: SharedPreferences, private val keyStore: ProtectionKeyStore) {
 
-    /** The cached VM key, or null; an entry whose protection key is gone or no longer decrypts is dropped. */
-    fun load(packageName: String, versionCode: Int): ByteArray? {
+    /** The cached VM key and its import mode, or null; an entry whose protection key is gone or no longer decrypts is dropped. */
+    fun load(packageName: String, versionCode: Int): AntiTamperKey? {
         val stored = prefs.getString(entryKey(packageName, versionCode), null) ?: return null
         return try {
+            val mode = stored.substringBefore(':', "")
             val payload = Base64.getDecoder().decode(stored.substringAfter(':'))
             val protectionKey = keyStore.key(alias(packageName, versionCode)) ?: error("Protection key missing")
-            SecureDataTransferClient.decryptKeyPayload(payload, protectionKey)
+            AntiTamperKey(
+                bytes = SecureDataTransferClient.decryptKeyPayload(payload, protectionKey),
+                wrapped = mode == MODE_WRAPPED,
+            )
         } catch (e: Exception) {
             Log.w(TAG, "Dropping cached anti-tamper key for $packageName:$versionCode (${e.javaClass.simpleName})")
             evict(packageName, versionCode)
@@ -114,7 +121,7 @@ internal class AntiTamperKeyCache(private val prefs: SharedPreferences, private 
      * Imports the protection key of a successful answer, decrypts the VM key with it and caches the payload. Throws when
      * a wrapped protection key cannot be imported or used, so the caller can ask again without a wrapping key.
      */
-    fun store(packageName: String, versionCode: Int, keyData: AntiTamperEncryptionKeyData): ByteArray {
+    fun store(packageName: String, versionCode: Int, keyData: AntiTamperEncryptionKeyData): AntiTamperKey {
         require(keyData.status == SecureDataTransferClient.STATUS_SUCCESS) { "Not a key: status ${keyData.status}" }
         val payload = keyData.encrypted_key_payload?.toByteArray() ?: error("No encrypted key payload")
         val alias = alias(packageName, versionCode)
@@ -142,7 +149,10 @@ internal class AntiTamperKeyCache(private val prefs: SharedPreferences, private 
                     // The answer is still good: hand it out, but keep nothing that would need the key in the clear.
                     Log.w(TAG, "Could not keep the protection key for $packageName:$versionCode (${e.javaClass.simpleName})")
                     runCatching { keyStore.delete(alias) }
-                    return SecureDataTransferClient.decryptKeyPayload(payload, SecretKeySpec(rawProtectionKey, "AES"))
+                    return AntiTamperKey(
+                        bytes = SecureDataTransferClient.decryptKeyPayload(payload, SecretKeySpec(rawProtectionKey, "AES")),
+                        wrapped = false,
+                    )
                 }
             }
             else -> error("No protection key")
@@ -155,7 +165,7 @@ internal class AntiTamperKeyCache(private val prefs: SharedPreferences, private 
         for (entry in stale) {
             entry.substringAfter(':').toIntOrNull()?.let { runCatching { keyStore.delete(alias(packageName, it)) } }
         }
-        return key
+        return AntiTamperKey(bytes = key, wrapped = mode == MODE_WRAPPED)
     }
 
     fun evict(packageName: String, versionCode: Int) {

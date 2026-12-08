@@ -58,7 +58,9 @@ class AntiTamperKeyRepositoryTest {
 
     @Test
     fun wrappedProtectionKeyIsKeptInTheKeyStoreAndOnlyThePayloadInPreferences() = runBlocking {
-        assertArrayEquals(vmKey, repository.rawKey(PACKAGE, VERSION))
+        val first = repository.rawKey(PACKAGE, VERSION)!!
+        assertArrayEquals(vmKey, first.bytes)
+        assertTrue(first.wrapped)
         assertEquals(1, fetches.size)
         assertArrayEquals(keyStore.spki, fetches.single())
         assertTrue(keyStore.wrappedImports.contains(ALIAS))
@@ -69,35 +71,45 @@ class AntiTamperKeyRepositoryTest {
         assertFalse(stored.contains(Base64.getEncoder().encodeToString(vmKey)))
         assertFalse(stored.contains(Base64.getEncoder().encodeToString(protectionKey)))
 
-        assertArrayEquals(vmKey, repository.rawKey(PACKAGE, VERSION))
+        val cached = repository.rawKey(PACKAGE, VERSION)!!
+        assertArrayEquals(vmKey, cached.bytes)
+        assertTrue(cached.wrapped)
         assertEquals("a cached key is not fetched again", 1, fetches.size)
     }
 
     @Test
     fun unusableWrappedKeyAsksOnceMoreWithoutAWrappingKey() = runBlocking {
         keyStore.failWrappedImport = true
-        assertArrayEquals(vmKey, repository.rawKey(PACKAGE, VERSION))
+        val first = repository.rawKey(PACKAGE, VERSION)!!
+        assertArrayEquals(vmKey, first.bytes)
+        assertFalse(first.wrapped)
         assertEquals(2, fetches.size)
         assertArrayEquals(keyStore.spki, fetches[0])
         assertNull(fetches[1])
         assertTrue(prefs.getString("$PACKAGE:$VERSION", null)!!.startsWith("unwrapped:"))
         assertTrue("the unwrapped protection key is imported", keyStore.unwrappedImports.contains(ALIAS))
 
-        assertArrayEquals(vmKey, repository.rawKey(PACKAGE, VERSION))
+        val cached = repository.rawKey(PACKAGE, VERSION)!!
+        assertArrayEquals(vmKey, cached.bytes)
+        assertFalse(cached.wrapped)
         assertEquals(2, fetches.size)
     }
 
     @Test
     fun wrappedPayloadThatDoesNotDecryptAlsoFallsBack() = runBlocking {
         answer = { wrappingKey -> if (wrappingKey != null) success(wrapped = true, payloadKey = random(32)) else success(wrapped = false) }
-        assertArrayEquals(vmKey, repository.rawKey(PACKAGE, VERSION))
+        val result = repository.rawKey(PACKAGE, VERSION)!!
+        assertArrayEquals(vmKey, result.bytes)
+        assertFalse(result.wrapped)
         assertEquals(listOf(true, false), fetches.map { it != null })
     }
 
     @Test
     fun withoutHardwareKeystoreAsksUnwrappedOnly() = runBlocking {
         keyStore.spki = null
-        assertArrayEquals(vmKey, repository.rawKey(PACKAGE, VERSION))
+        val result = repository.rawKey(PACKAGE, VERSION)!!
+        assertArrayEquals(vmKey, result.bytes)
+        assertFalse(result.wrapped)
         assertEquals(1, fetches.size)
         assertNull(fetches.single())
     }
@@ -105,7 +117,9 @@ class AntiTamperKeyRepositoryTest {
     @Test
     fun wrappingKeyFailureAsksUnwrappedOnly() = runBlocking {
         keyStore.failWrappingKey = true
-        assertArrayEquals(vmKey, repository.rawKey(PACKAGE, VERSION))
+        val result = repository.rawKey(PACKAGE, VERSION)!!
+        assertArrayEquals(vmKey, result.bytes)
+        assertFalse(result.wrapped)
         assertEquals(1, fetches.size)
         assertNull(fetches.single())
     }
@@ -124,14 +138,14 @@ class AntiTamperKeyRepositoryTest {
             assertTrue(prefs.all.isEmpty())
         }
         answer = { wrappingKey -> success(wrapped = wrappingKey != null) }
-        assertArrayEquals(vmKey, repository.rawKey(PACKAGE, VERSION))
+        assertArrayEquals(vmKey, repository.rawKey(PACKAGE, VERSION)!!.bytes)
     }
 
     @Test
     fun evictedProtectionKeyIsFetchedAgain() = runBlocking {
         repository.rawKey(PACKAGE, VERSION)
         keyStore.keys.remove(ALIAS)
-        assertArrayEquals(vmKey, repository.rawKey(PACKAGE, VERSION))
+        assertArrayEquals(vmKey, repository.rawKey(PACKAGE, VERSION)!!.bytes)
         assertEquals(2, fetches.size)
     }
 
@@ -139,7 +153,7 @@ class AntiTamperKeyRepositoryTest {
     fun corruptedEntryIsDroppedAndFetchedAgain() = runBlocking {
         repository.rawKey(PACKAGE, VERSION)
         prefs.edit().putString("$PACKAGE:$VERSION", "wrapped:" + Base64.getEncoder().encodeToString(random(44))).commit()
-        assertArrayEquals(vmKey, repository.rawKey(PACKAGE, VERSION))
+        assertArrayEquals(vmKey, repository.rawKey(PACKAGE, VERSION)!!.bytes)
         assertEquals(2, fetches.size)
     }
 
@@ -147,10 +161,12 @@ class AntiTamperKeyRepositoryTest {
     fun keyStoreThatCannotKeepTheKeyStillAnswersWithoutCaching() = runBlocking {
         keyStore.spki = null
         keyStore.failUnwrappedImport = true
-        assertArrayEquals(vmKey, repository.rawKey(PACKAGE, VERSION))
+        val first = repository.rawKey(PACKAGE, VERSION)!!
+        assertArrayEquals(vmKey, first.bytes)
+        assertFalse(first.wrapped)
         assertTrue(prefs.all.isEmpty())
         assertFalse(keyStore.keys.containsKey(ALIAS))
-        assertArrayEquals(vmKey, repository.rawKey(PACKAGE, VERSION))
+        assertArrayEquals(vmKey, repository.rawKey(PACKAGE, VERSION)!!.bytes)
         assertEquals(2, fetches.size)
     }
 
@@ -173,11 +189,42 @@ class AntiTamperKeyRepositoryTest {
             while (fetches.isEmpty()) Thread.sleep(5)
             Thread.sleep(100) // let the other three queue behind the first
             gate.complete(Unit)
-            calls.forEach { assertArrayEquals(vmKey, it.get(10, TimeUnit.SECONDS)) }
+            calls.forEach { assertArrayEquals(vmKey, it.get(10, TimeUnit.SECONDS)!!.bytes) }
         } finally {
             pool.shutdownNow()
         }
         assertEquals(1, fetches.size)
+    }
+
+    @Test
+    fun concurrentWaitersShareRefusalsAndFailuresWithoutRefetching() {
+        val gate = CompletableDeferred<Unit>()
+        answer = { gate.await(); AntiTamperEncryptionKeyData.Builder().status(SecureDataTransferClient.STATUS_NOT_TRUSTED).build() }
+        val pool = Executors.newFixedThreadPool(4)
+        try {
+            val calls = (1..4).map { pool.submit(Callable { runBlocking { repository.rawKey(PACKAGE, VERSION) } }) }
+            while (fetches.isEmpty()) Thread.sleep(5)
+            Thread.sleep(100)
+            gate.complete(Unit)
+            calls.forEach { assertNull(it.get(10, TimeUnit.SECONDS)) }
+            assertEquals("concurrent waiters share a refusal", 1, fetches.size)
+
+            // A later independent request retries cleanly.
+            val failGate = CompletableDeferred<Unit>()
+            answer = { failGate.await(); throw IOException("offline") }
+            val failCalls = (1..4).map {
+                pool.submit(Callable {
+                    runCatching { runBlocking { repository.rawKey(PACKAGE, VERSION) } }.exceptionOrNull()
+                })
+            }
+            while (fetches.size < 2) Thread.sleep(5)
+            Thread.sleep(100)
+            failGate.complete(Unit)
+            failCalls.forEach { assertTrue(it.get(10, TimeUnit.SECONDS) is IOException) }
+            assertEquals("concurrent waiters share a failure", 2, fetches.size)
+        } finally {
+            pool.shutdownNow()
+        }
     }
 
     @Test

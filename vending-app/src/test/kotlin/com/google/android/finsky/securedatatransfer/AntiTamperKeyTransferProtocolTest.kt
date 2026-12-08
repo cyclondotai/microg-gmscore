@@ -37,6 +37,7 @@ import java.util.concurrent.TimeUnit
 class AntiTamperKeyTransferProtocolTest {
     private val context: Context get() = RuntimeEnvironment.getApplication()
     private val scope = CoroutineScope(SupervisorJob())
+    private val fetchScope = CoroutineScope(SupervisorJob())
     private val vmKey = ByteArray(32).also(SecureRandom()::nextBytes)
     private val callerKey = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
     private val keyRequests = Collections.synchronizedList(mutableListOf<Pair<String, Int>>())
@@ -44,16 +45,23 @@ class AntiTamperKeyTransferProtocolTest {
     @After
     fun tearDown() {
         scope.cancel()
+        fetchScope.cancel()
     }
 
     private fun protocol(
         timeoutMs: Long = 5_000,
         checkCallingPackage: (String?) -> String? = { it },
-        rawKey: suspend (String, Int) -> ByteArray? = { _, _ -> vmKey },
-    ) = AntiTamperKeyTransferProtocol(scope, checkCallingPackage, { packageName, versionCode ->
-        keyRequests += packageName to versionCode
-        rawKey(packageName, versionCode)
-    }, timeoutMs)
+        rawKey: suspend (String, Int) -> AntiTamperKey? = { _, _ -> AntiTamperKey(vmKey, wrapped = true) },
+    ) = AntiTamperKeyTransferProtocol(
+        deliveryScope = scope,
+        fetchScope = fetchScope,
+        checkCallingPackage = checkCallingPackage,
+        rawKey = { packageName, versionCode ->
+            keyRequests += packageName to versionCode
+            rawKey(packageName, versionCode)
+        },
+        timeoutMs = timeoutMs,
+    )
 
     @Test
     fun reportsItsDescriptor() {
@@ -101,6 +109,16 @@ class AntiTamperKeyTransferProtocolTest {
     }
 
     @Test
+    fun wrappedRequestGetsUnwrappedKeyWhenProtectionKeyCameBackUnwrapped() {
+        val listener = Listener()
+        val proto = protocol(rawKey = { _, _ -> AntiTamperKey(vmKey, wrapped = false) })
+        assertTrue(transact(proto, 1, wrappingKey = callerKey.public.encoded, listener = listener, trailing = 0))
+        val result = listener.single()
+        assertEquals(setOf("UNWRAPPED_KEY"), result.keySet())
+        assertArrayEquals(vmKey, result.getByteArray("UNWRAPPED_KEY"))
+    }
+
+    @Test
     fun refusesAPackageOfAnotherUid() {
         // The real check: Robolectric's caller is this test app, not the package it claims.
         val protocol = protocol(checkCallingPackage = { PackageUtils.getAndCheckCallingPackage(context, it) })
@@ -116,7 +134,7 @@ class AntiTamperKeyTransferProtocolTest {
 
     @Test
     fun refusedOrFailedRequestsAnswerAnEmptyBundleOnce() {
-        val cases = listOf<suspend (String, Int) -> ByteArray?>(
+        val cases = listOf<suspend (String, Int) -> AntiTamperKey?>(
             { _, _ -> null },
             { _, _ -> throw IOException("offline") },
             { _, _ -> throw IllegalStateException("bad answer") },
@@ -129,10 +147,24 @@ class AntiTamperKeyTransferProtocolTest {
     }
 
     @Test
-    fun timeoutAnswersAnEmptyBundleOnce() {
+    fun timeoutAnswersAnEmptyBundleOnceAndFetchSurvivesServiceShutdown() {
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val completed = kotlinx.coroutines.CompletableDeferred<Boolean>()
         val listener = Listener()
-        assertTrue(transact(protocol(timeoutMs = 200, rawKey = { _, _ -> awaitCancellation() }), 2, listener = listener, trailing = 1))
-        assertTrue(listener.single(extraWaitMs = 500).isEmpty)
+        val proto = protocol(
+            timeoutMs = 150,
+            rawKey = { _, _ ->
+                gate.await()
+                completed.complete(true)
+                AntiTamperKey(vmKey, wrapped = true)
+            },
+        )
+        assertTrue(transact(proto, 2, listener = listener, trailing = 1))
+        assertTrue(listener.single(extraWaitMs = 300).isEmpty)
+        // Closing the app drops the binding and cancels deliveryScope, while fetchScope keeps the fetch alive.
+        scope.cancel()
+        gate.complete(Unit)
+        assertTrue(kotlinx.coroutines.runBlocking { kotlinx.coroutines.withTimeout(5_000) { completed.await() } })
     }
 
     @Test

@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: Apache-2.0 */
 package com.google.android.finsky.securedatatransfer
 
+import android.content.Context
 import android.content.Intent
 import android.os.Binder
 import android.os.Bundle
@@ -14,6 +15,7 @@ import com.google.crypto.tink.config.TinkConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -29,13 +31,10 @@ private const val TAG = "AntiTamperKeyTransfer"
  */
 class AntiTamperKeyTransferService : LifecycleService() {
     private val protocol by lazy {
-        val keyStore = AndroidProtectionKeyStore(this)
-        val cache = AntiTamperKeyCache(getSharedPreferences(AntiTamperKeyCache.PREFERENCES, MODE_PRIVATE), keyStore)
-        val repository = AntiTamperKeyRepository(cache, keyStore) { packageName, versionCode, wrappingKey ->
-            SecureDataTransferClient.getAntiTamperKeyData(this, packageName, versionCode, wrappingKey)
-        }
+        val repository = sharedRepository(applicationContext)
         AntiTamperKeyTransferProtocol(
-            scope = lifecycleScope,
+            deliveryScope = lifecycleScope,
+            fetchScope = processFetchScope,
             checkCallingPackage = { PackageUtils.getAndCheckCallingPackage(this, it) },
             rawKey = repository::rawKey,
         )
@@ -47,6 +46,29 @@ class AntiTamperKeyTransferService : LifecycleService() {
         TinkConfig.register()
         return protocol
     }
+
+    companion object {
+        // Detached from the service lifecycle so a slow first fetch that outlives the 45 s reply deadline keeps
+        // running after the app closes/unbinds and caches the key for the next launch.
+        private val processFetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        @Volatile
+        private var repositoryInstance: AntiTamperKeyRepository? = null
+
+        private fun sharedRepository(appContext: Context): AntiTamperKeyRepository =
+            repositoryInstance ?: synchronized(this) {
+                repositoryInstance ?: run {
+                    val keyStore = AndroidProtectionKeyStore(appContext)
+                    val cache = AntiTamperKeyCache(
+                        appContext.getSharedPreferences(AntiTamperKeyCache.PREFERENCES, MODE_PRIVATE),
+                        keyStore,
+                    )
+                    AntiTamperKeyRepository(cache, keyStore) { packageName, versionCode, wrappingKey ->
+                        SecureDataTransferClient.getAntiTamperKeyData(appContext, packageName, versionCode, wrappingKey)
+                    }.also { repositoryInstance = it }
+                }
+            }
+    }
 }
 
 /**
@@ -55,10 +77,11 @@ class AntiTamperKeyTransferService : LifecycleService() {
  * one `onCompleted` within [timeoutMs]: the key, or an empty Bundle that shows the app's own error dialog.
  */
 internal class AntiTamperKeyTransferProtocol(
-    private val scope: CoroutineScope,
+    private val deliveryScope: CoroutineScope,
+    private val fetchScope: CoroutineScope = deliveryScope,
     /** The verified calling package for the claimed one, on the binder thread; throws or returns null to refuse. */
     private val checkCallingPackage: (String?) -> String?,
-    private val rawKey: suspend (packageName: String, versionCode: Int) -> ByteArray?,
+    private val rawKey: suspend (packageName: String, versionCode: Int) -> AntiTamperKey?,
     private val timeoutMs: Long = RESULT_TIMEOUT_MS,
 ) : Binder() {
     init {
@@ -108,14 +131,15 @@ internal class AntiTamperKeyTransferProtocol(
         fun deliverOnce(result: Bundle) {
             if (delivered.compareAndSet(false, true)) deliver(listener, result)
         }
-        // A fetch that outlives the timeout keeps going, so the app's next start finds its key cached.
-        val work = scope.async(Dispatchers.IO) { answer(request) }
-        scope.launch(Dispatchers.IO) {
+        // Run the fetch in fetchScope so a slow fetch that outlives timeoutMs or service destruction keeps running
+        // and populates the cache for the app's next launch.
+        val work = fetchScope.async(Dispatchers.IO) { answer(request) }
+        deliveryScope.launch(Dispatchers.IO) {
             val result = withTimeoutOrNull(timeoutMs) { work.await() }
             if (result == null) Log.w(TAG, "Anti-tamper key for ${request.packageName}:${request.versionCode} timed out")
             deliverOnce(result ?: Bundle())
         }.invokeOnCompletion {
-            // Also answers when the service's scope is cancelled before or while the call runs.
+            // Also answers when the service's deliveryScope is cancelled before or while the call runs.
             deliverOnce(Bundle())
         }
     }
@@ -124,14 +148,16 @@ internal class AntiTamperKeyTransferProtocol(
         val key = rawKey(request.packageName, request.versionCode)
         when {
             key == null -> Bundle()
-            request.wrappingKey != null && request.wrappingKey.isNotEmpty() -> try {
-                Bundle().apply { putByteArray(KEY_WRAPPED_KEY, SecureKeyWrapperEncoder.wrap(key, request.wrappingKey)) }
+            // Match Phonesky's unwrapped-import parity: if our own protection key fell back to unwrapped, do not
+            // send WRAPPED_KEY (the device's KeyMint likely rejects wrapped imports inside the app too).
+            key.wrapped && request.wrappingKey != null && request.wrappingKey.isNotEmpty() -> try {
+                Bundle().apply { putByteArray(KEY_WRAPPED_KEY, SecureKeyWrapperEncoder.wrap(key.bytes, request.wrappingKey)) }
             } catch (e: Exception) {
                 // Pairip takes an unwrapped key on either transaction.
                 Log.w(TAG, "Could not wrap the key for ${request.packageName} (${e.javaClass.simpleName}); sending it unwrapped")
-                Bundle().apply { putByteArray(KEY_UNWRAPPED_KEY, key) }
+                Bundle().apply { putByteArray(KEY_UNWRAPPED_KEY, key.bytes) }
             }
-            else -> Bundle().apply { putByteArray(KEY_UNWRAPPED_KEY, key) }
+            else -> Bundle().apply { putByteArray(KEY_UNWRAPPED_KEY, key.bytes) }
         }
     } catch (e: CancellationException) {
         throw e

@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: Apache-2.0 */
 package com.google.android.finsky.securedatatransfer
 
+import android.accounts.AccountManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.util.Base64
@@ -24,6 +25,7 @@ import com.google.android.finsky.PlayIntegrityAccountResolution
 import com.google.android.finsky.PlayProtectDetails
 import com.google.android.finsky.PlayProtectState
 import com.google.android.finsky.TestErrorType
+import com.google.android.finsky.anonymousIntegrityAccountName
 import com.google.android.finsky.buildClientKeyExtend
 import com.google.android.finsky.buildInstallSourceMetaData
 import com.google.android.finsky.encodeBase64
@@ -63,6 +65,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okio.ByteString.Companion.toByteString
+import org.microg.vending.billing.DEFAULT_ACCOUNT_TYPE
 import org.microg.vending.billing.GServices
 import org.microg.vending.proto.Timestamp
 import java.io.ByteArrayOutputStream
@@ -103,6 +106,7 @@ internal object SecureDataTransferClient {
 
     /** Google's front end refuses `application/grpc+proto` with HTTP 400. */
     private const val GRPC_CONTENT_TYPE = "application/grpc"
+    private const val GRPC_STATUS_UNAUTHENTICATED = 16
     internal const val REQUEST_HEADER_EXTENSION = "x-goog-ext-481690214-bin"
     private const val GCM_IV_BYTES = 12
     private const val GCM_TAG_BITS = 128
@@ -124,10 +128,7 @@ internal object SecureDataTransferClient {
         wrappingKey: ByteArray?,
     ): AntiTamperEncryptionKeyData = withContext(Dispatchers.IO) {
         val androidId = GServices.getString(context.contentResolver, "android_id", "1")?.toLongOrNull() ?: 1L
-        // The app's own license decides the answer: licensed personal accounts first, then a free license, then the
-        // anonymous session Aurora installed the app with.
-        val auth = resolvePlayIntegrityAuth(context, packageName, versionCode)
-        if (auth.authToken.isEmpty()) throw SecureDataTransferException("No Play account for $packageName")
+        val auth = resolveAuth(context, packageName, versionCode)
         val wrapping = wrappingKey?.takeIf { it.isNotEmpty() }
         val requestHash = computeRequestHash(androidId, wrapping, listOf(packageName to versionCode))
         val integrityToken = mintIntegrityToken(context, requestHash, auth)
@@ -156,10 +157,15 @@ internal object SecureDataTransferClient {
         val message = httpClient.newCall(httpRequest).await().use { response ->
             val body = response.body?.bytes() ?: ByteArray(0)
             val trailers = runCatching { response.trailers() }.getOrNull()
+            val grpcStatusHeader = trailers?.get("grpc-status") ?: response.header("grpc-status")
+            val grpcStatusInt = grpcStatusHeader?.trim()?.toIntOrNull()
+            if (response.code == 401 || grpcStatusInt == GRPC_STATUS_UNAUTHENTICATED) {
+                invalidateAuthToken(context, auth)
+            }
             decodeUnaryResponse(
                 httpCode = response.code,
                 body = body,
-                grpcStatus = trailers?.get("grpc-status") ?: response.header("grpc-status"),
+                grpcStatus = grpcStatusHeader,
                 grpcMessage = trailers?.get("grpc-message") ?: response.header("grpc-message"),
             )
         }
@@ -324,8 +330,8 @@ internal object SecureDataTransferClient {
             requestIntermediateIntegrity(context, auth.authToken, intermediateRequest)
                 .intermediateIntegrityResponseWrapper?.intermediateIntegrityResponse ?: IntermediateIntegrityResponse()
         } catch (e: ClientRequestException) {
-            if (e.response.status.value == 401 && isAnonymousIntegrityAccount(auth.accountName)) {
-                DefaultAuroraAnonymousAuth.invalidateToken(context, auth.authToken)
+            if (e.response.status.value == 401) {
+                invalidateAuthToken(context, auth)
             }
             throw e
         }
@@ -386,6 +392,34 @@ internal object SecureDataTransferClient {
                 ?.toByteString()
         }.build()
         return Base64.encodeToString(token.encode(), Base64.NO_PADDING or Base64.NO_WRAP or Base64.URL_SAFE)
+    }
+
+    private suspend fun resolveAuth(
+        context: Context,
+        packageName: String,
+        versionCode: Int,
+    ): PlayIntegrityAccountResolution {
+        val resolved = resolvePlayIntegrityAuth(context, packageName, versionCode)
+        if (resolved.authToken.isNotEmpty()) return resolved
+        // When no personal account is signed in and licensing is off, resolvePlayIntegrityAuth returns an empty token
+        // without trying the anonymous Aurora session; fall back to it here so Pairip apps still work.
+        val session = runCatching { DefaultAuroraAnonymousAuth.getSession(context) }.getOrNull()
+        val token = session?.authData?.authToken.orEmpty()
+        if (token.isEmpty()) throw SecureDataTransferException("No Play account for $packageName")
+        return PlayIntegrityAccountResolution(
+            accountName = anonymousIntegrityAccountName(session!!.authData.email),
+            authToken = token,
+            licensed = false,
+        )
+    }
+
+    private suspend fun invalidateAuthToken(context: Context, auth: PlayIntegrityAccountResolution) {
+        if (auth.authToken.isEmpty()) return
+        if (isAnonymousIntegrityAccount(auth.accountName)) {
+            DefaultAuroraAnonymousAuth.invalidateToken(context, auth.authToken)
+        } else {
+            runCatching { AccountManager.get(context).invalidateAuthToken(DEFAULT_ACCOUNT_TYPE, auth.authToken) }
+        }
     }
 
     private suspend fun Call.await(): Response = suspendCancellableCoroutine { continuation ->
