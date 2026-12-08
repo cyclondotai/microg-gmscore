@@ -22,8 +22,11 @@ import androidx.core.content.pm.PackageInfoCompat
 import com.google.android.finsky.splitinstallservice.PackageComponent
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.microg.vending.billing.core.HttpClient
+import org.microg.vending.billing.core.HttpDownloadException
 import org.microg.vending.enterprise.CommitingSession
 import org.microg.vending.enterprise.Downloading
 import org.microg.vending.enterprise.InstallComplete
@@ -33,6 +36,15 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
 import java.io.OutputStream
+import java.util.concurrent.ConcurrentHashMap
+
+private val packageInstallLocks = ConcurrentHashMap<String, Mutex>()
+internal val activeInstallSessionIds: MutableSet<Int> = ConcurrentHashMap.newKeySet()
+
+private fun packageInstallMutex(packageName: String): Mutex =
+    packageInstallLocks.computeIfAbsent(packageName) { Mutex() }
+
+internal class PackageInstallFailureException(message: String) : RuntimeException(message)
 
 @RequiresApi(21)
 internal suspend fun Context.installPackages(
@@ -78,33 +90,60 @@ internal suspend fun Context.installPackagesFromNetwork(
     ) {downloadedBytes, notifyId, fileName, to ->
         val component = components.find { it.componentName == fileName }!!
         Log.v(TAG, "installing $fileName for $packageName from network apk size:" + component.size + " downloaded: " + downloadedBytes)
+        if (downloadedBytes > component.size) {
+            throw IOException("Staged component $fileName exceeds expected size (${component.size})")
+        }
         if (downloadedBytes < component.size) {
             // Emit progress for the first time as soon as possible, before any network interaction
             emitProgress(notifyId, Downloading(
                     bytesDownloaded = downloadProgress.values.sum(),
                     bytesTotal = components.sumOf { it.size }
             ))
-            httpClient.download(component.url, to, downloadedBytes = downloadedBytes) { progress ->
+            httpClient.download(
+                url = component.url,
+                downloadTo = to,
+                downloadedBytes = downloadedBytes,
+                expectedBytes = component.size,
+            ) { progress ->
                 downloadProgress[component] = progress
                 emitProgress(notifyId, Downloading(
                         bytesDownloaded = downloadProgress.values.sum(),
                         bytesTotal = components.sumOf { it.size }
                 ))
             }
+        } else {
+            downloadProgress[component] = downloadedBytes
         }
     }
 }
 
 @RequiresApi(21)
-private suspend fun Context.installPackagesInternal(
+private suspend fun readStagedComponentSize(session: PackageInstaller.Session, component: String): Long {
+    val inputStream = session.openRead(component)
+    return withContext(Dispatchers.IO) {
+        inputStream.use { stream ->
+            val buffer = ByteArray(4096)
+            var total = 0L
+            var bytesRead: Int
+            while (stream.read(buffer).also { bytesRead = it } != -1) {
+                total += bytesRead
+            }
+            total
+        }
+    }
+}
+
+@RequiresApi(21)
+internal suspend fun Context.installPackagesInternal(
         packageName: String,
         componentNames: List<String>,
         notifyId: Int,
         isUpdate: Boolean = false,
         splitInstall: Boolean = false,
         emitProgress: (notifyId: Int, InstallProgress) -> Unit = { _, _ -> },
+        readComponentSize: suspend (PackageInstaller.Session, String) -> Long = ::readStagedComponentSize,
         writeComponent: suspend (downloadedBytes: Long, notifyId: Int, componentName: String, to: OutputStream) -> Unit
-) {
+) = packageInstallMutex(packageName).withLock {
     Log.v(TAG, "installPackages start $packageName")
     //Some systems are unable to retrieve information about installed apps, making the `installed` status unreliable.
     val installed = packageManager.getInstalledPackages(0).any {
@@ -131,76 +170,74 @@ private suspend fun Context.installPackagesInternal(
     } catch (e: Exception) {
         Log.w(TAG, "Error setting dontKillApp", e)
     }
-    var sessionId: Int
+    var sessionId = -1
     var session: PackageInstaller.Session? = null
     var committed = false
+    var registeredCallback: SessionResultReceiver.OnResult? = null
     try {
-        val sessionInfo = packageInstaller.findReusableSession(key)
-        // This needs to be handled to prevent reusing sessions that are not in the active state,
-        // which could cause `openRead` to throw an error.
-        val existingSessionId = if (sessionInfo != null && sessionInfo.isActive) {
-            sessionInfo.sessionId
-        } else {
-            Log.w(TAG, "installPackagesInternal my session fail")
-            null
-        }
-        sessionId = existingSessionId ?: packageInstaller.createSession(params)
+        val reusable = packageInstaller.findReusableSession(key)
+        sessionId = reusable?.sessionId ?: packageInstaller.createSession(params)
+        activeInstallSessionIds.add(sessionId)
         for (info in packageInstaller.mySessions) {
             Log.d(TAG, "id=${info.sessionId}, createdBy=${info.appLabel}, isActive=${info.isActive}")
         }
         Log.d(TAG, "installPackagesInternal sessionId: $sessionId")
         session = packageInstaller.openSession(sessionId)
 
-        for (component in componentNames) {
-            val currentSize: Long = try {
-                val inputStream = session!!.openRead(component)
-                val totalSize = withContext(Dispatchers.IO) {
-                    val buffer = ByteArray(4096)
-                    var total = 0L
-                    var bytesRead: Int
-                    while (inputStream.read(buffer).also { bytesRead = it } != -1) {
-                        total += bytesRead
-                    }
-                    inputStream.close()
-                    total
+        var replacementAttempts = 0
+        while (true) {
+            var restartWithFreshSession = false
+            for (component in componentNames) {
+                val currentSize: Long = try {
+                    readComponentSize(session!!, component)
+                } catch (e: IOException) {
+                    Log.w(TAG, "installPackagesInternal session open read error, ${e.message}")
+                    0L
+                } catch (e: SecurityException) {
+                    Log.w(TAG, "installPackagesInternal session open read error, ${e.message}")
+                    // Handling java.lang.SecurityException: openRead not allowed after commit.
+                    // Abandon the unusable session and restart from the first component so earlier splits are not lost.
+                    if (replacementAttempts >= 1) throw e
+                    replacementAttempts++
+                    runCatching { session?.abandon() }
+                    runCatching { session?.close() }
+                    session = null
+                    activeInstallSessionIds.remove(sessionId)
+                    sessionId = packageInstaller.createSession(params)
+                    activeInstallSessionIds.add(sessionId)
+                    session = packageInstaller.openSession(sessionId)
+                    restartWithFreshSession = true
+                    break
                 }
-                totalSize
-            } catch (e: IOException) {
-                Log.w(TAG, "installPackagesInternal session open read error, ${e.message}")
-                0L
-            } catch (e: SecurityException) {
-                Log.w(TAG, "installPackagesInternal session open read error, ${e.message}")
-                //Handling exceptions java.lang.SecurityException: openRead not allowed after commit
-                session!!.abandon()
-                sessionId = packageInstaller.createSession(params)
-                session = packageInstaller.openSession(sessionId)
-                0L
-            }
 
-            Log.d(TAG, "installPackagesInternal component: $component currentSize:$currentSize")
-            session!!.openWrite(component, currentSize, -1).use { outputStream ->
-                try {
-                    writeComponent(currentSize, notifyId, component, outputStream)
-                    session.fsync(outputStream)
-                } catch (e: Exception) {
-                    Log.w(TAG, "Error writing component notifyId $notifyId")
-                    emitProgress(notifyId, InstallError("Download Error"))
-                    throw e
+                Log.d(TAG, "installPackagesInternal component: $component currentSize:$currentSize")
+                session!!.openWrite(component, currentSize, -1).use { outputStream ->
+                    try {
+                        writeComponent(currentSize, notifyId, component, outputStream)
+                        session!!.fsync(outputStream)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Error writing component notifyId $notifyId (${e.javaClass.simpleName})")
+                        emitProgress(notifyId, InstallError("Download Error"))
+                        throw e
+                    }
                 }
             }
+            if (!restartWithFreshSession) break
         }
         val deferred = CompletableDeferred<Unit>()
         Log.w(TAG, "installPackagesInternal pendingSessions size: ${SessionResultReceiver.pendingSessions.size}")
-        SessionResultReceiver.pendingSessions[sessionId] = SessionResultReceiver.OnResult(
+        val onResult = SessionResultReceiver.OnResult(
                 onSuccess = {
                     deferred.complete(Unit)
                     emitProgress(notifyId, InstallComplete)
                 },
                 onFailure = { message ->
-                    deferred.completeExceptionally(RuntimeException(message))
+                    deferred.completeExceptionally(PackageInstallFailureException(message ?: "UNKNOWN"))
                     emitProgress(notifyId, InstallError(message ?: "UNKNOWN"))
                 }
         )
+        registeredCallback = onResult
+        SessionResultReceiver.pendingSessions[sessionId] = onResult
         val intent = Intent(this, SessionResultReceiver::class.java)
         intent.putExtra(SessionResultReceiver.KEY_NOTIFY_ID, notifyId)
         intent.putExtra(SessionResultReceiver.KEY_PACKAGE_NAME, packageName)
@@ -212,23 +249,33 @@ private suspend fun Context.installPackagesInternal(
         emitProgress(notifyId, CommitingSession)
         session!!.commit(pendingIntent.intentSender)
         committed = true
-        // don't abandon if `finally` step is reached after this point
-        //session.close()
 
         Log.d(TAG, "installPackages session commit")
-        return deferred.await()
+        return@withLock deferred.await()
     } catch (e: Exception) {
-        Log.w(TAG, "Error installing packages", e)
-        if (!committed) {
-            runCatching { session?.abandon() }
+        val reason = when (e) {
+            is HttpDownloadException -> e.message ?: "Download failed"
+            is PackageInstallFailureException -> e.message ?: "UNKNOWN"
+            else -> e.javaClass.simpleName
         }
-        emitProgress(notifyId, InstallError(e.message ?: "UNKNOWN"))
+        Log.w(TAG, "Error installing packages for $packageName: $reason")
+        emitProgress(notifyId, InstallError(reason))
         throw e
     } finally {
-        // Close the session to release resources after error
+        if (sessionId != -1) {
+            registeredCallback?.let { SessionResultReceiver.pendingSessions.remove(sessionId, it) }
+            activeInstallSessionIds.remove(sessionId)
+        }
+        if (!committed) {
+            if (session != null) {
+                runCatching { session.abandon() }
+            } else if (sessionId != -1) {
+                runCatching { packageInstaller.abandonSession(sessionId) }
+            }
+        }
         session?.let {
-            Log.d(TAG, "Error occurred, session cleanup may be required")
-            it.close()
+            Log.d(TAG, "Closing install session $sessionId")
+            runCatching { it.close() }
         }
     }
 }
@@ -289,18 +336,28 @@ internal fun Context.configureSplitInstallSessionParams(
 }
 
 /**
- * Look up an active reusable session created by this process for [key].
- * `mySessions` filters by `installerPackageName == callingPackage`, which omits sessions attributed
- * to an external update owner (e.g. `com.aurora.store`), so fall back to `allSessions` matched by
- * [callingUid] (`installerUid` is available on API 33+, matching `vending-app`'s `minSdkVersion`).
+ * Look up an idle, unsealed reusable session created by this process for [key].
+ * On API 34+, `mySessions` filters by `installerPackageName == callingPackage`, which omits
+ * sessions attributed to an external update owner (e.g. `com.aurora.store`), so inspect
+ * `allSessions` matched by [callingUid] (`SessionInfo.getInstallerUid` requires API 34+,
+ * matching [configureSplitInstallSessionParams]). Active or sealed sessions (another writer or
+ * already committed) are never reused.
  */
 @RequiresApi(21)
 internal fun PackageInstaller.findReusableSession(
         key: String,
         callingUid: Int = Process.myUid(),
+        excludedSessionIds: Set<Int> = activeInstallSessionIds,
 ): PackageInstaller.SessionInfo? {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        return allSessions.firstOrNull { it.appLabel == key && it.installerUid == callingUid && it.isActive }
+    val candidates = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        allSessions.filter { it.installerUid == callingUid }
+    } else {
+        mySessions
     }
-    return mySessions.firstOrNull { it.appLabel == key && it.isActive }
+    return candidates.firstOrNull { info ->
+        info.appLabel == key &&
+            info.sessionId !in excludedSessionIds &&
+            !info.isActive &&
+            (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || !info.isSealed)
+    }
 }

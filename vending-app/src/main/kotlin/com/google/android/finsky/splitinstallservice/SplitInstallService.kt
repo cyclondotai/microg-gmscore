@@ -15,7 +15,6 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.android.vending.VendingPreferences
-import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.play.core.splitinstall.protocol.ISplitInstallService
 import com.google.android.play.core.splitinstall.protocol.ISplitInstallServiceCallback
 import kotlinx.coroutines.launch
@@ -23,9 +22,6 @@ import org.microg.gms.common.PackageUtils
 import org.microg.gms.profile.ProfileManager
 
 private const val TAG = "SplitInstallService"
-private const val KEY_ERROR_CODE = "error_code"
-private const val SPLIT_INSTALL_ERROR_API_NOT_AVAILABLE = -5
-private const val SPLIT_INSTALL_ERROR_INTERNAL = -100
 
 class SplitInstallService : LifecycleService() {
 
@@ -56,92 +52,110 @@ class SplitInstallServiceImpl(
     private val resolveCallingPackage: (Context, String) -> String = { ctx, target ->
         PackageUtils.getAndCheckCallingPackage(ctx, target)!!
     },
-    private val runSplitInstall: suspend (String, List<Bundle>) -> Boolean = installManager::splitInstallFlow,
+    private val runSplitInstall: suspend (String, List<Bundle>) -> SplitInstallOutcome = installManager::splitInstallFlow,
+    private val publishSessionState: (String, Bundle) -> Unit = installManager::publishSessionState,
 ) : ISplitInstallService.Stub(),
     LifecycleOwner {
+
+    private fun errorBundle(errorCode: Int): Bundle =
+        Bundle().apply { putInt(KEY_ERROR_CODE, errorCode) }
 
     override fun startInstall(targetPackage: String, splits: List<Bundle>, bundle0: Bundle, callback: ISplitInstallServiceCallback) {
         val packageName = resolveCallingPackage(context, targetPackage)
         Log.d(TAG, "startInstall(${splits.joinToString()}) called for $targetPackage")
         if (isSplitInstallEnabled(context)) {
             lifecycleScope.launch {
-                val installStatus = runSplitInstall(packageName, splits)
-                Log.d(TAG, "startInstall result $installStatus for $targetPackage")
-                if (installStatus) {
-                    runCatching { callback.onStartInstall(CommonStatusCodes.SUCCESS, Bundle()) }
-                } else {
-                    runCatching {
-                        callback.onError(Bundle().apply { putInt(KEY_ERROR_CODE, SPLIT_INSTALL_ERROR_INTERNAL) })
+                val outcome = runSplitInstall(packageName, splits)
+                Log.d(TAG, "startInstall outcome ${outcome.javaClass.simpleName} for $targetPackage")
+                when (outcome) {
+                    is SplitInstallOutcome.AlreadyInstalled -> {
+                        // Play Core reserves sessionId == 0 for modules already installed at request time.
+                        runCatching { callback.onStartInstall(0, Bundle()) }
+                    }
+                    is SplitInstallOutcome.Installed -> {
+                        // Deliver the nonzero sessionId to startInstall BEFORE broadcasting the terminal state.
+                        runCatching { callback.onStartInstall(outcome.sessionId, Bundle()) }
+                        publishSessionState(packageName, outcome.stateBundle)
+                    }
+                    is SplitInstallOutcome.Failed -> {
+                        runCatching { callback.onError(errorBundle(outcome.errorCode)) }
                     }
                 }
             }
         } else {
             Log.w(TAG, "startInstall rejected for $packageName, service is disabled")
             runCatching {
-                callback.onError(Bundle().apply { putInt(KEY_ERROR_CODE, SPLIT_INSTALL_ERROR_API_NOT_AVAILABLE) })
+                callback.onError(errorBundle(SPLIT_INSTALL_ERROR_API_NOT_AVAILABLE))
             }
         }
     }
 
     override fun completeInstalls(targetPackage: String, sessionId: Int, bundle0: Bundle, callback: ISplitInstallServiceCallback) {
-        val packageName = PackageUtils.getAndCheckCallingPackage(context, targetPackage)!!
+        val packageName = resolveCallingPackage(context, targetPackage)
         Log.w(TAG, "completeInstalls($sessionId) called for $packageName, but is not implemented")
     }
 
     override fun cancelInstall(targetPackage: String, sessionId: Int, callback: ISplitInstallServiceCallback) {
-        val packageName = PackageUtils.getAndCheckCallingPackage(context, targetPackage)!!
+        val packageName = resolveCallingPackage(context, targetPackage)
         Log.w(TAG, "cancelInstall($sessionId) called for $packageName, but is not implemented")
     }
 
     override fun getSessionState(targetPackage: String, sessionId: Int, callback: ISplitInstallServiceCallback) {
-        val packageName = PackageUtils.getAndCheckCallingPackage(context, targetPackage)!!
-        Log.w(TAG, "getSessionState($sessionId) called for $packageName, but is not implemented")
+        val packageName = resolveCallingPackage(context, targetPackage)
+        lifecycleScope.launch {
+            val state = installManager.getSessionState(packageName, sessionId)
+            if (state != null) {
+                runCatching { callback.onGetSessionState(sessionId, state) }
+            } else {
+                runCatching { callback.onError(errorBundle(SPLIT_INSTALL_ERROR_SESSION_NOT_FOUND)) }
+            }
+        }
     }
 
     override fun getSessionStates(targetPackage: String, callback: ISplitInstallServiceCallback) {
-        val packageName = PackageUtils.getAndCheckCallingPackage(context, targetPackage)!!
-        Log.w(TAG, "getSessionStates() called for $packageName, but is not implemented")
-        runCatching { callback.onGetSessionStates(ArrayList<Bundle>(1)) }
+        val packageName = resolveCallingPackage(context, targetPackage)
+        lifecycleScope.launch {
+            val states = installManager.getSessionStates(packageName)
+            runCatching { callback.onGetSessionStates(ArrayList(states)) }
+        }
     }
 
     override fun splitRemoval(targetPackage: String, splits: List<Bundle>, callback: ISplitInstallServiceCallback) {
-        val packageName = PackageUtils.getAndCheckCallingPackage(context, targetPackage)!!
+        val packageName = resolveCallingPackage(context, targetPackage)
         Log.w(TAG, "splitRemoval(${splits.joinToString()}) called for $packageName, but is not implemented")
     }
 
     override fun splitDeferred(targetPackage: String, splits: List<Bundle>, bundle0: Bundle, callback: ISplitInstallServiceCallback) {
-        val packageName = PackageUtils.getAndCheckCallingPackage(context, targetPackage)!!
+        val packageName = resolveCallingPackage(context, targetPackage)
         Log.w(TAG, "splitDeferred(${splits.joinToString()}) called for $packageName, but is not implemented")
         runCatching { callback.onDeferredInstall(Bundle()) }
     }
 
     override fun getSessionState2(targetPackage: String, sessionId: Int, callback: ISplitInstallServiceCallback) {
-        val packageName = PackageUtils.getAndCheckCallingPackage(context, targetPackage)!!
-        Log.w(TAG, "getSessionState2($sessionId) called for $packageName, but is not implemented")
+        getSessionState(targetPackage, sessionId, callback)
     }
 
     override fun getSessionStates2(targetPackage: String, callback: ISplitInstallServiceCallback) {
-        val packageName = PackageUtils.getAndCheckCallingPackage(context, targetPackage)!!
-        Log.w(TAG, "getSessionStates2() called for $packageName, but is not implemented")
+        getSessionStates(targetPackage, callback)
     }
 
     override fun getSplitsAppUpdate(targetPackage: String, callback: ISplitInstallServiceCallback) {
-        val packageName = PackageUtils.getAndCheckCallingPackage(context, targetPackage)!!
-        Log.w(TAG, "getSessionStates2() called for $packageName, but is not implemented")
+        val packageName = resolveCallingPackage(context, targetPackage)
+        Log.w(TAG, "getSplitsAppUpdate() called for $packageName, but is not implemented")
     }
 
     override fun completeInstallAppUpdate(targetPackage: String, callback: ISplitInstallServiceCallback) {
-        val packageName = PackageUtils.getAndCheckCallingPackage(context, targetPackage)!!
+        val packageName = resolveCallingPackage(context, targetPackage)
         Log.w(TAG, "completeInstallAppUpdate() called for $packageName, but is not implemented")
     }
 
     override fun languageSplitInstall(targetPackage: String, splits: List<Bundle>, bundle0: Bundle, callback: ISplitInstallServiceCallback) {
-        val packageName = PackageUtils.getAndCheckCallingPackage(context, targetPackage)!!
+        val packageName = resolveCallingPackage(context, targetPackage)
         Log.w(TAG, "languageSplitInstall(${splits.joinToString()}) called for $packageName, but is not implemented")
     }
 
     override fun languageSplitUninstall(targetPackage: String, splits: List<Bundle>, callback: ISplitInstallServiceCallback) {
-        val packageName = PackageUtils.getAndCheckCallingPackage(context, targetPackage)!!
+        val packageName = resolveCallingPackage(context, targetPackage)
         Log.w(TAG, "languageSplitUninstall(${splits.joinToString()}) called for $packageName, but is not implemented")
     }
 
