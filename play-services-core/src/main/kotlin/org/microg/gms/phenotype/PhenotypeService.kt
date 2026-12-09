@@ -172,12 +172,13 @@ private val CONFIGURATION_OPTIONS = mapOf(
     GSA_AUTO_LIBRARIES_DEVICE_PHENOTYPE_PACKAGE to arrayOf(
         Flag("45430851", true, 0),
     ),
-    // Point GSA's TcLib static annotator and lang-id fallback paths to AOSP's built-in
-    // /system/etc/textclassifier/ models so only actions_suggestions.model is needed under
-    // /data/misc/textclassifier/ when GDD is empty (CYC-4230).
+    // Point GSA's TcLib static fallback paths to AOSP's built-in /system/etc/textclassifier/
+    // annotator + lang-id models and Cyclon OS's preinstalled /product/etc/textclassifier/
+    // English neural actions_suggestions model when GDD is empty (CYC-4230, CYC-4303).
     GSA_ASSISTANT_DEVICE_PHENOTYPE_PACKAGE to arrayOf(
         Flag("45461903", "/system/etc/textclassifier/textclassifier.en.model", 0),
         Flag("45429862", "/system/etc/textclassifier/lang_id.model", 0),
+        Flag("45429861", "/product/etc/textclassifier/actions_suggestions.en.model", 0),
     ),
     "com.google.android.apps.translate" to arrayOf(
         // Enable the RecyclerView language picker and allow languages to be pinned by swiping.

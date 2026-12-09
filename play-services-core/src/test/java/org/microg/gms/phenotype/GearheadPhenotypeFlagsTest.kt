@@ -182,6 +182,8 @@ class GearheadPhenotypeFlagsTest {
         assertEquals("/system/etc/textclassifier/textclassifier.en.model", deviceFlags.getValue("45461903").string)
         assertEquals(Flag.DATA_TYPE_STRING, deviceFlags.getValue("45429862").dataType)
         assertEquals("/system/etc/textclassifier/lang_id.model", deviceFlags.getValue("45429862").string)
+        assertEquals(Flag.DATA_TYPE_STRING, deviceFlags.getValue("45429861").dataType)
+        assertEquals("/product/etc/textclassifier/actions_suggestions.en.model", deviceFlags.getValue("45429861").string)
 
         val app = RuntimeEnvironment.getApplication()
         val shadowApp = shadowOf(app)
