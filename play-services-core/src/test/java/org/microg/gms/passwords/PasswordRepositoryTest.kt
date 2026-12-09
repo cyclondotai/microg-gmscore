@@ -178,7 +178,7 @@ class PasswordRepositoryTest {
         var refreshes = 0
         val queued = PasswordRepository.queueDeletion(store, "tag-1", {
             refreshes++
-            store.state = VaultState(metadata = byteArrayOf(1), records = mutableListOf(record("tag-1")))
+            store.state = VaultState(metadata = byteArrayOf(1), lastSyncMillis = 1L, records = mutableListOf(record("tag-1")))
         }, enqueueDelete(store, "tag-1"))
         assertTrue(queued)
         assertEquals(1, refreshes)
@@ -198,10 +198,10 @@ class PasswordRepositoryTest {
 
     @Test fun deletingWhatASyncedVaultLacksSucceedsWithoutAChange() {
         val afterSync = MemoryStore()
-        assertFalse(PasswordRepository.queueDeletion(afterSync, "tag-1", { afterSync.state = VaultState(metadata = byteArrayOf(1)) }) {
+        assertFalse(PasswordRepository.queueDeletion(afterSync, "tag-1", { afterSync.state = VaultState(metadata = byteArrayOf(1), lastSyncMillis = 1L) }) {
             fail("nothing to delete")
         })
-        val synced = MemoryStore(VaultState(metadata = byteArrayOf(1), records = mutableListOf(record("tag-2"))))
+        val synced = MemoryStore(VaultState(metadata = byteArrayOf(1), lastSyncMillis = 1L, records = mutableListOf(record("tag-2"))))
         assertFalse(PasswordRepository.queueDeletion(synced, "tag-1", { fail("a synced vault knows what is gone") }) {
             fail("nothing to delete")
         })
@@ -209,8 +209,33 @@ class PasswordRepositoryTest {
         assertEquals(listOf("tag-2"), synced.state.mutations.map { it.tag })
     }
 
+    @Test fun metadataWithoutCompletedSyncStillRefreshesBeforeDeletion() {
+        val store = MemoryStore(VaultState(metadata = byteArrayOf(1), lastSyncMillis = 0L))
+        assertThrows(VaultNotSyncedException::class.java) { PasswordRepository.queueDeletion(store, "tag-1", {}) { fail() } }
+    }
+
     @Test fun aSyncThatLeavesTheVaultUnsyncedCannotConfirmADeletion() {
         val store = MemoryStore()
         assertThrows(VaultNotSyncedException::class.java) { PasswordRepository.queueDeletion(store, "tag-1", {}) { fail() } }
+    }
+
+    @Test fun failedActivationStaysDisabledAndRetriesCleanly() {
+        val account = googleAccount("retry@example.com", "99")
+        var failOnce = true
+        val scheduled = mutableListOf<String>()
+        PasswordRepository.syncWork = object : PasswordSyncWork {
+            override fun enqueuePeriodic(context: Context, name: String, account: Account) {
+                if (failOnce) { failOnce = false; throw IllegalStateException("WorkManager timeout") }
+                scheduled.add("periodic:$name")
+            }
+            override fun enqueueNow(context: Context, name: String, account: Account) { scheduled.add("now:$name") }
+            override fun cancel(context: Context, name: String) {}
+        }
+        val repo = PasswordRepository(context, account)
+        assertThrows(IllegalStateException::class.java) { repo.enableForFirstParty() }
+        assertFalse("failed activation must not mark sync enabled", repo.enabled)
+        repo.enableForFirstParty()
+        assertTrue(repo.enabled)
+        assertEquals(2, scheduled.size)
     }
 }

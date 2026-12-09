@@ -300,7 +300,9 @@ public class AccountAuthenticator extends AbstractAccountAuthenticator {
     private Bundle createReAuthIntentResult(AccountAuthenticatorResponse response, Account account, Bundle options) {
         Bundle result = new Bundle();
         Intent intent = new Intent(context, LoginActivity.class);
-        intent.putExtras(options);
+        if (options != null) intent.putExtras(options);
+        intent.removeExtra(LoginActivity.EXTRA_TOKEN);
+        intent.removeExtra(LoginActivity.EXTRA_EMAIL);
         intent.putExtra(KEY_ACCOUNT_AUTHENTICATOR_RESPONSE, response);
         intent.putExtra(KEY_ACCOUNT_TYPE, account.type);
         intent.putExtra(KEY_ACCOUNT_NAME, account.name);

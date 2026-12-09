@@ -72,11 +72,11 @@ internal object FolsomWebViewHelper {
      * Like GMS, empties the jar before setting the sign-in cookies, then runs [then]. The removal is asynchronous, so
      * the cookies are set only once it has completed, and not at all if [session] no longer owns the jar. Main thread.
      */
-    fun installCookies(session: Long, cookies: List<Pair<String, String>>, then: () -> Unit) {
-        if (cookieSession.get() != session) return
+    fun installCookies(session: Long, cookies: List<Pair<String, String>>, onSuperseded: () -> Unit = {}, then: () -> Unit) {
+        if (cookieSession.get() != session) { onSuperseded(); return }
         val manager = CookieManager.getInstance()
         manager.removeAllCookies {
-            if (cookieSession.get() != session) return@removeAllCookies
+            if (cookieSession.get() != session) { onSuperseded(); return@removeAllCookies }
             for ((url, cookie) in cookies) manager.setCookie(url, cookie)
             manager.flush()
             then()
@@ -99,7 +99,7 @@ internal object FolsomWebViewHelper {
      */
     fun signIn(context: Context, accountName: String, targetUrl: String): FolsomSignIn {
         val account = Account(accountName, AuthConstants.DEFAULT_ACCOUNT_TYPE)
-        val reauthenticate = Intent(context, LoginActivity::class.java).putExtra(LoginActivity.EXTRA_RE_AUTH_ACCOUNT, account)
+        val reauthenticate = Intent(context, LoginActivity.ResultLoginActivity::class.java).putExtra(LoginActivity.EXTRA_RE_AUTH_ACCOUNT, account)
         val manager = AuthManager(context, accountName, GMS_PACKAGE_NAME, webLoginService(targetUrl))
         val response: AuthResponse? = try {
             manager.requestAuth(false)

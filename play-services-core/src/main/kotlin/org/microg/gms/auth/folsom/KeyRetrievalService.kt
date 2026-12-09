@@ -48,6 +48,7 @@ import com.google.android.gms.common.api.ApiMetadata
 import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Status
 import com.google.android.gms.common.api.internal.IStatusCallback
+import org.microg.gms.credential.onResultOneWay
 import com.google.android.gms.common.internal.ConnectionInfo
 import com.google.android.gms.common.internal.GetServiceRequest
 import com.google.android.gms.common.internal.IGmsCallbacks
@@ -134,9 +135,10 @@ internal suspend fun productDetailsOrEmpty(read: suspend () -> ByteArray): ByteA
 
 /** joinSecurityDomain failures as GMS reports them. */
 internal fun joinFailureStatus(failure: Throwable): Status = Status(when {
+    // Wire's GrpcException extends IOException, so classify gRPC statuses before generic network I/O errors.
+    failure is com.squareup.wire.GrpcException -> if (failure.grpcStatus in setOf(com.squareup.wire.GrpcStatus.UNAVAILABLE,
+        com.squareup.wire.GrpcStatus.DEADLINE_EXCEEDED)) CommonStatusCodes.NETWORK_ERROR else CommonStatusCodes.INTERNAL_ERROR
     failure is java.io.IOException -> CommonStatusCodes.NETWORK_ERROR
-    failure is com.squareup.wire.GrpcException && failure.grpcStatus in setOf(com.squareup.wire.GrpcStatus.UNAVAILABLE,
-        com.squareup.wire.GrpcStatus.DEADLINE_EXCEEDED) -> CommonStatusCodes.NETWORK_ERROR
     failure is org.microg.gms.passwords.VaultLockedException -> ERROR_CODE_NO_KEYS
     else -> CommonStatusCodes.INTERNAL_ERROR
 }, "Can't join security domain.")
@@ -508,7 +510,7 @@ internal class KeyRetrievalServiceImpl(
 
     override fun joinSecurityDomain(callback: IStatusCallback?, accountName: String?, bytes: ByteArray?, type: Int, metadata: ApiMetadata?) {
         if (accountName.isNullOrBlank() || bytes == null || type !in 0..6 || domainId !in setOf("chromesync", "hw_protected")) {
-            callback?.onResult(Status(CommonStatusCodes.DEVELOPER_ERROR)); return
+            callback?.onResultOneWay(Status(CommonStatusCodes.DEVELOPER_ERROR)); return
         }
         val fence = accountFence(accountName)
         // FolsomDirect answers a screen-lock (type 3) hw_protected member without joining, for the page's bridge too.
@@ -523,17 +525,17 @@ internal class KeyRetrievalServiceImpl(
                 Log.w(TAG, "joinSecurityDomain failed: ${e::class.simpleName}")
                 joinFailureStatus(e)
             }
-            try { callback?.onResult(status) } catch (_: Exception) { }
+            try { callback?.onResultOneWay(status) } catch (_: Exception) { }
         }
     }
 
     override fun resetSecurityDomain(callback: IStatusCallback?, accountName: String?, metadata: ApiMetadata?) {
         if (accountName.isNullOrBlank() || domainId !in setOf("chromesync", "hw_protected")) {
-            callback?.onResult(Status(CommonStatusCodes.DEVELOPER_ERROR)); return
+            callback?.onResultOneWay(Status(CommonStatusCodes.DEVELOPER_ERROR)); return
         }
         val fence = accountFence(accountName)
-        try { callback?.onResult(lifecycleResolution(fence, DomainLifecycleKind.RESET)) }
-        catch (_: Exception) { callback?.onResult(Status.INTERNAL_ERROR) }
+        try { callback?.onResultOneWay(lifecycleResolution(fence, DomainLifecycleKind.RESET)) }
+        catch (_: Exception) { callback?.onResultOneWay(Status.INTERNAL_ERROR) }
     }
 
     private fun lifecycleResolution(fence: FolsomAccountFence, operation: DomainLifecycleKind,
@@ -694,7 +696,7 @@ internal class KeyRetrievalServiceImpl(
     }
 
     override fun addGaiaPasswordMember(callback: IStatusCallback?, accountName: String?, metadata: ApiMetadata?) {
-        callback?.onResult(Status.INTERNAL_ERROR)
+        callback?.onResultOneWay(Status.INTERNAL_ERROR)
     }
 
     override fun getProductDetails(callback: IByteArrayCallback?, accountName: String?, metadata: ApiMetadata?) {
@@ -714,19 +716,19 @@ internal class KeyRetrievalServiceImpl(
     }
 
     override fun createPrfMemberOperation(callback: IStatusCallback?, accountName: String?, bytes: ByteArray?, bytes2: ByteArray?, metadata: ApiMetadata?) {
-        callback?.onResult(Status.INTERNAL_ERROR)
+        callback?.onResultOneWay(Status.INTERNAL_ERROR)
     }
 
     override fun addRecoveryContactToDependentKeychainOperation(callback: IStatusCallback?, accountName: String?, accountName2: String?, metadata: ApiMetadata?) {
-        callback?.onResult(Status.INTERNAL_ERROR)
+        callback?.onResultOneWay(Status.INTERNAL_ERROR)
     }
 
     override fun createRetrievalPacketOperation(callback: IStatusCallback?, accountName: String?, accountName2: String?, bytes: ByteArray?, metadata: ApiMetadata?) {
-        callback?.onResult(Status.INTERNAL_ERROR)
+        callback?.onResultOneWay(Status.INTERNAL_ERROR)
     }
 
     override fun setClaimantKeyOperation(callback: IStatusCallback?, accountName: String?, bytes: ByteArray?, bytes2: ByteArray?, metadata: ApiMetadata?) {
-        callback?.onResult(Status.INTERNAL_ERROR)
+        callback?.onResultOneWay(Status.INTERNAL_ERROR)
     }
 
     override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {

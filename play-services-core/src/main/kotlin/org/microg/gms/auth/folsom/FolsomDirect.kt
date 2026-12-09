@@ -52,12 +52,16 @@ internal object FolsomDirect {
         val converted = keys.map { key ->
             Keys(keyVersion = key.key, keyMaterial = (key.keyMaterial ?: throw IllegalArgumentException("Missing key material")).toByteString())
         }
+        // Validate and adopt chromesync keys into the password vault before publishing them to Folsom so a rejected
+        // delivery (parent or keybag mismatch) never replaces valid local keys or marks the domain RECOVERABLE.
+        val adopted = if (domain == "chromesync") adoptPasswordKeys(context, fence, keys, expectedParent) else false
+        fence.check()
         val local = LocalKeyManager.getInstance(context)
         local.saveKeysForDomain(fence.name, domain, converted, expectedUserId = fence.userId)
         fence.check()
         local.setDomainStatus(fence.name, domain, DomainStatus.RECOVERABLE)
         fence.check()
-        if (domain == "chromesync") adoptPasswordKeys(context, fence, keys, expectedParent)
+        if (adopted) PasswordRepository(context, Account(fence.name, "com.google")).schedule()
     }
 
     /**
@@ -65,18 +69,19 @@ internal object FolsomDirect {
      * vault with no trusted-vault metadata yet (a new phone that hasn't synced, or sync off) is left to do that later;
      * once metadata exists, a parent or keybag mismatch fails the delivery instead of reporting success.
      */
-    private fun adoptPasswordKeys(context: Context, fence: FolsomAccountFence, keys: List<SharedKey>, expectedParent: String?) {
+    private fun adoptPasswordKeys(context: Context, fence: FolsomAccountFence, keys: List<SharedKey>, expectedParent: String?): Boolean {
         val account = Account(fence.name, "com.google")
         val repository = PasswordRepository(context, account)
         val parent = passwordVaultParent(expectedParent) {
             repository.enableForFirstParty()
             repository.trustedVaultRecoveryParent(fence.userId)
-        } ?: return
+        } ?: return false
         val versioned = ArrayList<VersionedTrustedVaultKey>()
         try {
             keys.forEach { versioned.add(VersionedTrustedVaultKey(it.key, it.keyMaterial ?: throw IllegalArgumentException())) }
             PasswordRepository(context, account, parent).acceptVersionedTrustedVaultKeys(versioned, parent, fence.userId,
-                scheduleRefresh = true, authorize = fence::check)
+                scheduleRefresh = false, authorize = fence::check)
+            return true
         } finally { versioned.forEach { it.destroy() } }
     }
 
@@ -113,10 +118,28 @@ internal object FolsomDirect {
         // GMS JoinSecurityDomainOperation: a screen-lock (type 3) member of hw_protected is the device's own; nothing to add.
         if (type == 3 && domain == "hw_protected") return
         SecureBox.deserializePublicKey(publicKey)
+        val memberName = org.microg.gms.passwords.EnrollmentWire.memberName(publicKey)
         val client = DomainLifecycleClient(context, Account(fence.name, "com.google"), fence.userId, domain, null, fence::check)
         try {
-            val reviewed = client.perform()
-            val result = client.perform(DomainLifecycleKind.ADD_MEMBER, reviewed.digest, externalPublic = publicKey, joinOptions = type)
+            var reviewed = client.perform()
+            // Close a leftover failed/indeterminate direct ADD_MEMBER attempt so transient failures don't wedge future joins.
+            if (reviewed.operation == DomainLifecycleKind.ADD_MEMBER && reviewed.phase != DomainLifecyclePhase.COMMITTED &&
+                reviewed.operationId != null) {
+                reviewed = client.perform(close = reviewed.operationId)
+            }
+            // GMS aubw.u treats an already-present member as success.
+            if (memberName in reviewed.memberNames) return
+            val result = try {
+                client.perform(DomainLifecycleKind.ADD_MEMBER, reviewed.digest, externalPublic = publicKey, joinOptions = type)
+            } catch (e: com.squareup.wire.GrpcException) {
+                if (e.grpcStatus == com.squareup.wire.GrpcStatus.ALREADY_EXISTS) {
+                    val after = client.perform()
+                    if (after.operation == DomainLifecycleKind.ADD_MEMBER && after.phase != DomainLifecyclePhase.COMMITTED &&
+                        after.operationId != null) client.perform(close = after.operationId)
+                    return
+                }
+                throw e
+            }
             if (result.operation != DomainLifecycleKind.ADD_MEMBER || result.phase != DomainLifecyclePhase.COMMITTED)
                 throw IllegalStateException("Security domain join not confirmed")
         } finally { client.cancel() }

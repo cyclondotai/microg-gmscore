@@ -188,10 +188,9 @@ internal class FolsomJsBridge(
         """.trimIndent()
 
         /** True when [url] is a page of [ALLOWED_ORIGINS], the only ones told the outcome of a bridge call. */
-        fun allowedPage(url: String?): Boolean = try {
-            val uri = URI(url ?: return false)
-            uri.userInfo == null && uri.port in setOf(-1, 443) && "${uri.scheme}://${uri.host}" in ALLOWED_ORIGINS
-        } catch (_: Exception) { false }
+        fun allowedPage(url: String?): Boolean = url != null && ALLOWED_ORIGINS.any { origin ->
+            url == origin || url.startsWith("$origin/") || url.startsWith("$origin?") || url.startsWith("$origin#")
+        }
 
         fun statusScript(status: Int): String = "window.onKeyDataSet(" + JSONObject().put("status", status) + ");"
 

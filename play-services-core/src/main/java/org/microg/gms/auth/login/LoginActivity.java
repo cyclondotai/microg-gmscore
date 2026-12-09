@@ -192,8 +192,9 @@ public class LoginActivity extends AssistantActivity {
             }
             reAuthUserId = accountManager.getUserData(reAuthAccount, KEY_GOOGLE_USER_ID);
             isReAuth = true;
-        }
-        if (getIntent().hasExtra(EXTRA_TOKEN)) {
+            // Re-authentication never enters the token-based account-add path, even if caller options included those extras.
+            init();
+        } else if (getIntent().hasExtra(EXTRA_TOKEN)) {
             if (getIntent().hasExtra(EXTRA_EMAIL)) {
                 AccountManager accountManager = AccountManager.get(this);
                 Account account = new Account(getIntent().getStringExtra(EXTRA_EMAIL), accountType);
@@ -213,7 +214,7 @@ public class LoginActivity extends AssistantActivity {
             } else {
                 retrieveRtToken(getIntent().getStringExtra(EXTRA_TOKEN));
             }
-        } else if (android.os.Build.VERSION.SDK_INT < 21 || isReAuth) {
+        } else if (android.os.Build.VERSION.SDK_INT < 21) {
             init();
         } else {
             setMessage(R.string.auth_before_connect);
@@ -887,4 +888,7 @@ public class LoginActivity extends AssistantActivity {
         }
 
     }
+
+    /** Standard-launchMode entry point for internal startActivityForResult callers (singleTask cancels results). */
+    public static class ResultLoginActivity extends LoginActivity {}
 }

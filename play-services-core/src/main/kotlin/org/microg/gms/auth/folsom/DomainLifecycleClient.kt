@@ -18,7 +18,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal data class DomainLifecycleOwnerStatus(val domain: String, val epoch: Int, val members: Int, val digest: ByteArray,
-    val operationId: String?, val operation: DomainLifecycleKind?, val phase: DomainLifecyclePhase?, val authorityCleared: Boolean)
+    val operationId: String?, val operation: DomainLifecycleKind?, val phase: DomainLifecyclePhase?, val authorityCleared: Boolean,
+    val memberNames: Set<String> = emptySet())
 
 /** Native account-domain consumer for explicit owner lifecycle decisions, never background destructive repair. */
 internal class DomainLifecycleClient(context: Context, private val account: Account, private val accountId: String,
@@ -108,20 +109,26 @@ internal class DomainLifecycleClient(context: Context, private val account: Acco
     private fun keys(): List<DomainLifecycleKey> {
         verify()
         if (domain == "chromesync") {
-            val parent = expectedParent ?: repository.trustedVaultRecoveryParent(accountId)
-            val retained = repository.versionedTrustedVaultKeys(parent, accountId)
-            val raw = ArrayList<ByteArray>()
-            val result = ArrayList<DomainLifecycleKey>()
             try {
-                retained.forEach { raw.add(it.material) }
-                val metadata = PasswordApi(repository.sharingTransport()).metadata()
-                verify()
-                if (Proto.decode(metadata).string(1) != parent) throw VaultResetException()
-                VaultKeys.unlock(metadata, trustedVaultKeys = raw).destroy()
-                retained.forEachIndexed { i, key -> result.add(DomainLifecycleKey(key.epoch, raw[i])) }
-                verify(); return result
-            } catch (failure: Throwable) { result.forEach { it.close() }; throw failure }
-            finally { raw.forEach { it.fill(0) }; retained.forEach { it.destroy() } }
+                val parent = expectedParent ?: repository.trustedVaultRecoveryParent(accountId)
+                val retained = repository.versionedTrustedVaultKeys(parent, accountId)
+                val raw = ArrayList<ByteArray>()
+                val result = ArrayList<DomainLifecycleKey>()
+                try {
+                    retained.forEach { raw.add(it.material) }
+                    val metadata = PasswordApi(repository.sharingTransport()).metadata()
+                    verify()
+                    if (Proto.decode(metadata).string(1) != parent) throw VaultResetException()
+                    VaultKeys.unlock(metadata, trustedVaultKeys = raw).destroy()
+                    retained.forEachIndexed { i, key -> result.add(DomainLifecycleKey(key.epoch, raw[i])) }
+                    verify(); return result
+                } catch (failure: Throwable) { result.forEach { it.close() }; throw failure }
+                finally { raw.forEach { it.fill(0) }; retained.forEach { it.destroy() } }
+            } catch (failure: VaultLockedException) {
+                // On a cold password vault (for instance right after an epoch-0 join created chromesync), fall back to
+                // the retained Folsom keys unless the caller pinned a specific password-vault parent.
+                if (expectedParent != null) throw failure
+            }
         }
         val result = ArrayList<DomainLifecycleKey>()
         try {
@@ -162,8 +169,9 @@ internal class DomainLifecycleClient(context: Context, private val account: Acco
             }
             val snapshot = manager.review()
             verify()
+            val memberNames = snapshot.members.mapTo(LinkedHashSet()) { Proto.decode(it).string(1) }
             DomainLifecycleOwnerStatus(domain, DomainLifecycleWire.epoch(snapshot, domain), snapshot.members.size, snapshot.digest(),
-                state.attempt?.id, state.attempt?.kind, state.attempt?.phase, state.attempt?.authorityCleared == true)
+                state.attempt?.id, state.attempt?.kind, state.attempt?.phase, state.attempt?.authorityCleared == true, memberNames)
         }
     }
 }

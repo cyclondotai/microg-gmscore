@@ -234,4 +234,14 @@ class FolsomJsBridgeTest {
     @Test fun indexedBytesKeepsOrderAndSign() {
         assertArrayEquals(byteArrayOf(0, -1, 127, -128), FolsomJsBridge.indexedBytes(JSONObject("""{"1":-1,"0":0,"3":128,"2":127}""")))
     }
+
+    @Test fun allowedPageHandlesUnescapedQueryCharactersAndRejectsLookalikes() {
+        assertTrue(FolsomJsBridge.allowedPage("https://accounts.google.com/v3/signin?a=1|2&b={x}^`#frag"))
+        assertTrue(FolsomJsBridge.allowedPage("https://passwords.google.com/embedded/encryption/enroll/intro?hl=en-US"))
+        assertTrue(FolsomJsBridge.allowedPage("https://accounts.google.com"))
+        assertFalse(FolsomJsBridge.allowedPage("https://accounts.google.com.evil.example/x"))
+        assertFalse(FolsomJsBridge.allowedPage("https://accounts.google.com@evil.example/x"))
+        assertFalse(FolsomJsBridge.allowedPage("http://accounts.google.com/x"))
+        assertFalse(FolsomJsBridge.allowedPage(null))
+    }
 }

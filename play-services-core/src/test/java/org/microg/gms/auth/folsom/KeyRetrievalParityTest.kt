@@ -175,6 +175,9 @@ class KeyRetrievalParityTest {
     @Test fun joinFailuresMapLikeGms() {
         assertEquals(CommonStatusCodes.NETWORK_ERROR, joinFailureStatus(IOException()).statusCode)
         assertEquals(CommonStatusCodes.NETWORK_ERROR, joinFailureStatus(GrpcException(GrpcStatus.UNAVAILABLE, null, null)).statusCode)
+        assertEquals(CommonStatusCodes.NETWORK_ERROR, joinFailureStatus(GrpcException(GrpcStatus.DEADLINE_EXCEEDED, null, null)).statusCode)
+        assertEquals(CommonStatusCodes.INTERNAL_ERROR, joinFailureStatus(GrpcException(GrpcStatus.INVALID_ARGUMENT, null, null)).statusCode)
+        assertEquals(CommonStatusCodes.INTERNAL_ERROR, joinFailureStatus(GrpcException(GrpcStatus.PERMISSION_DENIED, null, null)).statusCode)
         assertEquals(38500, joinFailureStatus(VaultLockedException()).statusCode)
         assertEquals(CommonStatusCodes.INTERNAL_ERROR, joinFailureStatus(IllegalStateException()).statusCode)
         assertEquals("Can't join security domain.", joinFailureStatus(IllegalStateException()).statusMessage)

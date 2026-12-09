@@ -48,7 +48,11 @@ class UpdateCredentialsTest {
 
     @Test fun aVisibleAccountGetsTheInPlaceSignInScreen() {
         shadowOf(AccountManager.get(context)).addAccount(account)
-        val result = authenticator.updateCredentials(null, account, "SID", null)
+        val options = android.os.Bundle().apply {
+            putString(LoginActivity.EXTRA_TOKEN, "injected-token")
+            putString(LoginActivity.EXTRA_EMAIL, "other@example.com")
+        }
+        val result = authenticator.updateCredentials(null, account, "SID", options)
         val redirect = result.getParcelable<Intent>(AccountManager.KEY_INTENT)!!
         assertEquals(UnpackingRedirectActivity::class.java.name, redirect.component?.className)
         val target = shadowOf(redirect.getParcelableExtra<PendingIntent>("target")!!).savedIntent
@@ -56,6 +60,8 @@ class UpdateCredentialsTest {
         assertEquals(account, target.getParcelableExtra<Account>(LoginActivity.EXTRA_RE_AUTH_ACCOUNT))
         assertEquals(account.name, target.getStringExtra(AccountManager.KEY_ACCOUNT_NAME))
         assertEquals(account.type, target.getStringExtra(AccountManager.KEY_ACCOUNT_TYPE))
+        assertFalse("re-auth intent must not carry caller EXTRA_TOKEN", target.hasExtra(LoginActivity.EXTRA_TOKEN))
+        assertFalse("re-auth intent must not carry caller EXTRA_EMAIL", target.hasExtra(LoginActivity.EXTRA_EMAIL))
     }
 
     // The sign-in screen's in-place re-authentication (LoginActivity), once Google answers.

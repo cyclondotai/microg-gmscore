@@ -47,15 +47,17 @@ class PasswordRepository private constructor(context: Context, val account: Acco
     fun enableForFirstParty() { if (!enabled) setEnabled(true) }
     override fun setEnabled(value: Boolean): Unit = LocalKeyManager.getInstance(context).withRecoveryAuthority(account.name, userId) {
         checkAccount()
-        store.setEnabled(value)
         if (value) {
             val auth = authManager()
             auth.setPermitted(true)
             authManager(CHROMESYNC_SCOPE).setPermitted(true)
             PasswordDeviceRegistration.requestPushConnection(context)
             syncWork.enqueuePeriodic(context, "password-periodic-$marker", account)
+            // Persist enabled only after permissions and periodic scheduling succeed so failed activation stays retryable.
+            store.setEnabled(true)
             schedule()
         } else {
+            store.setEnabled(false)
             syncWork.cancel(context, "password-periodic-$marker")
             syncWork.cancel(context, "password-now-$marker")
         }
@@ -501,10 +503,10 @@ class PasswordRepository private constructor(context: Context, val account: Acco
          * runs, and its failure is the deletion's.
          */
         internal fun queueDeletion(store: VaultStore, tag: String, refresh: () -> Unit, enqueue: (VaultSession) -> Unit): Boolean {
-            if (store.locked { it.load().metadata == null }) refresh()
+            if (store.locked { val s = it.load(); s.metadata == null || s.lastSyncMillis <= 0L }) refresh()
             return store.locked { session ->
                 val state = session.load()
-                if (state.metadata == null) throw VaultNotSyncedException()
+                if (state.metadata == null || state.lastSyncMillis <= 0L) throw VaultNotSyncedException()
                 if (state.records.none { Proto.decode(it).optionalString(2) == tag } && state.mutations.none { it.tag == tag }) return@locked false
                 enqueue(session)
                 true

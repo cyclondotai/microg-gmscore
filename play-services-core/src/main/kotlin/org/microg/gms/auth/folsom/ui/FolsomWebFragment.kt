@@ -183,7 +183,8 @@ class FolsomWebFragment : Fragment(), FolsomBridgeHost {
         lifecycleScope.launch {
             when (val outcome = withContext(Dispatchers.IO) { FolsomWebViewHelper.signIn(appContext, accountName, target) }) {
                 // The jar is emptied first; the page loads only once the sign-in cookies are in it.
-                is FolsomSignIn.Load -> FolsomWebViewHelper.installCookies(session, outcome.cookies) { webView?.loadUrl(outcome.url) }
+                is FolsomSignIn.Load -> FolsomWebViewHelper.installCookies(session, outcome.cookies,
+                    onSuperseded = { finish(Activity.RESULT_CANCELED, FolsomJsBridge.ERROR_PAGE_LOAD) }) { webView?.loadUrl(outcome.url) }
                 is FolsomSignIn.Resolve -> reauthenticate(outcome.intent)
                 FolsomSignIn.Failed -> finish(Activity.RESULT_CANCELED, FolsomJsBridge.ERROR_INVALID_DATA)
             }
