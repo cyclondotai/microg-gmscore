@@ -954,12 +954,13 @@
         </receiver>
 
         <service android:name="org.microg.gms.passwords.PasswordAutofillService" android:exported="true"
-            android:label="@string/passwords_title" android:permission="android.permission.BIND_AUTOFILL_SERVICE" tools:targetApi="28">
+            android:label="@string/passwords_title" android:icon="@mipmap/ic_cyclon_services"
+            android:permission="android.permission.BIND_AUTOFILL_SERVICE" tools:targetApi="28">
             <intent-filter><action android:name="android.service.autofill.AutofillService" /></intent-filter>
             <meta-data android:name="android.autofill" android:resource="@xml/password_autofill_service" />
         </service>
         <activity android:name="org.microg.gms.passwords.PasswordAutofillActivity" android:exported="false"
-            android:process=":ui" android:excludeFromRecents="true" android:theme="@style/Theme.Cyclon" tools:targetApi="28" />
+            android:process=":ui" android:excludeFromRecents="true" android:theme="@style/Theme.Cyclon.AutofillOverlay" tools:targetApi="28" />
 
         <receiver android:name="org.microg.gms.passwords.PasswordAccountRemovedReceiver" android:exported="false">
             <intent-filter>

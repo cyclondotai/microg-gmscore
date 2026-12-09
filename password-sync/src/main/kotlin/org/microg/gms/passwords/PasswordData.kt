@@ -17,6 +17,8 @@ class PasswordData private constructor(private val proto: Proto) {
     val defaultNote: PasswordNote? get() = notes.singleOrNull { it.name.isEmpty() }
     val encodedNotes: ByteArray? get() = proto.optional(22)
     val createdWindowsMicros: Long get() = proto.integer(11) ?: 0
+    /** When the password last changed (field 20, set by [create] and [withPassword]); 0 when never recorded. */
+    val passwordModifiedWindowsMicros: Long get() = proto.integer(20) ?: 0
     val hasIssues: Boolean get() = proto.optional(19) != null
     fun canFillRealm(requested: String): Boolean = !blocked && password.isNotEmpty() && matchesRealmAuthority(requested)
     fun matchesRealmAuthority(requested: String): Boolean {

@@ -133,6 +133,8 @@ dependencies {
     implementation "androidx.lifecycle:lifecycle-service:$lifecycleVersion"
     implementation "org.jetbrains.kotlin:kotlin-stdlib-jdk7:$kotlinVersion"
 
+    // Inline (keyboard) autofill chips: InlineSuggestionUi and UiVersions arrived in 1.1.0.
+    implementation "androidx.autofill:autofill:1.1.0"
     implementation "androidx.credentials:credentials:$credentialsVersion"
     implementation "androidx.work:work-runtime-ktx:$workVersion"
     implementation "androidx.work:work-multiprocess:$workVersion"

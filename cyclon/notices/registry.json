@@ -241,6 +241,17 @@
         "http://www.apache.org/licenses/LICENSE-2.0.txt"
       ]
     },
+    "androidx.autofill:autofill:1.1.0": {
+      "licenses": [
+        "Apache-2.0"
+      ],
+      "texts": [
+        "Apache-2.0.txt"
+      ],
+      "metadataSources": [
+        "http://www.apache.org/licenses/LICENSE-2.0.txt"
+      ]
+    },
     "androidx.biometric:biometric:1.1.0": {
       "licenses": [
         "Apache-2.0"
