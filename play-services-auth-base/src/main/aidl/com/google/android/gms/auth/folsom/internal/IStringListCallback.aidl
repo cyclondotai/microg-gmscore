@@ -7,6 +7,6 @@ package com.google.android.gms.auth.folsom.internal;
 
 import com.google.android.gms.common.api.Status;
 
-interface IStringListCallback {
+oneway interface IStringListCallback {
     void onResult(in Status status, in String[] strArr);
 }

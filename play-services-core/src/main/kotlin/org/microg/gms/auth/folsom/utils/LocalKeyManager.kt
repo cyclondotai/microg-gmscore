@@ -830,19 +830,23 @@ class LocalKeyManager(private val context: Context) {
                                 try { account = account.copy(consentJournal = redacted.toByteString()) }
                                 finally { redacted.fill(0) }
                             }
-                        } else if (attempt.kind != DomainLifecycleKind.ADD_MEMBER) {
-                            val pair = state.pair ?: throw TinkEncryptionException("Recovery key unavailable")
-                            val oldPairs = account.accountKeyPairs.filter { it.keyPairType == pairType() }
-                            if (oldPairs.size > 1) throw TinkEncryptionException("Ambiguous recovery key")
-                            oldPairs.singleOrNull()?.let { old ->
-                                val private = old.privateKey?.toByteArray() ?: throw TinkEncryptionException("Recovery key unavailable")
-                                val public = old.publicKey?.toByteArray() ?: throw TinkEncryptionException("Recovery key unavailable")
-                                val known = try { buildKeyPairBytes(private, public) } finally { private.fill(0); public.fill(0) }
-                                try { if (!MessageDigest.isEqual(known, pair)) throw TinkEncryptionException("Recovery key changed") }
-                                finally { known.fill(0) }
+                        } else if (attempt.kind != DomainLifecycleKind.ADD_MEMBER || attempt.proposedKey != null) {
+                            // An external member's join changes no phone pair; one that created the empty domain
+                            // (GMS aubw.u) still keeps the new key at its server-assigned epoch, recoverable.
+                            if (attempt.kind != DomainLifecycleKind.ADD_MEMBER) {
+                                val pair = state.pair ?: throw TinkEncryptionException("Recovery key unavailable")
+                                val oldPairs = account.accountKeyPairs.filter { it.keyPairType == pairType() }
+                                if (oldPairs.size > 1) throw TinkEncryptionException("Ambiguous recovery key")
+                                oldPairs.singleOrNull()?.let { old ->
+                                    val private = old.privateKey?.toByteArray() ?: throw TinkEncryptionException("Recovery key unavailable")
+                                    val public = old.publicKey?.toByteArray() ?: throw TinkEncryptionException("Recovery key unavailable")
+                                    val known = try { buildKeyPairBytes(private, public) } finally { private.fill(0); public.fill(0) }
+                                    try { if (!MessageDigest.isEqual(known, pair)) throw TinkEncryptionException("Recovery key changed") }
+                                    finally { known.fill(0) }
+                                }
+                                if (oldPairs.isEmpty()) account = account.copy(accountKeyPairs = account.accountKeyPairs + KeyPair(
+                                    publicKey = EnrollmentWire.publicKey(pair).toByteString(), privateKey = pair.toByteString(), keyPairType = pairType()))
                             }
-                            if (oldPairs.isEmpty()) account = account.copy(accountKeyPairs = account.accountKeyPairs + KeyPair(
-                                publicKey = EnrollmentWire.publicKey(pair).toByteString(), privateKey = pair.toByteString(), keyPairType = pairType()))
                             val material = attempt.knownKeys.map(DomainLifecycleKey::decode).toMutableList()
                             try {
                                 attempt.proposedKey?.let { bytes ->

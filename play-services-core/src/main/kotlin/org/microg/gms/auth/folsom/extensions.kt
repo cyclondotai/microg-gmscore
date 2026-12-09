@@ -7,6 +7,7 @@ package org.microg.gms.auth.folsom
 
 import android.accounts.AccountManager
 import android.app.PendingIntent
+import android.app.PendingIntent.FLAG_ONE_SHOT
 import android.app.PendingIntent.FLAG_UPDATE_CURRENT
 import android.content.Context
 import android.content.Intent
@@ -28,6 +29,8 @@ import org.microg.gms.gcm.createGrpcClient
 
 const val ERROR_CODE_NO_KEYS = 38500
 const val ERROR_CODE_SECURITY_DOMAIN_NOT_SET = 38501
+const val ERROR_CODE_DOMAIN_NOT_RETRIEVABLE = 38502
+const val ERROR_CODE_EMPTY_DOMAIN = 38503
 const val SECURITY_WEB_BASE_URL = "https://accounts.google.com/encryption/unlock/android"
 const val SECURITY_DOMAIN_BASE_URL = "https://securitydomain-pa.googleapis.com/"
 const val SERVICE_SECURITY_DOMAIN_SCOPE = "oauth2:https://www.googleapis.com/auth/cryptauth"
@@ -58,13 +61,6 @@ enum class DomainStatus(val code: Int) {
     NO_KEYS(7);
 }
 
-fun buildKeyDeliveryInfo(sessionId: String, securityDomain: String, offerReset: Boolean): ByteArray =
-    KeyDeliveryInfo(
-        operationType = KeyDeliveryOperationType.START_KEY_RETRIEVAL,
-        keyRetrieval = StartKeyRetrievalRequest(domain = securityDomain, reset = offerReset),
-        sessionId = sessionId
-    ).encode()
-
 fun serializeDomainStateResponse(state: Int): ByteArray {
     if (state < 128) {
         return byteArrayOf(0x08, state.toByte())
@@ -79,18 +75,26 @@ fun serializeDomainStateResponse(state: Int): ByteArray {
     return result.toByteArray()
 }
 
-fun Context.buildKeyRetrievalStatus(
+/**
+ * The ticket that opens Folsom recovery (GMS 26.45.31 GenericChimeraActivity): operation 1 retrieves keys, 2 fixes
+ * degraded recoverability, 4 enrolls the first recovery method. Like GMS it is one-shot and immutable.
+ */
+fun Context.recoveryPendingIntent(
     accountName: String,
     domainId: String,
     operationType: Int,
     sessionId: String,
-    offerReset: Boolean,
-    block: (PendingIntent?) -> Status
-): Status {
+    offerReset: Boolean = false,
+    localKeyAvailable: Boolean = false,
+    inlineLskfConsentPossible: Boolean = false,
+    utmSource: String? = null,
+    utmMedium: String? = null,
+    utmCampaign: String? = null,
+): PendingIntent {
     require(FolsomDomainPolicy.valid(domainId))
     val accountId = folsomAccountId(accountName)
     val intent = Intent(this, GenericActivity::class.java).apply {
-        // Immutable tickets for different account/domain sessions must not overwrite one another.
+        // Tickets for different account/domain sessions must not overwrite one another.
         data = android.net.Uri.Builder().scheme("microg-folsom").authority("recovery")
             .appendPath(accountId).appendPath(domainId).appendPath(sessionId).appendPath(operationType.toString()).build()
         putExtra(EXTRA_ACCOUNT_NAME, accountName)
@@ -98,10 +102,28 @@ fun Context.buildKeyRetrievalStatus(
         putExtra(EXTRA_SECURITY_DOMAIN, domainId)
         putExtra(EXTRA_OPERATION, operationType)
         putExtra(EXTRA_SESSION_ID, sessionId)
-        putExtra(EXTRA_OFFER_RESET, offerReset)
+        when (operationType) {
+            1 -> putExtra(EXTRA_OFFER_RESET, offerReset)
+            2 -> putExtra(GenericActivity.EXTRA_LOCAL_KEY_AVAILABLE, localKeyAvailable)
+            4 -> {
+                putExtra(GenericActivity.EXTRA_INLINE_LSKF_CONSENT, inlineLskfConsentPossible)
+                utmSource?.let { putExtra(GenericActivity.EXTRA_UTM_SOURCE, it) }
+                utmMedium?.let { putExtra(GenericActivity.EXTRA_UTM_MEDIUM, it) }
+                utmCampaign?.let { putExtra(GenericActivity.EXTRA_UTM_CAMPAIGN, it) }
+            }
+        }
     }
-    return block(PendingIntentCompat.getActivity(this, 0, intent, FLAG_UPDATE_CURRENT, false))
+    return PendingIntentCompat.getActivity(this, 0, intent, FLAG_ONE_SHOT or FLAG_UPDATE_CURRENT, false)!!
 }
+
+fun Context.buildKeyRetrievalStatus(
+    accountName: String,
+    domainId: String,
+    operationType: Int,
+    sessionId: String,
+    offerReset: Boolean,
+    block: (PendingIntent?) -> Status
+): Status = block(recoveryPendingIntent(accountName, domainId, operationType, sessionId, offerReset))
 
 fun computeMemberName(publicKeyBytes: ByteArray): String {
     val encoded = Base64.encodeToString(publicKeyBytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)

@@ -5,8 +5,9 @@
 
 package com.google.android.gms.credential.manager.common;
 
+import com.google.android.gms.common.api.ApiMetadata;
 import com.google.android.gms.common.api.Status;
 
 interface ISettingsCallback {
-    void onSetting(in Status status, in byte[] value);
+    oneway void onSetting(in Status status, in byte[] value, in ApiMetadata apiMetadata) = 0;
 }

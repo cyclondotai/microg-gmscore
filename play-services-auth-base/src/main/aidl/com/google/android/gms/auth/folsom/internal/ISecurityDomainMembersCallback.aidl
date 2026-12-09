@@ -9,6 +9,6 @@ import com.google.android.gms.common.api.Status;
 import com.google.android.gms.common.api.ApiMetadata;
 import com.google.android.gms.auth.folsom.SecurityDomainMember;
 
-interface ISecurityDomainMembersCallback {
+oneway interface ISecurityDomainMembersCallback {
     void onResult(in Status status, in SecurityDomainMember[] members, in ApiMetadata apiMetadata);
 }

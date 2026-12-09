@@ -124,6 +124,8 @@ object VaultRecovery {
             val state = session.load()
             val cached = state.pendingMetadata ?: state.metadata ?: return@locked false
             if (expectedVaultParent != null && Proto.decode(cached).string(1) != expectedVaultParent) throw VaultResetException()
+            // A keybag cached under another passphrase type may be outdated; the fetched one decides.
+            if (!usesCustomPassphrase(cached)) return@locked false
             try {
                 VaultKeys.unlock(cached, customKey = exported).destroy()
             } catch (_: VaultLockedException) {
@@ -137,10 +139,12 @@ object VaultRecovery {
         val fetched = fetchMetadata()
         val newParent = PasswordApi.checkedParent(Proto.decode(fetched).string(1))
         if (expectedVaultParent != null && newParent != expectedVaultParent) throw VaultResetException()
+        if (!usesCustomPassphrase(fetched)) throw NotCustomPassphraseException()
         store.locked { session ->
             authorize()
             val state = session.load()
-            VaultKeys.unlock(fetched, customKey = exported).destroy()
+            try { VaultKeys.unlock(fetched, customKey = exported).destroy() }
+            catch (_: VaultLockedException) { throw WrongPassphraseException() }
             val oldParent = state.metadata?.let { Proto.decode(it).string(1) }
             if (oldParent != null && oldParent != newParent) {
                 state.versionedTrustedVaultKeys?.destroy(); state.versionedTrustedVaultKeys = null
@@ -158,6 +162,10 @@ object VaultRecovery {
      * explicit sync passphrase that [VaultState.customKey] does not satisfy, so Chrome receives 11000 and sends the key
      * instead of silently reading or writing against an older cached snapshot.
      */
+    /** Passphrase types 1, 3 and 4 (implicit, frozen implicit, custom) are unlocked by a user-supplied key. */
+    fun usesCustomPassphrase(metadata: ByteArray): Boolean =
+        Proto.decode(Proto.decode(metadata).one(3)).integer(2) in setOf(1L, 3L, 4L)
+
     fun checkPendingPassphrase(state: VaultState) {
         val pending = state.pendingMetadata ?: return
         val pendingType = Proto.decode(Proto.decode(pending).one(3)).integer(2)

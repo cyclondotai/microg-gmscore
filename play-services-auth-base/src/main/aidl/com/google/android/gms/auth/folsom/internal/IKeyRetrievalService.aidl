@@ -29,7 +29,7 @@ interface IKeyRetrievalService {
     void getKeyMaterial(in ISharedKeyCallback callback, String accountName, in ApiMetadata metadata) = 4;
     void setKeyMaterial(in IKeyRetrievalCallback callback, String accountName, in SharedKey[] keys, in ApiMetadata metadata) = 5;
     void getRecoveredSecurityDomains(in IStringListCallback callback, String accountName, in ApiMetadata metadata) = 6;
-    void startRecoveryOperation(in IRecoveryResultCallback callback, in ApiMetadata metadata, in RecoveryRequest request) = 7;
+    void startRecoveryOperation(in IRecoveryResultCallback callback, in RecoveryRequest request, in ApiMetadata metadata) = 7;
     void listVaultsOperation(in IByteArrayListCallback callback, String accountName, in ApiMetadata metadata) = 8;
     void getProductDetails(in IByteArrayCallback callback, String accountName, in ApiMetadata metadata) = 9;
     void joinSecurityDomain(in IStatusCallback callback, String accountName, in byte[] bytes, int type, in ApiMetadata metadata) = 10;

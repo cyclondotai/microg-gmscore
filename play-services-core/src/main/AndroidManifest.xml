@@ -811,6 +811,14 @@
             </intent-filter>
         </activity>
 
+        <!-- Standard launch mode so internal startActivityForResult callers (e.g. Folsom recovery) receive RESULT_OK. -->
+        <activity
+            android:name="org.microg.gms.auth.login.LoginActivity$ResultLoginActivity"
+            android:configChanges="keyboardHidden|keyboard|orientation|screenSize"
+            android:exported="false"
+            android:process=":ui"
+            android:theme="@style/Theme.Cyclon" />
+
         <activity
             android:name="org.microg.gms.auth.AskPermissionActivity"
             android:excludeFromRecents="true"
@@ -1021,7 +1029,9 @@
             </intent-filter>
         </service>
 
+        <!-- Recovery survives rotation and resizing; the WebView fragment is retained for anything else. -->
         <activity android:name="org.microg.gms.auth.folsom.ui.GenericActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density"
             android:exported="false"
             android:process=":ui"/>
 

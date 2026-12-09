@@ -300,7 +300,9 @@ public class AccountAuthenticator extends AbstractAccountAuthenticator {
     private Bundle createReAuthIntentResult(AccountAuthenticatorResponse response, Account account, Bundle options) {
         Bundle result = new Bundle();
         Intent intent = new Intent(context, LoginActivity.class);
-        intent.putExtras(options);
+        if (options != null) intent.putExtras(options);
+        intent.removeExtra(LoginActivity.EXTRA_TOKEN);
+        intent.removeExtra(LoginActivity.EXTRA_EMAIL);
         intent.putExtra(KEY_ACCOUNT_AUTHENTICATOR_RESPONSE, response);
         intent.putExtra(KEY_ACCOUNT_TYPE, account.type);
         intent.putExtra(KEY_ACCOUNT_NAME, account.name);
@@ -374,7 +376,21 @@ public class AccountAuthenticator extends AbstractAccountAuthenticator {
 
     @Override
     public Bundle updateCredentials(AccountAuthenticatorResponse response, Account account, String authTokenType, Bundle options) throws NetworkErrorException {
-        Log.d(TAG, "updateCredentials: " + account + ", " + authTokenType + ", " + options);
-        return null;
+        Log.d(TAG, "updateCredentials: " + authTokenType);
+        if (account == null || !Arrays.asList(AccountManager.get(context).getAccountsByType(account.type)).contains(account)
+                || !DeviceAccount.INSTANCE.mayShow(context, account)) {
+            // GMS answers an account it cannot see without a workflow.
+            Bundle notVisible = new Bundle();
+            notVisible.putBoolean(KEY_BOOLEAN_RESULT, false);
+            notVisible.putInt(AccountManager.KEY_ERROR_CODE, AccountManager.ERROR_CODE_CANCELED); // 4, as in GMS
+            notVisible.putString(AccountManager.KEY_ERROR_MESSAGE, "account not visible to app");
+            return notVisible;
+        }
+        // The sign-in screen re-authenticates the account in place and answers the response with
+        // authAccount and accountType (or ERROR_CODE_BAD_REQUEST when the account is not on this phone).
+        Bundle result = createReAuthIntentResult(response, account, options != null ? options : new Bundle());
+        Intent intent = result.getParcelable(KEY_INTENT);
+        result.putParcelable(KEY_INTENT, UnpackingRedirectActivity.exposeUniqueIntent(context, intent));
+        return result;
     }
 }
