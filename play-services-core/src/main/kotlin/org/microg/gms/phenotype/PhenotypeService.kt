@@ -20,6 +20,7 @@ import org.microg.gms.BaseService
 import org.microg.gms.common.GmsService
 import org.microg.gms.common.PackageUtils
 import org.microg.gms.utils.warnOnTransactionIssues
+import java.io.File
 
 private const val TAG = "PhenotypeService"
 internal const val GBOARD_PACKAGE = "com.google.android.inputmethod.latin"
@@ -30,6 +31,8 @@ internal const val GSA_AUTO_LIBRARIES_DEVICE_PHENOTYPE_PACKAGE =
     "assistant_auto_tng_libraries_device#$GSA_PACKAGE"
 internal const val GSA_ASSISTANT_DEVICE_PHENOTYPE_PACKAGE =
     "com.google.android.apps.search.assistant.device#$GSA_PACKAGE"
+internal const val GSA_PRODUCT_ACTIONS_MODEL_PATH =
+    "/product/etc/textclassifier/actions_suggestions.en.model"
 
 class PhenotypeService : BaseService(TAG, GmsService.PHENOTYPE) {
     override fun handleServiceRequest(callback: IGmsCallbacks, request: GetServiceRequest?, service: GmsService?) {
@@ -172,13 +175,13 @@ private val CONFIGURATION_OPTIONS = mapOf(
     GSA_AUTO_LIBRARIES_DEVICE_PHENOTYPE_PACKAGE to arrayOf(
         Flag("45430851", true, 0),
     ),
-    // Point GSA's TcLib static fallback paths to AOSP's built-in /system/etc/textclassifier/
-    // annotator + lang-id models and Cyclon OS's preinstalled /product/etc/textclassifier/
-    // English neural actions_suggestions model when GDD is empty (CYC-4230, CYC-4303).
+    // Point GSA's TcLib static annotator and lang-id fallback paths to AOSP's built-in
+    // /system/etc/textclassifier/ models. Flag 45429861 (actions_suggestions.en.model under
+    // /product/etc/textclassifier/) is appended dynamically in configurationsFor() only when the
+    // product model file exists, so older OS images keep GSA's default fallback path (CYC-4230, CYC-4303).
     GSA_ASSISTANT_DEVICE_PHENOTYPE_PACKAGE to arrayOf(
         Flag("45461903", "/system/etc/textclassifier/textclassifier.en.model", 0),
         Flag("45429862", "/system/etc/textclassifier/lang_id.model", 0),
-        Flag("45429861", "/product/etc/textclassifier/actions_suggestions.en.model", 0),
     ),
     "com.google.android.apps.translate" to arrayOf(
         // Enable the RecyclerView language picker and allow languages to be pinned by swiping.
@@ -213,7 +216,11 @@ private val CONFIGURATION_OPTIONS = mapOf(
     ),
 )
 
-class PhenotypeServiceImpl(val packageName: String?, private val context: Context? = null) : IPhenotypeService.Stub() {
+class PhenotypeServiceImpl(
+    val packageName: String?,
+    private val context: Context? = null,
+    private val hasProductActionsModel: () -> Boolean = { File(GSA_PRODUCT_ACTIONS_MODEL_PATH).isFile },
+) : IPhenotypeService.Stub() {
     private fun localFolsomFlags(namespace: String?): Array<Flag>? = context?.let { FolsomPhenotypeConfiguration.flags(it, namespace) } ?: SwitchFlags.flags(namespace)
     override fun register(callbacks: IPhenotypeCallbacks, packageName: String?, version: Int, p3: Array<out String>?, p4: ByteArray?) {
         Log.d(TAG, "register($packageName, $version, $p3, $p4)")
@@ -267,7 +274,16 @@ class PhenotypeServiceImpl(val packageName: String?, private val context: Contex
     }
 
     private fun configurationsFor(packageName: String?): Configurations {
-        val resolvedFlags = localFolsomFlags(packageName) ?: CONFIGURATION_OPTIONS[packageName]
+        val baseFlags = localFolsomFlags(packageName) ?: CONFIGURATION_OPTIONS[packageName]
+        val resolvedFlags = if (
+            packageName == GSA_ASSISTANT_DEVICE_PHENOTYPE_PACKAGE &&
+            baseFlags != null &&
+            hasProductActionsModel()
+        ) {
+            baseFlags + Flag("45429861", GSA_PRODUCT_ACTIONS_MODEL_PATH, 0)
+        } else {
+            baseFlags
+        }
         return if (resolvedFlags != null) {
             configurationsResult(arrayOf(Configuration().apply {
                 id = 0
