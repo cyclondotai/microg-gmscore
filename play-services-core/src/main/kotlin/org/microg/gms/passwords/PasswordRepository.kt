@@ -116,6 +116,20 @@ class PasswordRepository private constructor(context: Context, val account: Acco
         }
     }
 
+    /** Single lock-free snapshot read for candidate matching; skips per-entry branding decodes (CYC-4290). */
+    internal fun readLookupSnapshot(): VaultLookupSnapshot {
+        checkEnabled()
+        val (snapshot, digest) = store.readCheckedSnapshot()
+        checkEnabled()
+        val metadata = requireMetadata(snapshot)
+        checkSnapshotParent(metadata)
+        val keys = unlock(metadata, snapshot.customKey, snapshot.trustedVaultKeys)
+        try {
+            val visible = visibleRecords(snapshot.records, snapshot.mutations)
+            return VaultLookupSnapshot(snapshot, visible.map { (tag, entity) -> tag to PasswordResourceCodec.read(entity, keys) }, digest)
+        } finally { keys.destroy() }
+    }
+
     /** Keep deletion, account reset and private assistant handover in the same vault transaction. */
     internal fun <T> withAgentEntry(id: String, action: (PasswordData) -> T): T {
         checkEnabled()
@@ -166,9 +180,11 @@ class PasswordRepository private constructor(context: Context, val account: Acco
         schedule()
     }
 
-    private fun visibleRecords(state: VaultState): Map<String, ByteArray> {
-        val visible = state.records.associateBy { Proto.decode(it).string(2) }.toMutableMap()
-        state.mutations.filter { it.phase != MutationPhase.CONFLICT }.forEach { pending ->
+    private fun visibleRecords(state: VaultState): Map<String, ByteArray> = visibleRecords(state.records, state.mutations)
+
+    private fun visibleRecords(records: List<ByteArray>, mutations: List<Mutation>): Map<String, ByteArray> {
+        val visible = records.associateBy { Proto.decode(it).string(2) }.toMutableMap()
+        mutations.filter { it.phase != MutationPhase.CONFLICT }.forEach { pending ->
             if (pending.kind == MutationKind.DELETE) visible.remove(pending.tag)
             else pending.desired?.let { visible[pending.tag] = it }
         }
@@ -435,6 +451,10 @@ class PasswordRepository private constructor(context: Context, val account: Acco
     private fun requireMetadata(state: VaultState): ByteArray {
         VaultRecovery.checkPendingPassphrase(state)
         return state.metadata ?: throw VaultLockedException()
+    }
+    private fun requireMetadata(snapshot: VaultSnapshot): ByteArray {
+        snapshot.checkPendingPassphrase()
+        return snapshot.metadata ?: throw VaultLockedException()
     }
     private fun checkSnapshotParent(metadata: ByteArray) {
         if (expectedVaultParent != null && Proto.decode(metadata).string(1) != expectedVaultParent) throw VaultResetException()

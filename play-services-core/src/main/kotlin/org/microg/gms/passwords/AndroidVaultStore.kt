@@ -42,12 +42,22 @@ class AndroidVaultStore private constructor(context: Context, identity: String, 
 
     val enabled: Boolean get() = database.readableDatabase.query("accounts", arrayOf("enabled"), "account_id=?",
         arrayOf(id), null, null, null).use { it.moveToFirst() && it.getInt(0) == 1 }
-    fun registerAccount() = locked {
-        verifyAccess()
-        it.load()
-        val values = ContentValues().apply { put("account_id", id); put("enabled", 0) }
-        database.writableDatabase.insertWithOnConflict("accounts", null, values, SQLiteDatabase.CONFLICT_IGNORE)
-        Unit
+    private val registered: Boolean get() = database.readableDatabase.query("accounts", arrayOf("1"), "account_id=?",
+        arrayOf(id), null, null, null).use { it.moveToFirst() }
+    fun registerAccount() {
+        if (Build.VERSION.SDK_INT < 23) throw VaultLockedException()
+        // Fast lock-free path once the account row exists: still checks account access and state fence.
+        if (registered) {
+            readSnapshot()
+            return
+        }
+        locked {
+            verifyAccess()
+            it.load()
+            val values = ContentValues().apply { put("account_id", id); put("enabled", 0) }
+            database.writableDatabase.insertWithOnConflict("accounts", null, values, SQLiteDatabase.CONFLICT_IGNORE)
+            Unit
+        }
     }
     fun setEnabled(value: Boolean) = locked {
         verifyAccess()
@@ -56,6 +66,41 @@ class AndroidVaultStore private constructor(context: Context, identity: String, 
         if (database.writableDatabase.insertWithOnConflict("accounts", null, values, SQLiteDatabase.CONFLICT_REPLACE) < 0) throw VaultLockedException()
         Unit
     }
+
+    /** Lock-free read-only snapshot; never blocks behind VaultSync network I/O (CYC-4290). */
+    override fun readSnapshot(): VaultSnapshot = readCheckedSnapshot().first
+
+    internal fun readCheckedSnapshot(): Pair<VaultSnapshot, ByteArray?> {
+        if (Build.VERSION.SDK_INT < 23) throw VaultLockedException()
+        verifyAccess()
+        val ciphertext = ciphertextBlob()
+        val state = decodeUnlocked(ciphertext)
+        verifyAccess()
+        return VaultSnapshot(state) to ciphertextDigest(ciphertext)
+    }
+
+    internal fun ciphertextMatches(expectedDigest: ByteArray?): Boolean {
+        val current = ciphertextDigest(ciphertextBlob())
+        return when {
+            expectedDigest == null && current == null -> true
+            expectedDigest != null && current != null -> MessageDigest.isEqual(expectedDigest, current)
+            else -> false
+        }
+    }
+
+    private fun ciphertextBlob(): ByteArray? = database.readableDatabase.query("vaults", arrayOf("ciphertext"), "account_id=?",
+        arrayOf(id), null, null, null).use { cursor -> if (cursor.moveToFirst()) cursor.getBlob(0) else null }
+
+    private fun ciphertextDigest(ciphertext: ByteArray?): ByteArray? =
+        ciphertext?.let { MessageDigest.getInstance("SHA-256").digest(it) }
+
+    private fun decodeUnlocked(ciphertext: ByteArray?): VaultState {
+        if (ciphertext == null) return VaultState().also(verifyState)
+        val plain = decrypt(ciphertext)
+        return try { VaultState.decode(plain).also(verifyState) } finally { plain.fill(0) }
+    }
+
+    private fun readUnlocked(): VaultState = decodeUnlocked(ciphertextBlob())
 
     override fun <T> locked(action: (VaultSession) -> T): T = synchronized(LOCKS.getOrPut(id) { Any() }) {
         if (Build.VERSION.SDK_INT < 23) throw VaultLockedException()
@@ -66,11 +111,7 @@ class AndroidVaultStore private constructor(context: Context, identity: String, 
                 action(object : VaultSession {
                     override fun load(): VaultState {
                         verifyAccess()
-                        val ciphertext = database.readableDatabase.query("vaults", arrayOf("ciphertext"), "account_id=?",
-                            arrayOf(id), null, null, null).use { cursor -> if (cursor.moveToFirst()) cursor.getBlob(0) else null }
-                        if (ciphertext == null) return VaultState().also(verifyState)
-                        val plain = decrypt(ciphertext)
-                        return try { VaultState.decode(plain).also(verifyState) } finally { plain.fill(0) }
+                        return readUnlocked()
                     }
 
                     override fun save(state: VaultState) {
@@ -78,21 +119,24 @@ class AndroidVaultStore private constructor(context: Context, identity: String, 
                         // A stale object cannot strip the durable launch fence.
                         val previous = load()
                         verifyState(state)
-                        // Revoke deleted/replaced login lifetimes before committing, including a
-                        // same-tag replacement in a single snapshot. Failed saves can only revoke.
-                        agentVault?.let { vault ->
-                            AgentSignInAccess(this@AndroidVaultStore.context).onVaultSave(vault, previous, state)
-                        }
                         val plain = state.encode()
                         val encrypted = try { encrypt(plain) } finally { plain.fill(0) }
-                        val db = database.writableDatabase
-                        db.beginTransaction()
-                        try {
-                            val values = ContentValues().apply { put("account_id", id); put("ciphertext", encrypted) }
-                            db.insertWithOnConflict("vaults", null, values, SQLiteDatabase.CONFLICT_REPLACE)
-                                .also { if (it < 0) throw IllegalStateException("Vault commit failed") }
-                            db.setTransactionSuccessful()
-                        } finally { db.endTransaction() }
+                        fun commit() {
+                            val db = database.writableDatabase
+                            db.beginTransaction()
+                            try {
+                                val values = ContentValues().apply { put("account_id", id); put("ciphertext", encrypted) }
+                                db.insertWithOnConflict("vaults", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+                                    .also { if (it < 0) throw IllegalStateException("Vault commit failed") }
+                                db.setTransactionSuccessful()
+                            } finally { db.endTransaction() }
+                        }
+                        // Revoke deleted/replaced login lifetimes and commit the replacement ciphertext under one
+                        // cross-process lock so lock-free readers cannot bind a stale snapshot to a new incarnation.
+                        val vault = agentVault
+                        if (vault != null) {
+                            AgentSignInAccess(this@AndroidVaultStore.context).withCommitLock(vault, previous, state, ::commit)
+                        } else commit()
                     }
                 })
             }
@@ -106,12 +150,13 @@ class AndroidVaultStore private constructor(context: Context, identity: String, 
     }
     private fun eraseRemovedAccount() = locked { eraseUnlocked() }
     private fun eraseUnlocked() {
-        // Account cleanup constructs this store from its hash, so revoke that namespace too.
-        AgentSignInAccess(context).retainHashedVault(id)
-        database.writableDatabase.delete("vaults", "account_id=?", arrayOf(id))
-        database.writableDatabase.delete("accounts", "account_id=?", arrayOf(id))
-        val keys = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        if (keys.containsAlias(alias)) keys.deleteEntry(alias)
+        // Account cleanup constructs this store from its hash, so revoke that namespace atomically with row removal.
+        AgentSignInAccess(context).withEraseLock(id) {
+            database.writableDatabase.delete("vaults", "account_id=?", arrayOf(id))
+            database.writableDatabase.delete("accounts", "account_id=?", arrayOf(id))
+            val keys = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            if (keys.containsAlias(alias)) keys.deleteEntry(alias)
+        }
     }
 
     private fun key(create: Boolean): SecretKey {

@@ -33,7 +33,18 @@ class AgentSignInAccess(context: Context, private val now: () -> Long = System::
         }
     }
 
-    fun get(vault: String, tag: String): State = locked {
+    fun get(vault: String, tag: String): State = locked { getUnlocked(vault, tag) }
+
+    /**
+     * Reads or creates the entry's incarnation only while [isCurrent] holds under the same cross-process
+     * lock as [withCommitLock], so a stale snapshot entry can never bind to a replacement login's lifetime.
+     */
+    internal fun getIfCurrent(vault: String, tag: String, isCurrent: () -> Boolean): State? = locked {
+        if (!isCurrent()) return@locked null
+        getUnlocked(vault, tag)
+    }
+
+    private fun getUnlocked(vault: String, tag: String): State {
         val all = read()
         val key = key(vault, tag)
         val entry = all.optJSONObject(key) ?: JSONObject()
@@ -42,7 +53,7 @@ class AgentSignInAccess(context: Context, private val now: () -> Long = System::
             entry.put("store", hash(if (vault == "local") "local-passwords-v1" else vault))
             all.put(key, entry); write(all)
         }
-        state(entry)
+        return state(entry)
     }
 
     /** Called while the vault's entry lock is held. Incarnation checks serialize with the private handover. */
@@ -66,6 +77,16 @@ class AgentSignInAccess(context: Context, private val now: () -> Long = System::
      * Compare the persisted and proposed identities, even when replacement happens in one save.
      */
     internal fun onVaultSave(vault: String, before: VaultState, after: VaultState) = locked {
+        onVaultSaveUnlocked(vault, before, after)
+    }
+
+    /** Revokes replaced lifetimes and commits the new vault ciphertext under one cross-process lock. */
+    internal fun <T> withCommitLock(vault: String, before: VaultState, after: VaultState, commit: () -> T): T = locked {
+        onVaultSaveUnlocked(vault, before, after)
+        commit()
+    }
+
+    private fun onVaultSaveUnlocked(vault: String, before: VaultState, after: VaultState) {
         fun parent(state: VaultState) = state.metadata?.let { Proto.decode(it).string(1) }
         if (parent(before) != parent(after)) {
             retainUnlocked(vaultPrefix(vault), emptySet())
@@ -100,7 +121,14 @@ class AgentSignInAccess(context: Context, private val now: () -> Long = System::
         retainUnlocked(vaultPrefix(vault), tags.map { key(vault, it) }.toSet())
     }
 
-    internal fun retainHashedVault(storeHash: String) = locked {
+    internal fun retainHashedVault(storeHash: String) = locked { retainHashedVaultUnlocked(storeHash) }
+
+    internal fun withEraseLock(storeHash: String, erase: () -> Unit) = locked {
+        retainHashedVaultUnlocked(storeHash)
+        erase()
+    }
+
+    private fun retainHashedVaultUnlocked(storeHash: String) {
         // AndroidVaultStore hashes its identity; local vault uses a separate identity string.
         val vaultHash = if (storeHash == hash("local-passwords-v1")) hash("vault:local") else null
         // Google store identity is exactly the AgentSignInAccess vault key.

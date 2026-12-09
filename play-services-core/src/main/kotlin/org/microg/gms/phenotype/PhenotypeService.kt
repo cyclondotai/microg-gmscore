@@ -25,6 +25,11 @@ private const val TAG = "PhenotypeService"
 internal const val GBOARD_PACKAGE = "com.google.android.inputmethod.latin"
 internal const val GBOARD_PHENOTYPE_PACKAGE = "$GBOARD_PACKAGE#$GBOARD_PACKAGE"
 internal const val GEARHEAD_PACKAGE = "com.google.android.projection.gearhead"
+internal const val GSA_PACKAGE = "com.google.android.googlequicksearchbox"
+internal const val GSA_AUTO_LIBRARIES_DEVICE_PHENOTYPE_PACKAGE =
+    "assistant_auto_tng_libraries_device#$GSA_PACKAGE"
+internal const val GSA_ASSISTANT_DEVICE_PHENOTYPE_PACKAGE =
+    "com.google.android.apps.search.assistant.device#$GSA_PACKAGE"
 
 class PhenotypeService : BaseService(TAG, GmsService.PHENOTYPE) {
     override fun handleServiceRequest(callback: IGmsCallbacks, request: GetServiceRequest?, service: GmsService?) {
@@ -157,6 +162,22 @@ private val CONFIGURATION_OPTIONS = mapOf(
     // cached by earlier microG builds).
     GEARHEAD_PACKAGE to arrayOf(
         Flag("LegacyFrx__frx_tts_package", "", 0),
+        // Gearhead's built-in fallback cap of 10 chars drops normal English smart replies
+        // ("You're welcome!", "I'm on my way!") in mpx.b (CYC-4230).
+        Flag("Messaging__maximum_smart_action_display_text_length", 25L, 0),
+    ),
+    // Google App (GSA) Android Auto assistant libraries — enables CarAssistantService.GetSmartActions
+    // and reports gearhead_smart_action_enabled=true in GetAssistantFeatureFlags so Android Auto
+    // requests car quick-reply / smart-action chips for incoming messages (CYC-4230).
+    GSA_AUTO_LIBRARIES_DEVICE_PHENOTYPE_PACKAGE to arrayOf(
+        Flag("45430851", true, 0),
+    ),
+    // Point GSA's TcLib static annotator and lang-id fallback paths to AOSP's built-in
+    // /system/etc/textclassifier/ models so only actions_suggestions.model is needed under
+    // /data/misc/textclassifier/ when GDD is empty (CYC-4230).
+    GSA_ASSISTANT_DEVICE_PHENOTYPE_PACKAGE to arrayOf(
+        Flag("45461903", "/system/etc/textclassifier/textclassifier.en.model", 0),
+        Flag("45429862", "/system/etc/textclassifier/lang_id.model", 0),
     ),
     "com.google.android.apps.translate" to arrayOf(
         // Enable the RecyclerView language picker and allow languages to be pinned by swiping.

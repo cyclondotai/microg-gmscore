@@ -277,4 +277,62 @@ class PasswordAutofillSupportTest {
     @Test fun returnsNoneWhenNoVaultIsEligible() {
         assertEquals(AutofillSaveDecision.None, chooseAutofillSaveVault(emptyList()))
     }
+
+    @Test fun reconcilesDirectSaveWithPromisedDestination() {
+        val candidates = listOf(
+            SaveVaultCandidate(accountName = null, hasExistingMatch = true),
+            SaveVaultCandidate(accountName = "alice@gmail.com", hasExistingMatch = false),
+        )
+        // Save sheet promised Google ("Synced to Google"), but save-time matching found an existing local entry:
+        // open the chooser instead of silently updating the device vault.
+        assertEquals(
+            AutofillSaveDecision.Choose(listOf("alice@gmail.com", null)),
+            reconcileAutofillSaveDecision(
+                decision = chooseAutofillSaveVault(candidates),
+                candidates = candidates,
+                hasPromisedDirect = true,
+                promisedAccount = "alice@gmail.com",
+            ),
+        )
+        // When the promised destination matches the save-time vault, keep saving directly without a second sheet.
+        assertEquals(
+            AutofillSaveDecision.Direct("alice@gmail.com"),
+            reconcileAutofillSaveDecision(
+                decision = AutofillSaveDecision.Direct("alice@gmail.com"),
+                candidates = candidates,
+                hasPromisedDirect = true,
+                promisedAccount = "alice@gmail.com",
+            ),
+        )
+        assertEquals(
+            AutofillSaveDecision.Direct(null),
+            reconcileAutofillSaveDecision(
+                decision = AutofillSaveDecision.Direct(null),
+                candidates = candidates,
+                hasPromisedDirect = true,
+                promisedAccount = null,
+            ),
+        )
+        // Promised Google, but Google became ineligible leaving only the device vault: ask instead of silently switching.
+        val localOnly = listOf(SaveVaultCandidate(accountName = null, hasExistingMatch = false))
+        assertEquals(
+            AutofillSaveDecision.Choose(listOf(null)),
+            reconcileAutofillSaveDecision(
+                decision = AutofillSaveDecision.Direct(null),
+                candidates = localOnly,
+                hasPromisedDirect = true,
+                promisedAccount = "alice@gmail.com",
+            ),
+        )
+        // Without a promised direct destination (e.g. sheet already said choose, or no clientState), keep the decision.
+        assertEquals(
+            AutofillSaveDecision.Direct(null),
+            reconcileAutofillSaveDecision(
+                decision = AutofillSaveDecision.Direct(null),
+                candidates = candidates,
+                hasPromisedDirect = false,
+                promisedAccount = "alice@gmail.com",
+            ),
+        )
+    }
 }

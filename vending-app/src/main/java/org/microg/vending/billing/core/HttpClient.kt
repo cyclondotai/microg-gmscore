@@ -9,6 +9,7 @@ import io.ktor.client.HttpClient
 import io.ktor.client.call.body
 import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.client.plugins.HttpTimeout
+import io.ktor.client.plugins.ResponseException
 import io.ktor.client.plugins.cache.HttpCache
 import io.ktor.client.plugins.timeout
 import io.ktor.client.request.forms.submitForm
@@ -25,6 +26,7 @@ import io.ktor.http.URLBuilder
 import io.ktor.http.Url
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.pool.ByteArrayPool
+import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
 import org.microg.gms.utils.singleInstanceOf
 import java.io.File
@@ -34,6 +36,15 @@ import java.io.OutputStream
 
 private const val POST_TIMEOUT = 8000L
 private const val TAG = "HttpClient"
+private val CONTENT_RANGE_REGEX = Regex("""^bytes (\d+)-(\d+)/(\d+|\*)$""")
+
+/**
+ * Sanitized download failure whose message never includes signed request URLs or response bodies.
+ */
+class HttpDownloadException(
+    val statusCode: Int?,
+    message: String,
+) : IOException(message)
 
 class HttpClient {
 
@@ -66,28 +77,61 @@ class HttpClient {
             downloadTo: OutputStream,
             params: Map<String, String> = emptyMap(),
             downloadedBytes: Long = 0,
+            expectedBytes: Long? = null,
             emitProgress: (bytesDownloaded: Long) -> Unit = {}
     ) {
         try {
             Log.d(TAG, "download downloadedBytes:$downloadedBytes")
-            client.prepareGet(url.asUrl(params)){
+            client.prepareGet(url.asUrl(params)) {
                 if (downloadedBytes > 0) {
                     headers {
                         append(HttpHeaders.Range, "bytes=$downloadedBytes-")
                     }
                 }
             }.execute { response ->
+                if (downloadedBytes > 0) {
+                    if (response.status != HttpStatusCode.PartialContent) {
+                        throw HttpDownloadException(
+                            response.status.value,
+                            "Resumed download expected HTTP 206 but received HTTP ${response.status.value}",
+                        )
+                    }
+                    val contentRange = response.headers[HttpHeaders.ContentRange]?.trim()
+                    val match = contentRange?.let { CONTENT_RANGE_REGEX.matchEntire(it) }
+                        ?: throw HttpDownloadException(
+                            response.status.value,
+                            "Resumed download missing or malformed Content-Range",
+                        )
+                    val rangeStart = match.groupValues[1].toLongOrNull()
+                    val rangeEnd = match.groupValues[2].toLongOrNull()
+                    val totalToken = match.groupValues[3]
+                    val rangeTotal = if (totalToken == "*") null else totalToken.toLongOrNull()
+                    val validRange = rangeStart == downloadedBytes &&
+                        rangeEnd != null &&
+                        rangeEnd >= rangeStart &&
+                        (rangeTotal == null || rangeEnd < rangeTotal) &&
+                        (expectedBytes == null || expectedBytes <= 0 || (
+                            rangeEnd == expectedBytes - 1 &&
+                                (rangeTotal == null || rangeTotal == expectedBytes)
+                        ))
+                    if (!validRange) {
+                        throw HttpDownloadException(
+                            response.status.value,
+                            "Resumed download received mismatched Content-Range",
+                        )
+                    }
+                }
                 val body: ByteReadChannel = response.body()
                 // Modified version of `ByteReadChannel.copyTo(OutputStream, Long)` to indicate progress
                 val buffer = ByteArrayPool.borrow()
+                var copied = downloadedBytes
                 try {
-                    var copied = downloadedBytes
                     val bufferSize = buffer.size
 
                     do {
                         val rc = body.readAvailable(buffer, 0, bufferSize)
-                        copied += rc
                         if (rc > 0) {
+                            copied += rc
                             downloadTo.write(buffer, 0, rc)
                             emitProgress(copied)
                         }
@@ -95,11 +139,29 @@ class HttpClient {
                 } finally {
                     ByteArrayPool.recycle(buffer)
                 }
+                if (expectedBytes != null && expectedBytes > 0 && copied != expectedBytes) {
+                    throw HttpDownloadException(
+                        response.status.value,
+                        "Download size mismatch: expected $expectedBytes bytes, received $copied",
+                    )
+                }
                 // don't close `downloadTo` yet
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "download error : $e")
+        } catch (e: CancellationException) {
             throw e
+        } catch (e: HttpDownloadException) {
+            Log.w(TAG, "download error: ${e.message}")
+            throw e
+        } catch (e: ResponseException) {
+            val statusCode = e.response.status.value
+            val summary = "Download failed with HTTP $statusCode"
+            Log.w(TAG, "download error: $summary")
+            throw HttpDownloadException(statusCode, summary)
+        } catch (e: Exception) {
+            // Avoid logging raw Ktor exception messages (e.g. HttpRequestTimeoutException embeds the full signed URL).
+            val summary = "Download failed (${e.javaClass.simpleName})"
+            Log.w(TAG, "download error: $summary")
+            throw HttpDownloadException(null, summary)
         }
     }
 

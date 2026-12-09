@@ -178,7 +178,11 @@ internal sealed class AutofillSaveDecision {
     data object None : AutofillSaveDecision()
 }
 
-private fun orderVaultAccounts(accountNames: List<String?>): List<String?> {
+internal const val AUTOFILL_CLIENT_STATE_PROMISED_DIRECT = "cyclon.promised_save_direct"
+internal const val AUTOFILL_CLIENT_STATE_PROMISED_ACCOUNT = "cyclon.promised_save_account"
+internal const val AUTOFILL_PAYLOAD_FORCE_CHOOSE = "forceChoose"
+
+internal fun orderAutofillVaultAccounts(accountNames: List<String?>): List<String?> {
     val distinct = accountNames.distinct()
     val google = distinct.filterNotNull()
     val local = distinct.filter { it == null }
@@ -202,15 +206,35 @@ internal fun chooseAutofillSaveVault(candidates: List<SaveVaultCandidate>): Auto
     val unique = merged.entries.map { SaveVaultCandidate(it.key, it.value) }
     val matched = unique.filter { it.hasExistingMatch }
     if (matched.size == 1) return AutofillSaveDecision.Direct(matched.single().accountName)
-    if (matched.size > 1) return AutofillSaveDecision.Choose(orderVaultAccounts(matched.map { it.accountName }))
+    if (matched.size > 1) return AutofillSaveDecision.Choose(orderAutofillVaultAccounts(matched.map { it.accountName }))
     val google = unique.filter { it.accountName != null }
     val local = unique.firstOrNull { it.accountName == null }
     return when {
         google.size == 1 -> AutofillSaveDecision.Direct(google.single().accountName)
         google.isEmpty() && local != null -> AutofillSaveDecision.Direct(null)
-        google.size >= 2 -> AutofillSaveDecision.Choose(orderVaultAccounts(unique.map { it.accountName }))
+        google.size >= 2 -> AutofillSaveDecision.Choose(orderAutofillVaultAccounts(unique.map { it.accountName }))
         else -> AutofillSaveDecision.None
     }
+}
+
+/**
+ * Reconciles the save-time vault [decision] against the destination Android's native Save sheet promised during
+ * `onFillRequest`. If the sheet named a specific vault (for example a Google account) and save-time matching instead
+ * resolves to another vault (for example an existing on-device match for the typed username), open the chooser so the
+ * owner decides instead of silently saving to a different vault.
+ */
+internal fun reconcileAutofillSaveDecision(
+    decision: AutofillSaveDecision,
+    candidates: List<SaveVaultCandidate>,
+    hasPromisedDirect: Boolean,
+    promisedAccount: String?,
+): AutofillSaveDecision {
+    if (!hasPromisedDirect) return decision
+    if (decision is AutofillSaveDecision.Direct && decision.accountName != promisedAccount) {
+        val all = orderAutofillVaultAccounts(candidates.map { it.accountName })
+        return if (all.isNotEmpty()) AutofillSaveDecision.Choose(all) else AutofillSaveDecision.None
+    }
+    return decision
 }
 
 @RequiresApi(28)
@@ -219,10 +243,10 @@ internal fun eligibleAutofillSaveVaults(context: Context, realm: String, usernam
     runCatching {
         val local = DevicePasswordVault(context)
         if (local.enabled) {
-            val entries = local.list()
-            if (entries.none { it.data.blocked && it.data.realm == realm }) {
+            val entries = local.readLookupSnapshot().entries
+            if (entries.none { it.second.blocked && it.second.realm == realm }) {
                 val matched = username != null && entries.any {
-                    !it.data.blocked && it.data.matchesRealmAuthority(realm) && it.data.username == username
+                    !it.second.blocked && it.second.matchesRealmAuthority(realm) && it.second.username == username
                 }
                 result += SaveVaultCandidate(accountName = null, hasExistingMatch = matched)
             }
@@ -232,11 +256,11 @@ internal fun eligibleAutofillSaveVaults(context: Context, realm: String, usernam
     for (account in accounts) {
         runCatching {
             val repo = PasswordRepository(context, account)
-            if (repo.enabled && repo.store.locked { it.load().metadata != null }) {
-                val entries = repo.list()
-                if (entries.none { it.data.blocked && it.data.realm == realm }) {
+            if (repo.enabled) {
+                val entries = repo.readLookupSnapshot().entries
+                if (entries.none { it.second.blocked && it.second.realm == realm }) {
                     val matched = username != null && entries.any {
-                        !it.data.blocked && it.data.matchesRealmAuthority(realm) && it.data.username == username
+                        !it.second.blocked && it.second.matchesRealmAuthority(realm) && it.second.username == username
                     }
                     result += SaveVaultCandidate(accountName = account.name, hasExistingMatch = matched)
                 }

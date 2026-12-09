@@ -135,7 +135,14 @@ class PasswordAutofillActivity : PasswordOwnerActivity() {
         val candidates = withContext(Dispatchers.IO) {
             eligibleAutofillSaveVaults(this@PasswordAutofillActivity, selected.realm, enteredUsername)
         }
-        when (val decision = chooseAutofillSaveVault(candidates)) {
+        val forceChoose = fields.getBoolean(AUTOFILL_PAYLOAD_FORCE_CHOOSE, false)
+        val decision = if (forceChoose) {
+            val all = orderAutofillVaultAccounts(candidates.map { it.accountName })
+            if (all.isNotEmpty()) AutofillSaveDecision.Choose(all) else AutofillSaveDecision.None
+        } else {
+            chooseAutofillSaveVault(candidates)
+        }
+        when (decision) {
             is AutofillSaveDecision.None -> {
                 targetLabel = withContext(Dispatchers.IO) {
                     formatAutofillTarget(this@PasswordAutofillActivity, selected.realm, pkg)

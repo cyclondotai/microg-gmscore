@@ -25,67 +25,106 @@ import java.util.concurrent.TimeUnit
 
 /** A direct proof is independent of branding/grouping and never treats Android app links as credential delegation. */
 class DigitalAssetLinks(private val loadDocument: (String) -> ByteArray) {
-    fun allows(site: AffiliationFacet, app: AffiliationFacet, appStatements: ByteArray): Boolean {
+    /** Parsed and expanded statements for one installed app, reusable across candidate sites (CYC-4290). */
+    class PreparedApp internal constructor(
+        val declaredSites: Set<AffiliationFacet>,
+        internal val loaded: Map<String, List<JSONObject>>,
+        internal val totalBytes: Int
+    ) {
+        override fun toString() = "PreparedApp[redacted]"
+    }
+
+    fun prepareApp(appStatements: ByteArray): PreparedApp? = try {
+        val loaded = HashMap<String, List<JSONObject>>()
+        var total = 0
+        val application = expand(appStatements, emptySet(), loaded) { delta ->
+            if (delta > MAX_TOTAL_BYTES - total) throw ProtocolException()
+            total += delta
+        }
+        val sites = HashSet<AffiliationFacet>()
+        for (statement in application) {
+            val relations = statement.optJSONArray("relation") ?: continue
+            if ((0 until relations.length()).none { relations.opt(it) == RELATION }) continue
+            val asset = statement.optJSONObject("target") ?: continue
+            if (asset.opt("namespace") != "web") continue
+            val siteStr = asset.opt("site") as? String ?: continue
+            val parsed = runCatching { AffiliationFacet.parse(siteStr) }.getOrNull() ?: continue
+            if (parsed.kind == AffiliationFacet.Kind.HTTPS) sites.add(parsed)
+        }
+        PreparedApp(sites, loaded, total)
+    } catch (_: Exception) { null }
+
+    fun verifyWebsite(site: AffiliationFacet, app: AffiliationFacet, prepared: PreparedApp): Boolean {
         if (site.kind != AffiliationFacet.Kind.HTTPS || app.kind != AffiliationFacet.Kind.ANDROID) return false
+        if (site !in prepared.declaredSites) return false
         return try {
-            val loaded = HashMap<String, List<JSONObject>>()
-            var total = 0
-            fun document(raw: ByteArray): List<JSONObject> {
-                total += raw.size
-                if (raw.size > MAX_DOCUMENT_BYTES || total > MAX_TOTAL_BYTES) throw ProtocolException()
-                val text = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
-                    .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(raw)).toString()
-                val tokener = JSONTokener(text)
-                val array = tokener.nextValue() as? JSONArray ?: throw ProtocolException()
-                if (tokener.nextClean() != '\u0000' || array.length() > 1000) throw ProtocolException()
-                return (0 until array.length()).map { array.getJSONObject(it) }
-            }
-            fun expanded(raw: ByteArray, active: Set<String>): List<JSONObject> {
-                val result = ArrayList<JSONObject>()
-                for (statement in document(raw)) {
-                    if (!statement.has("include")) { result.add(statement); continue }
-                    val include = statement.getString("include")
-                    val url = include.toHttpUrlOrNull() ?: throw ProtocolException()
-                    if (url.scheme != "https" || url.username.isNotEmpty() || url.password.isNotEmpty() ||
-                        url.fragment != null || include.length > 4096 || include in active) throw ProtocolException()
-                    val values = loaded[include] ?: run {
-                        if (loaded.size >= 10 || active.size >= 10) throw ProtocolException()
-                        // Mark before descending, so a cycle or repeated include cannot evade the bound.
-                        loaded[include] = emptyList()
-                        expanded(loadDocument(url.toString()), active + include).also { loaded[include] = it }
-                    }
-                    result.addAll(values)
-                    if (result.size > 10_000) throw ProtocolException()
-                }
-                return result
-            }
-            val application = expanded(appStatements, emptySet())
-            fun delegates(statements: List<JSONObject>, target: AffiliationFacet): Boolean = statements.any { statement ->
-                val relations = statement.optJSONArray("relation") ?: return@any false
-                if ((0 until relations.length()).none { relations.opt(it) == RELATION }) return@any false
-                val asset = statement.optJSONObject("target") ?: return@any false
-                when (target.kind) {
-                    AffiliationFacet.Kind.HTTPS -> asset.opt("namespace") == "web" &&
-                        runCatching { AffiliationFacet.parse(asset.getString("site")) == target }.getOrDefault(false)
-                    AffiliationFacet.Kind.ANDROID -> {
-                        val identity = target.id.removePrefix("android://").split('@')
-                        val digest = facetCertificateDigest(identity[0])
-                        val fingerprint = digest.joinToString(":") { "%02X".format(it.toInt() and 255) }
-                        val certificates = asset.optJSONArray("sha256_cert_fingerprints")
-                        asset.opt("namespace") == "android_app" && asset.opt("package_name") == identity[1] &&
-                            certificates != null && (0 until certificates.length()).any { certificates.opt(it) == fingerprint }
-                    }
-                    else -> false
-                }
-            }
-            // The signed installed app must name this exact origin before the vault contacts
-            // any saved credential's website. Scanning unrelated entries creates no egress.
-            if (!delegates(application, site)) return false
+            val loaded = HashMap(prepared.loaded)
+            var total = prepared.totalBytes
             val endpoint = site.id + "/.well-known/assetlinks.json"
-            val website = loaded[endpoint] ?: expanded(loadDocument(endpoint), setOf(endpoint))
+            val website = loaded[endpoint] ?: expand(loadDocument(endpoint), setOf(endpoint), loaded) { delta ->
+                if (delta > MAX_TOTAL_BYTES - total) throw ProtocolException()
+                total += delta
+            }
             // Reciprocal declarations and the site's self reference prevent one-sided app-name claims.
             delegates(website, site) && delegates(website, app)
         } catch (_: Exception) { false }
+    }
+
+    fun allows(site: AffiliationFacet, app: AffiliationFacet, appStatements: ByteArray): Boolean {
+        if (site.kind != AffiliationFacet.Kind.HTTPS || app.kind != AffiliationFacet.Kind.ANDROID) return false
+        val prepared = prepareApp(appStatements) ?: return false
+        return verifyWebsite(site, app, prepared)
+    }
+
+    private fun parseDocument(raw: ByteArray, accountBytes: (Int) -> Unit): List<JSONObject> {
+        if (raw.size > MAX_DOCUMENT_BYTES) throw ProtocolException()
+        accountBytes(raw.size)
+        val text = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(raw)).toString()
+        val tokener = JSONTokener(text)
+        val array = tokener.nextValue() as? JSONArray ?: throw ProtocolException()
+        if (tokener.nextClean() != '\u0000' || array.length() > 1000) throw ProtocolException()
+        return (0 until array.length()).map { array.getJSONObject(it) }
+    }
+
+    private fun expand(raw: ByteArray, active: Set<String>, loaded: MutableMap<String, List<JSONObject>>,
+        accountBytes: (Int) -> Unit): List<JSONObject> {
+        val result = ArrayList<JSONObject>()
+        for (statement in parseDocument(raw, accountBytes)) {
+            if (!statement.has("include")) { result.add(statement); continue }
+            val include = statement.getString("include")
+            val url = include.toHttpUrlOrNull() ?: throw ProtocolException()
+            if (url.scheme != "https" || url.username.isNotEmpty() || url.password.isNotEmpty() ||
+                url.fragment != null || include.length > 4096 || include in active) throw ProtocolException()
+            val values = loaded[include] ?: run {
+                if (loaded.size >= 10 || active.size >= 10) throw ProtocolException()
+                // Mark before descending, so a cycle or repeated include cannot evade the bound.
+                loaded[include] = emptyList()
+                expand(loadDocument(url.toString()), active + include, loaded, accountBytes).also { loaded[include] = it }
+            }
+            result.addAll(values)
+            if (result.size > 10_000) throw ProtocolException()
+        }
+        return result
+    }
+
+    private fun delegates(statements: List<JSONObject>, target: AffiliationFacet): Boolean = statements.any { statement ->
+        val relations = statement.optJSONArray("relation") ?: return@any false
+        if ((0 until relations.length()).none { relations.opt(it) == RELATION }) return@any false
+        val asset = statement.optJSONObject("target") ?: return@any false
+        when (target.kind) {
+            AffiliationFacet.Kind.HTTPS -> asset.opt("namespace") == "web" &&
+                runCatching { AffiliationFacet.parse(asset.getString("site")) == target }.getOrDefault(false)
+            AffiliationFacet.Kind.ANDROID -> {
+                val identity = target.id.removePrefix("android://").split('@')
+                val digest = facetCertificateDigest(identity[0])
+                val fingerprint = digest.joinToString(":") { "%02X".format(it.toInt() and 255) }
+                val certificates = asset.optJSONArray("sha256_cert_fingerprints")
+                asset.opt("namespace") == "android_app" && asset.opt("package_name") == identity[1] &&
+                    certificates != null && (0 until certificates.length()).any { certificates.opt(it) == fingerprint }
+            }
+            else -> false
+        }
     }
 
     companion object {
@@ -96,8 +135,10 @@ class DigitalAssetLinks(private val loadDocument: (String) -> ByteArray) {
 }
 
 /** Reads only the current installed APK's own metadata after checking its actual signing certificate. */
-class PasswordAssetLinks(private val context: Context) {
-    fun isInstalled(app: AffiliationFacet): Boolean = runCatching { certifiedPackage(app) != null }.getOrDefault(false)
+class PasswordAssetLinks(private val context: Context) : DirectAssetLinkVerifier {
+    private val preparedApps = HashMap<AffiliationFacet, DigitalAssetLinks.PreparedApp?>()
+
+    override fun isInstalled(app: AffiliationFacet): Boolean = runCatching { certifiedPackage(app) != null }.getOrDefault(false)
     private fun certifiedPackage(app: AffiliationFacet): android.content.pm.PackageInfo? {
         if (Build.VERSION.SDK_INT < 28 || app.kind != AffiliationFacet.Kind.ANDROID) return null
         val identity = app.id.removePrefix("android://").split('@')
@@ -113,6 +154,36 @@ class PasswordAssetLinks(private val context: Context) {
         val resource = application.metaData?.getInt("asset_statements", 0) ?: return null
         if (resource == 0) return null
         return context.packageManager.getResourcesForApplication(application).getString(resource).toByteArray(Charsets.UTF_8)
+    }
+
+    private fun digitalAssetLinks(budget: NetworkBudget) = DigitalAssetLinks { url ->
+        val remaining = budget.startIfNeeded()
+        if (remaining <= 0L) throw ProtocolException()
+        fetch(url, remaining)
+    }
+
+    private fun preparedApp(app: AffiliationFacet, budget: NetworkBudget): DigitalAssetLinks.PreparedApp? {
+        if (Build.VERSION.SDK_INT < 28 || app.kind != AffiliationFacet.Kind.ANDROID) return null
+        if (preparedApps.containsKey(app)) return preparedApps[app]
+        val prepared = try {
+            val statements = appStatements(app)
+            if (statements == null) null else digitalAssetLinks(budget).prepareApp(statements)
+        } catch (_: Exception) { null }
+        preparedApps[app] = prepared
+        return prepared
+    }
+
+    override fun declaresSite(app: AffiliationFacet, site: AffiliationFacet, budget: NetworkBudget): Boolean {
+        if (Build.VERSION.SDK_INT < 28 || site.kind != AffiliationFacet.Kind.HTTPS || app.kind != AffiliationFacet.Kind.ANDROID) return false
+        return preparedApp(app, budget)?.declaredSites?.contains(site) == true
+    }
+
+    override fun verifyWebsite(site: AffiliationFacet, app: AffiliationFacet, budget: NetworkBudget): Boolean {
+        if (Build.VERSION.SDK_INT < 28 || site.kind != AffiliationFacet.Kind.HTTPS || app.kind != AffiliationFacet.Kind.ANDROID) return false
+        val prepared = preparedApp(app, budget) ?: return false
+        return try {
+            digitalAssetLinks(budget).verifyWebsite(site, app, prepared)
+        } catch (_: Exception) { false }
     }
 
     fun allows(site: AffiliationFacet, app: AffiliationFacet, budgetMillis: Long = 10_000): Boolean {

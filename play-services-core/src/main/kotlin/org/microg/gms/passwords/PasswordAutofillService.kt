@@ -4,7 +4,9 @@ package org.microg.gms.passwords
 import android.accounts.Account
 import android.accounts.AccountManager
 import android.os.Build
+import android.os.Bundle
 import android.os.CancellationSignal
+import android.os.SystemClock
 import android.service.autofill.*
 import androidx.annotation.RequiresApi
 import com.google.android.gms.R
@@ -16,7 +18,7 @@ class PasswordAutofillService : AutofillService() {
     private val requests = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     override fun onDestroy() { requests.cancel(); super.onDestroy() }
 
-    private data class FillChoice(val account: Account?, val entry: PasswordView)
+    private data class FillChoice(val account: Account?, val id: String, val data: PasswordData)
 
     override fun onFillRequest(request: FillRequest, cancellationSignal: CancellationSignal, callback: FillCallback) {
         if (android.os.Build.VERSION.SDK_INT < 28) { callback.onSuccess(null); return }
@@ -49,23 +51,20 @@ class PasswordAutofillService : AutofillService() {
                 val saveCandidates = mutableListOf<SaveVaultCandidate>()
                 val choices = mutableListOf<FillChoice>()
                 val activeVaults = linkedSetOf<String?>()
+                val budget = NetworkBudget(elapsedRealtime = SystemClock::elapsedRealtime)
+                val links = PasswordAssetLinks(applicationContext)
 
                 vaults.forEach { (account, repo) ->
                     try {
-                        val ready = if (repo is PasswordRepository) {
-                            repo.enabled && repo.store.locked { it.load().metadata != null }
-                        } else {
-                            repo.enabled
-                        }
-                        if (ready) {
-                            val entries = repo.list()
+                        if (repo.enabled) {
+                            val lookup = repo.readLookupSnapshot()
                             activeVaults += account?.name
-                            val matcher = PasswordAffiliationMatcher(this@PasswordAutofillService, repo)
-                            if (entries.none { it.data.blocked && it.data.realm == target.realm }) {
+                            val matcher = PasswordAffiliationMatcher(this@PasswordAutofillService, repo, lookup.snapshot, budget, links)
+                            if (lookup.entries.none { it.second.blocked && it.second.realm == target.realm }) {
                                 saveCandidates += SaveVaultCandidate(account?.name, hasExistingMatch = false)
                             }
-                            entries.filter { matcher.canFill(it.data, target.realm) }.take(100).forEach { entry ->
-                                choices += FillChoice(account, entry)
+                            lookup.entries.filter { matcher.canFill(it.second, target.realm) }.take(100).forEach { (tag, data) ->
+                                choices += FillChoice(account, tag, data)
                             }
                         }
                     } catch (failure: CancellationException) { throw failure }
@@ -79,15 +78,15 @@ class PasswordAutofillService : AutofillService() {
                 val inlineSpecs = inlineRequest?.inlinePresentationSpecs.orEmpty()
                 val inlineLimit = if (inlineSpecs.isEmpty()) 0 else inlineRequest?.maxSuggestionCount ?: 0
                 val attribution = if (inlineLimit > 0) autofillInlineAttribution(this@PasswordAutofillService) else null
-                val ordered = prioritizeAutofillChoices(choices) { (_, entry) ->
+                val ordered = prioritizeAutofillChoices(choices) { (_, _, data) ->
                     AutofillChoiceRank(
-                        exactRealm = entry.data.realm == target.realm,
-                        recencyMicros = maxOf(entry.data.createdWindowsMicros, entry.data.passwordModifiedWindowsMicros),
+                        exactRealm = data.realm == target.realm,
+                        recencyMicros = maxOf(data.createdWindowsMicros, data.passwordModifiedWindowsMicros),
                     )
                 }
-                ordered.forEachIndexed { index, (account, entry) ->
+                ordered.forEachIndexed { index, (account, entryId, data) ->
                     val text = formatAutofillFillText(
-                        username = entry.data.username,
+                        username = data.username,
                         targetLabel = targetLabel,
                         fallbackLabel = fallbackFillLabel,
                         accountName = account?.name,
@@ -101,14 +100,14 @@ class PasswordAutofillService : AutofillService() {
                         .setMenuPresentation(autofillMenuPresentation(this@PasswordAutofillService, text))
                         .apply { inline?.let { setInlinePresentation(it) } }
                         .build()
-                    val auth = tickets.issueAutofill(account, entry.id, target.realm, target.caller, false, target.payload(false))
+                    val auth = tickets.issueAutofill(account, entryId, target.realm, target.caller, false, target.payload(false))
                     val dataset = Dataset.Builder(presentations)
                         .setField(target.passwordId, Field.Builder().build())
                         .apply {
                             // Keeps this login on screen while the owner types the start of its username; without a
                             // filter Android hides every value-less (authenticated) dataset on the first keystroke.
                             target.usernameId?.let { id ->
-                                val filter = buildUsernamePrefixFilter(entry.data.username)
+                                val filter = buildUsernamePrefixFilter(data.username)
                                 setField(id, Field.Builder().apply { if (filter != null) setFilter(filter) }.build())
                             }
                         }
@@ -144,6 +143,14 @@ class PasswordAutofillService : AutofillService() {
                     if (card != null) builder.setCustomDescription(card)
                     else builder.setDescription(formatAutofillSaveDescription(targetLabel, destination))
                     response.setSaveInfo(builder.build())
+                    // Record the promised direct vault so onSaveRequest never silently saves elsewhere if an existing
+                    // entry for the submitted username lives in a different vault.
+                    if (saveDecision is AutofillSaveDecision.Direct) {
+                        response.setClientState(Bundle().apply {
+                            putBoolean(AUTOFILL_CLIENT_STATE_PROMISED_DIRECT, true)
+                            saveDecision.accountName?.let { putString(AUTOFILL_CLIENT_STATE_PROMISED_ACCOUNT, it) }
+                        })
+                    }
                     // The sheet's own 60dp provider icon only repeats the card's app icon.
                     if (Build.VERSION.SDK_INT >= 34) response.setShowSaveDialogIcon(false)
                 }
@@ -171,7 +178,12 @@ class PasswordAutofillService : AutofillService() {
                 }
                 if (target.password.isEmpty() || target.password.length > 100_000 || target.username.length > 100_000) throw ProtocolException()
                 val candidates = eligibleAutofillSaveVaults(this@PasswordAutofillService, target.realm, target.username)
-                when (val decision = chooseAutofillSaveVault(candidates)) {
+                val clientState = request.clientState
+                val hasPromisedDirect = clientState?.getBoolean(AUTOFILL_CLIENT_STATE_PROMISED_DIRECT, false) == true
+                val promisedAccount = if (hasPromisedDirect) clientState?.getString(AUTOFILL_CLIENT_STATE_PROMISED_ACCOUNT) else null
+                val rawDecision = chooseAutofillSaveVault(candidates)
+                val decision = reconcileAutofillSaveDecision(rawDecision, candidates, hasPromisedDirect, promisedAccount)
+                when (decision) {
                     is AutofillSaveDecision.None -> callback.onFailure(getString(R.string.passwords_saving_disabled))
                     is AutofillSaveDecision.Direct -> {
                         val account = decision.accountName?.let { Account(it, "com.google") }
@@ -185,8 +197,9 @@ class PasswordAutofillService : AutofillService() {
                         callback.onSuccess()
                     }
                     is AutofillSaveDecision.Choose -> {
+                        val forceChoose = rawDecision is AutofillSaveDecision.Direct
                         val intent = PasswordRequestTickets(this@PasswordAutofillService).issueAutofill(
-                            null, null, target.realm, target.caller, true, target.payload(true)
+                            null, null, target.realm, target.caller, true, target.payload(true, forceChoose = forceChoose)
                         )
                         callback.onSuccess(intent.intentSender)
                     }

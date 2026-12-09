@@ -81,6 +81,43 @@ class PasswordAssetLinksTest {
         assertFalse(DigitalAssetLinks { throw IllegalStateException("fixture network outage") }.allows(site, app, appStatements))
     }
 
+    @Test fun preparedAppFetchesIncludesOnceAcrossMultipleCandidateSites() {
+        val site2 = AffiliationFacet.parse("https://second.example.invalid")
+        val site3 = AffiliationFacet.parse("https://unrelated.example.invalid")
+        val includeUrl = "https://static.example.invalid/app-statements.json"
+        val includedStatements = statements(statement(websiteTarget(site.id)), statement(websiteTarget(site2.id)))
+        val website1 = statements(statement(websiteTarget(site.id)), statement(appTarget()))
+        val website2 = statements(statement(websiteTarget(site2.id)), statement(appTarget()))
+        var includeFetches = 0
+        val fetched = ArrayList<String>()
+        val verifier = DigitalAssetLinks { url ->
+            fetched.add(url)
+            when (url) {
+                includeUrl -> { includeFetches++; includedStatements }
+                site.id + "/.well-known/assetlinks.json" -> website1
+                site2.id + "/.well-known/assetlinks.json" -> website2
+                else -> error("Unexpected fetch: $url")
+            }
+        }
+        val prepared = verifier.prepareApp(statements(JSONObject().put("include", includeUrl)))
+        assertNotNull(prepared)
+        assertEquals(setOf(site, site2), prepared!!.declaredSites)
+        assertEquals(1, includeFetches)
+
+        assertTrue(verifier.verifyWebsite(site, app, prepared))
+        assertTrue(verifier.verifyWebsite(site2, app, prepared))
+        assertFalse(verifier.verifyWebsite(site3, app, prepared))
+        assertEquals(1, includeFetches)
+        assertEquals(listOf(includeUrl, site.id + "/.well-known/assetlinks.json", site2.id + "/.well-known/assetlinks.json"), fetched)
+
+        // Inline statements with no include perform zero document fetches during prepareApp.
+        var inlineFetches = 0
+        val inline = DigitalAssetLinks { inlineFetches++; error("No network expected") }
+        val inlinePrepared = inline.prepareApp(statements(statement(websiteTarget(site.id))))
+        assertEquals(setOf(site), inlinePrepared!!.declaredSites)
+        assertEquals(0, inlineFetches)
+    }
+
     @Test fun directProofTransportRefusesPrivateLoopbackLinkLocalAndCarrierAddresses() {
         for (value in listOf("127.0.0.1", "10.0.0.1", "192.168.1.1", "169.254.1.1", "100.64.0.1", "0.0.0.0", "224.0.0.1", "::1", "fc00::1", "fe80::1")) {
             assertFalse(value, PasswordAssetLinks.publicAddress(InetAddress.getByName(value)))

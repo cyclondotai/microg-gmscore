@@ -94,11 +94,13 @@ class CalendarSyncTest {
         try { CalendarSync(failing, store) { true }.sync(); fail() } catch (_: CalendarRequestException) { }
         assertFalse(reconciled)
     }
-    @Test fun laterPageFailureCannotDeleteOrAdvanceCheckpoint() {
+    // Pages are applied as they arrive (a calendar of any size syncs); a failed later page still prunes nothing and keeps the
+    // checkpoint, so the next sync fetches the whole download again.
+    @Test fun laterPageFailureKeepsAppliedPagesButCannotDeleteOrAdvanceCheckpoint() {
         val store = Store(); store.rows["keep"] = event("keep")
         val report = CalendarSync(api { _, page -> if (page == null) EventPage(listOf(event()), "next", null) else throw CalendarRequestException(503) }, store) { true }.sync()
         assertTrue(report.failure is CalendarRequestException); assertEquals(1, report.failedCalendars)
-        assertEquals(setOf("keep"), store.rows.keys); assertNull(store.token); assertEquals(0, store.prunes)
+        assertEquals(setOf("keep", "one"), store.rows.keys); assertNull(store.token); assertEquals(0, store.prunes)
     }
     @Test fun expiredCheckpointRefetchesBeforeReconciling() {
         val store = Store(); store.token = "old"; val tokens = mutableListOf<String?>()
@@ -197,12 +199,14 @@ class CalendarSyncTest {
         assertTrue(report.failure is IllegalStateException); assertEquals(1, report.failedCalendars); assertEquals(1, report.events)
         assertEquals(listOf("primary", "holidays"), api.attempted)
         assertEquals(setOf("holiday"), store.rows["holidays"]); assertEquals("h1", store.tokens["holidays"])
-        assertNull(store.rows["primary"]); assertNull(store.tokens["primary"])
+        // The calendar row is written first (Google's adapter writes the list before events); none of its events are.
+        assertEquals(emptySet<String>(), store.rows["primary"]); assertNull(store.tokens["primary"])
         // Only a calendar whose download was stored counts as synced: a hand-back keeps Google's copy of the other (CYC-2073).
         assertEquals(listOf("holidays"), store.synced)
     }
     @Test fun authorizationRateLimitsAndTheOffSwitchStillStopTheWholeRun() {
-        for (failure in listOf(CalendarRequestException(401), CalendarRequestException(429), CalendarRequestException(403, rateLimited = true))) {
+        for (failure in listOf(CalendarRequestException(401), CalendarRequestException(429), CalendarRequestException(403, rateLimited = true),
+            CalendarRequestException(403, reason = "insufficientPermissions"), CalendarRequestException(403, reason = "authError"))) {
             val store = MultiStore()
             val api = twoCalendars { throw failure }
             try { CalendarSync(api, store) { true }.sync(); fail() } catch (e: CalendarRequestException) { assertSame(failure, e) }
@@ -212,5 +216,64 @@ class CalendarSyncTest {
         val api = twoCalendars { enabled = false; EventPage(emptyList(), null, "p1") }
         try { CalendarSync(api, MultiStore()) { enabled }.sync(); fail() } catch (_: SyncStopped) { }
         assertEquals(listOf("primary"), api.attempted)
+    }
+    // P2 regression: an earlier calendar's non-retryable 403/404 must not mask a later calendar's retryable error.
+    @Test fun retryableCalendarFailureIsNotMaskedByAnEarlierRefusedCalendar() {
+        val store = MultiStore()
+        val api = object : CalendarApi {
+            val calendars = listOf(RemoteCalendar("refused", "Busy", "UTC", "#64748b", emptyList()),
+                RemoteCalendar("transient", "Work", "UTC", "#64748b", emptyList()))
+            override fun calendars(page: String?) = CalendarPage(calendars, null)
+            override fun events(calendar: RemoteCalendar, checkpoint: String?, page: String?): EventPage =
+                if (calendar.id == "refused") throw CalendarRequestException(403) else throw CalendarRequestException(503)
+        }
+        val report = CalendarSync(api, store) { true }.sync()
+        assertEquals(2, report.failedCalendars)
+        assertEquals(503, (report.failure as CalendarRequestException).status)
+    }
+
+    @Test fun fullHistoryOmitsTimeMinAndExceptionsStreamOnceTheirMasterArrives() {
+        val appliedOrder = mutableListOf<String>()
+        val appliedBeforePage2 = mutableListOf<String>()
+        val seenTimeMins = mutableListOf<Long?>()
+        val store = object : CalendarStore {
+            var token: String? = null
+            override fun fullHistory(calendar: RemoteCalendar) = calendar.id == "primary"
+            override fun calendar(calendar: RemoteCalendar) {}
+            override fun checkpoint(calendar: String) = token
+            override fun checkpoint(calendar: String, value: String) { token = value }
+            override fun event(calendar: RemoteCalendar, event: RemoteEvent): Boolean {
+                appliedOrder += event.id
+                return true
+            }
+            override fun reconcile(calendar: RemoteCalendar, present: Set<String>) = 0
+        }
+        val m1 = event("m1")
+        val ex1 = event("ex1").copy(masterId = "m1", original = m1.start)
+        val ex2 = event("ex2").copy(masterId = "m2", original = m1.start)
+        val m2 = event("m2")
+        val ex3 = event("ex3").copy(masterId = "m3", original = m1.start) // master not in response (incremental / missing)
+        val api = object : CalendarApi {
+            val cal = RemoteCalendar("primary", "Main", "UTC", "#64748b", emptyList())
+            override fun calendars(page: String?) = CalendarPage(listOf(cal), null)
+            override fun events(calendar: RemoteCalendar, checkpoint: String?, page: String?): EventPage = error("unused")
+            override fun events(calendar: RemoteCalendar, checkpoint: String?, page: String?, timeMin: Long?): EventPage {
+                seenTimeMins += timeMin
+                return when (page) {
+                    null -> EventPage(listOf(m1, ex1, ex2), "p2", null)
+                    "p2" -> {
+                        appliedBeforePage2 += appliedOrder
+                        EventPage(listOf(m2, ex3), null, "tok-1")
+                    }
+                    else -> error("unexpected page")
+                }
+            }
+        }
+        val report = CalendarSync(api, store) { true }.sync()
+        assertEquals(5, report.events)
+        assertEquals(listOf<Long?>(null, null), seenTimeMins)
+        // ex1 arrived after m1 on page 1, so it applied during page 1 instead of waiting for page 2; ex2 waited for m2.
+        assertEquals(listOf("m1", "ex1"), appliedBeforePage2)
+        assertEquals(listOf("m1", "ex1", "m2", "ex2", "ex3"), appliedOrder)
     }
 }
