@@ -255,4 +255,120 @@ class PasswordAgentFillProviderTest {
         assertFalse(target.valid(context))
     }
 
+    @Test fun statusRequiresCoreCallerAndReportsDeviceVaultAndSaveV1() {
+        val reply = provider.call("status", null, null)
+        assertFalse(reply.getBoolean("has_synced_account"))
+        assertTrue(reply.getStringArrayList("synced_accounts").orEmpty().isEmpty())
+        assertTrue(reply.getBoolean("device_vault_available"))
+        assertTrue(reply.getBoolean("save_v1"))
+        assertEquals(1, PasswordFillBinderIdentityShadow.clears)
+        assertEquals(1, PasswordFillBinderIdentityShadow.restores)
+
+        ShadowBinder.setCallingUid(targetUid)
+        assertThrows(SecurityException::class.java) { provider.call("status", null, null) }
+        ShadowBinder.setCallingUid(coreUid)
+    }
+
+    @Test fun saveRejectsExcludedInstalledPackageBrowserWithoutOriginAndNonCoreCallerAndZeroesPassword() {
+        val cert = MessageDigest.getInstance("SHA-256").digest(signature.toByteArray())
+        // Install an excluded package so PasswordAgentFillTarget.from succeeds and EXCLUDED_PACKAGES is exercised.
+        val excludedUid = 10444
+        shadowOf(context.packageManager).installPackage(PackageInfo().apply {
+            packageName = "com.cyclon.app"
+            applicationInfo = ApplicationInfo().apply { packageName = "com.cyclon.app"; uid = excludedUid }
+            signingInfo = SigningInfo().also { shadowOf(it).setSignatures(arrayOf(signature)) }
+        })
+        val excludedSecret = "super-secret".toCharArray()
+        val excludedExtras = Bundle().apply {
+            putString("package", "com.cyclon.app")
+            putInt("uid", excludedUid)
+            putByteArray("certificate", cert)
+            putString("username", "alice@example.com")
+            putCharArray("password", excludedSecret)
+        }
+        assertThrows(SecurityException::class.java) { provider.call("save", null, excludedExtras) }
+        assertTrue(excludedSecret.all { it == '\u0000' })
+        assertFalse(excludedExtras.containsKey("password"))
+        assertEquals(1, PasswordFillBinderIdentityShadow.clears)
+        assertEquals(1, PasswordFillBinderIdentityShadow.restores)
+
+        // Chrome without web_origin must be rejected (never saved under android://...@com.android.chrome/).
+        val chromeUid = 10445
+        shadowOf(context.packageManager).installPackage(PackageInfo().apply {
+            packageName = "com.android.chrome"
+            applicationInfo = ApplicationInfo().apply { packageName = "com.android.chrome"; uid = chromeUid }
+            signingInfo = SigningInfo().also { shadowOf(it).setSignatures(arrayOf(signature)) }
+        })
+        val chromeSecret = "chrome-secret".toCharArray()
+        val chromeExtras = Bundle().apply {
+            putString("package", "com.android.chrome")
+            putInt("uid", chromeUid)
+            putByteArray("certificate", cert)
+            putString("username", "alice@example.com")
+            putCharArray("password", chromeSecret)
+        }
+        assertThrows(SecurityException::class.java) { provider.call("save", null, chromeExtras) }
+        assertTrue(chromeSecret.all { it == '\u0000' })
+        assertFalse(chromeExtras.containsKey("password"))
+
+        // Non-Core caller is rejected before broker and still has its supplied password buffer scrubbed.
+        val nonCoreSecret = "caller-secret".toCharArray()
+        val nonCoreExtras = Bundle().apply { putCharArray("password", nonCoreSecret) }
+        ShadowBinder.setCallingUid(targetUid)
+        assertThrows(SecurityException::class.java) { provider.call("save", null, nonCoreExtras) }
+        ShadowBinder.setCallingUid(coreUid)
+        assertTrue(nonCoreSecret.all { it == '\u0000' })
+        assertFalse(nonCoreExtras.containsKey("password"))
+    }
+
+    @Test fun saveRejectsCategoryAppBrowserWithoutOriginAndDoesNotCrashOnOrdinaryAppBrowserCheck() {
+        val cert = MessageDigest.getInstance("SHA-256").digest(signature.toByteArray())
+        val browserPkg = "org.mozilla.firefox"
+        val browserUid = 10446
+        shadowOf(context.packageManager).installPackage(PackageInfo().apply {
+            packageName = browserPkg
+            applicationInfo = ApplicationInfo().apply { packageName = browserPkg; uid = browserUid }
+            signingInfo = SigningInfo().also { shadowOf(it).setSignatures(arrayOf(signature)) }
+        })
+        val browserActivity = android.content.pm.ResolveInfo().apply {
+            activityInfo = android.content.pm.ActivityInfo().apply {
+                packageName = browserPkg
+                name = "$browserPkg.App"
+            }
+        }
+        val browserQuery = Intent(Intent.ACTION_MAIN)
+            .addCategory(Intent.CATEGORY_APP_BROWSER)
+            .setPackage(browserPkg)
+        shadowOf(context.packageManager).addResolveInfoForIntent(browserQuery, browserActivity)
+
+        val browserSecret = "ff-secret".toCharArray()
+        val browserExtras = Bundle().apply {
+            putString("package", browserPkg)
+            putInt("uid", browserUid)
+            putByteArray("certificate", cert)
+            putString("username", "alice@example.com")
+            putCharArray("password", browserSecret)
+        }
+        assertThrows(SecurityException::class.java) { provider.call("save", null, browserExtras) }
+        assertTrue(browserSecret.all { it == '\u0000' })
+        assertFalse(browserExtras.containsKey("password"))
+
+        // An ordinary non-browser app passes the browser check cleanly (no IllegalArgumentException from selector Intent).
+        val appSecret = "app-secret".toCharArray()
+        val appExtras = Bundle().apply {
+            putString("package", target)
+            putInt("uid", targetUid)
+            putByteArray("certificate", cert)
+            putString("username", "alice@example.com")
+            putCharArray("password", appSecret)
+        }
+        val outcome = runCatching { provider.call("save", null, appExtras) }
+        assertTrue(appSecret.all { it == '\u0000' })
+        assertFalse(appExtras.containsKey("password"))
+        assertFalse(
+            "ordinary app save must not fail with IllegalArgumentException from browser intent check",
+            outcome.exceptionOrNull() is IllegalArgumentException,
+        )
+    }
+
 }

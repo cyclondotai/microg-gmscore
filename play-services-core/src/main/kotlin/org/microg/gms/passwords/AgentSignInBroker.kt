@@ -5,6 +5,8 @@ import org.microg.gms.cyclon.DeviceAccount
 import android.accounts.Account
 import android.accounts.AccountManager
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Bundle
 import android.os.SystemClock
 import android.os.UserManager
@@ -53,8 +55,131 @@ internal class AgentSignInBroker(private val context: Context) {
                 finally { PasswordAgentFillRequests.cancel(request.handle) }
                 Bundle.EMPTY
             }
+            "status" -> {
+                if (ref != null) throw SecurityException()
+                status()
+            }
+            "save" -> {
+                if (ref != null) throw SecurityException()
+                save(input ?: throw SecurityException())
+            }
             else -> throw SecurityException()
         }
+    }
+
+    private fun status(): Bundle {
+        val synced = arrayListOf<String>()
+        for (account in DeviceAccount.visible(context, accounts.getAccountsByType("com.google")).take(20)) {
+            val ready = runCatching {
+                val userId = stableId(account)
+                val repo = vault(account, userId) as? PasswordRepository ?: return@runCatching false
+                repo.isUnlockedForSave()
+            }.getOrDefault(false)
+            if (ready) synced.add(account.name)
+        }
+        return Bundle().apply {
+            putBoolean("has_synced_account", synced.isNotEmpty())
+            putStringArrayList("synced_accounts", synced)
+            putBoolean("device_vault_available", true)
+            putBoolean("save_v1", true)
+        }
+    }
+
+    private fun save(extras: Bundle): Bundle {
+        val password = extras.getCharArray("password")
+        extras.remove("password")
+        try {
+            if (password == null || password.isEmpty() || password.size > AgentPasswordSave.MAX_PASSWORD_LENGTH) {
+                throw SecurityException()
+            }
+            val target = PasswordAgentFillTarget.from(context, extras)
+            if (target.packageName in AgentPasswordSave.EXCLUDED_PACKAGES) throw SecurityException()
+            if (!target.web && isBrowserPackage(target.packageName)) throw SecurityException()
+            val username = extras.getString("username") ?: throw SecurityException()
+            if (username.length > AgentPasswordSave.MAX_USERNAME_LENGTH) throw SecurityException()
+            val preferredAccount = extras.getString("account")?.trim()?.takeIf { it.isNotEmpty() }
+            val requestedDestination = extras.getString("destination")?.trim()?.takeIf { it.isNotEmpty() }
+            if (requestedDestination != null && requestedDestination !in setOf("google", "device")) {
+                throw SecurityException()
+            }
+            val deviceOnly = requestedDestination == "device"
+            val nowMillis = System.currentTimeMillis()
+
+            val syncedCandidates = mutableListOf<AgentPasswordSave.VaultTarget>()
+            if (!deviceOnly) {
+                for (account in DeviceAccount.visible(context, accounts.getAccountsByType("com.google")).take(20)) {
+                    val candidate = runCatching {
+                        val userId = stableId(account)
+                        val repo = vault(account, userId) as? PasswordRepository ?: return@runCatching null
+                        if (!repo.isUnlockedForSave()) return@runCatching null
+                        AgentPasswordSave.VaultTarget(
+                            accountName = account.name,
+                            save = { createIfMissing ->
+                                repo.saveAgentPassword(
+                                    realm = target.realm,
+                                    username = username,
+                                    password = password,
+                                    nowMillis = nowMillis,
+                                    createIfMissing = createIfMissing,
+                                ) {
+                                    requireStorageOpen()
+                                    if (stableId(account) != userId || !repo.enabled || !target.valid(context)) {
+                                        throw SecurityException()
+                                    }
+                                }
+                            },
+                        )
+                    }.getOrNull()
+                    if (candidate != null) syncedCandidates.add(candidate)
+                }
+            }
+
+            val deviceVault = DevicePasswordVault(context)
+            val deviceCandidate = AgentPasswordSave.VaultTarget(
+                accountName = null,
+                save = { createIfMissing ->
+                    deviceVault.saveAgentPassword(
+                        realm = target.realm,
+                        username = username,
+                        password = password,
+                        nowMillis = nowMillis,
+                        createIfMissing = createIfMissing,
+                    ) {
+                        requireStorageOpen()
+                        if (!target.valid(context)) throw SecurityException()
+                    }
+                },
+            )
+
+            val saved = AgentPasswordSave.save(
+                realm = target.realm,
+                username = username,
+                password = password,
+                preferredAccount = preferredAccount,
+                syncedVaults = syncedCandidates,
+                deviceVault = deviceCandidate,
+                deviceOnly = deviceOnly,
+            )
+            return Bundle().apply {
+                putBoolean("saved", true)
+                putString("destination", saved.destination)
+                saved.account?.let { putString("account", it) }
+                putBoolean("updated", saved.updatedExisting)
+                putInt("updated_count", saved.updatedCount)
+            }
+        } finally {
+            password?.fill('\u0000')
+        }
+    }
+
+    private fun isBrowserPackage(packageName: String): Boolean {
+        if (packageName in AgentPasswordSave.BROWSER_PACKAGES) return true
+        val browserIntent = Intent(Intent.ACTION_MAIN)
+            .addCategory(Intent.CATEGORY_APP_BROWSER)
+            .setPackage(packageName)
+        return runCatching {
+            context.packageManager.queryIntentActivities(browserIntent, PackageManager.MATCH_ALL).isNotEmpty()
+        }.getOrDefault(false)
     }
 
     private fun deliver(choice: Choice, request: PasswordAgentFillRequest, realm: String, username: String) {
