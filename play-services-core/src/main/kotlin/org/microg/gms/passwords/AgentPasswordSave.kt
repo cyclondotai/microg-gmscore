@@ -91,18 +91,34 @@ internal object AgentPasswordSave {
         preferredAccount: String?,
         syncedVaults: List<VaultTarget>,
         deviceVault: VaultTarget,
+        deviceOnly: Boolean = false,
     ): SaveResult {
         if (realm.isBlank() || username.length > MAX_USERNAME_LENGTH ||
             password.isEmpty() || password.size > MAX_PASSWORD_LENGTH) {
             throw SecurityException("Invalid password save input")
         }
 
+        if (deviceOnly) {
+            val deviceOutcome = deviceVault.save(true)
+            return SaveResult(
+                destination = "device",
+                account = null,
+                updatedExisting = deviceOutcome.hadMatch,
+                updatedCount = deviceOutcome.updatedCount,
+            )
+        }
+
         // 1. Update every matching non-blocked entry across all unlocked synced vaults.
-        // Do NOT catch failures here: a vault holding an existing match must not silently duplicate into another vault.
+        // Skip only vaults that became unavailable/locked; propagate mutation or storage failures so a vault holding
+        // an existing match never silently duplicates into another vault.
         val updatedSyncedAccounts = mutableListOf<String>()
         var totalUpdated = 0
         for (candidate in syncedVaults) {
-            val outcome = candidate.save(false)
+            val outcome = try {
+                candidate.save(false)
+            } catch (_: VaultLockedException) {
+                continue
+            }
             if (outcome.hadMatch) {
                 candidate.accountName?.let { updatedSyncedAccounts.add(it) }
                 totalUpdated += outcome.updatedCount
@@ -124,6 +140,8 @@ internal object AgentPasswordSave {
         }
 
         // 2. No synced vault held an existing match: create in preferred synced account, else first available synced vault.
+        // Fall back only when a synced vault became locked/unavailable (VaultLockedException), never on a concurrent
+        // PendingMutationException or commit error that would otherwise duplicate the login elsewhere.
         val orderedSynced = if (!preferredAccount.isNullOrBlank()) {
             val preferred = syncedVaults.filter { it.accountName.equals(preferredAccount, ignoreCase = true) }
             val rest = syncedVaults.filterNot { it.accountName.equals(preferredAccount, ignoreCase = true) }
@@ -132,7 +150,11 @@ internal object AgentPasswordSave {
             syncedVaults
         }
         for (candidate in orderedSynced) {
-            val outcome = runCatching { candidate.save(true) }.getOrNull() ?: continue
+            val outcome = try {
+                candidate.save(true)
+            } catch (_: VaultLockedException) {
+                continue
+            }
             if (outcome.created || outcome.hadMatch) {
                 val deviceSync = deviceVault.save(false)
                 return SaveResult(

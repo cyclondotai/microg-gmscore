@@ -98,33 +98,40 @@ internal class AgentSignInBroker(private val context: Context) {
             val username = extras.getString("username") ?: throw SecurityException()
             if (username.length > AgentPasswordSave.MAX_USERNAME_LENGTH) throw SecurityException()
             val preferredAccount = extras.getString("account")?.trim()?.takeIf { it.isNotEmpty() }
+            val requestedDestination = extras.getString("destination")?.trim()?.takeIf { it.isNotEmpty() }
+            if (requestedDestination != null && requestedDestination !in setOf("google", "device")) {
+                throw SecurityException()
+            }
+            val deviceOnly = requestedDestination == "device"
             val nowMillis = System.currentTimeMillis()
 
             val syncedCandidates = mutableListOf<AgentPasswordSave.VaultTarget>()
-            for (account in DeviceAccount.visible(context, accounts.getAccountsByType("com.google")).take(20)) {
-                val candidate = runCatching {
-                    val userId = stableId(account)
-                    val repo = vault(account, userId) as? PasswordRepository ?: return@runCatching null
-                    if (!repo.isUnlockedForSave()) return@runCatching null
-                    AgentPasswordSave.VaultTarget(
-                        accountName = account.name,
-                        save = { createIfMissing ->
-                            repo.saveAgentPassword(
-                                realm = target.realm,
-                                username = username,
-                                password = password,
-                                nowMillis = nowMillis,
-                                createIfMissing = createIfMissing,
-                            ) {
-                                requireStorageOpen()
-                                if (stableId(account) != userId || !repo.enabled || !target.valid(context)) {
-                                    throw SecurityException()
+            if (!deviceOnly) {
+                for (account in DeviceAccount.visible(context, accounts.getAccountsByType("com.google")).take(20)) {
+                    val candidate = runCatching {
+                        val userId = stableId(account)
+                        val repo = vault(account, userId) as? PasswordRepository ?: return@runCatching null
+                        if (!repo.isUnlockedForSave()) return@runCatching null
+                        AgentPasswordSave.VaultTarget(
+                            accountName = account.name,
+                            save = { createIfMissing ->
+                                repo.saveAgentPassword(
+                                    realm = target.realm,
+                                    username = username,
+                                    password = password,
+                                    nowMillis = nowMillis,
+                                    createIfMissing = createIfMissing,
+                                ) {
+                                    requireStorageOpen()
+                                    if (stableId(account) != userId || !repo.enabled || !target.valid(context)) {
+                                        throw SecurityException()
+                                    }
                                 }
-                            }
-                        },
-                    )
-                }.getOrNull()
-                if (candidate != null) syncedCandidates.add(candidate)
+                            },
+                        )
+                    }.getOrNull()
+                    if (candidate != null) syncedCandidates.add(candidate)
+                }
             }
 
             val deviceVault = DevicePasswordVault(context)
@@ -151,6 +158,7 @@ internal class AgentSignInBroker(private val context: Context) {
                 preferredAccount = preferredAccount,
                 syncedVaults = syncedCandidates,
                 deviceVault = deviceCandidate,
+                deviceOnly = deviceOnly,
             )
             return Bundle().apply {
                 putBoolean("saved", true)

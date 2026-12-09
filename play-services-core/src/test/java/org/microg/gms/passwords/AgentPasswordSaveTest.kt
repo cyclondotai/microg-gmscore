@@ -243,4 +243,63 @@ class AgentPasswordSaveTest {
             )
         }
     }
+
+    @Test fun deviceOnlyEnforcesDeviceVaultEvenWhenSyncedAccountsAreUnlocked() {
+        val synced = FakeVault("owner@gmail.com")
+        val device = FakeVault(null)
+        val pw = "local-only-pw".toCharArray()
+        val result = AgentPasswordSave.save(
+            realm = appRealm,
+            username = "alice",
+            password = pw,
+            preferredAccount = "owner@gmail.com",
+            syncedVaults = listOf(synced.target(appRealm, "alice", pw)),
+            deviceVault = device.target(appRealm, "alice", pw),
+            deviceOnly = true,
+        )
+        assertEquals("device", result.destination)
+        assertNull(result.account)
+        assertTrue("synced vault must stay untouched when sheet chose device vault", synced.entries.isEmpty())
+        assertEquals("local-only-pw", device.entries.single().password)
+    }
+
+    @Test fun createPassPropagatesPendingMutationInsteadOfDuplicatingWhileSkippingLockedVault() {
+        val locked = AgentPasswordSave.VaultTarget("locked@gmail.com") { throw VaultLockedException() }
+        val appearingRace = AgentPasswordSave.VaultTarget("race@gmail.com") { createIfMissing ->
+            if (!createIfMissing) {
+                AgentPasswordSave.VaultSaveOutcome(hadMatch = false, updatedCount = 0, created = false)
+            } else {
+                // Entry appeared between lookup pass and create pass with a pending sync mutation.
+                throw PendingMutationException()
+            }
+        }
+        val secondary = FakeVault("secondary@gmail.com")
+        val device = FakeVault(null)
+        val pw = "new-pw".toCharArray()
+        assertThrows(PendingMutationException::class.java) {
+            AgentPasswordSave.save(
+                realm = appRealm,
+                username = "alice",
+                password = pw,
+                preferredAccount = null,
+                syncedVaults = listOf(locked, appearingRace, secondary.target(appRealm, "alice", pw)),
+                deviceVault = device.target(appRealm, "alice", pw),
+            )
+        }
+        assertTrue("no duplicate created in secondary synced vault", secondary.entries.isEmpty())
+        assertTrue("no duplicate created in device vault", device.entries.isEmpty())
+
+        // When a synced vault is simply locked (VaultLockedException), create pass falls through cleanly to secondary.
+        val fallback = AgentPasswordSave.save(
+            realm = appRealm,
+            username = "alice",
+            password = pw,
+            preferredAccount = null,
+            syncedVaults = listOf(locked, secondary.target(appRealm, "alice", pw)),
+            deviceVault = device.target(appRealm, "alice", pw),
+        )
+        assertEquals("google", fallback.destination)
+        assertEquals("secondary@gmail.com", fallback.account)
+        assertEquals("new-pw", secondary.entries.single().password)
+    }
 }
