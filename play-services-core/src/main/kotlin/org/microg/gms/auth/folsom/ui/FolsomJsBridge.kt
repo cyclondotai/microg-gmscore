@@ -3,11 +3,11 @@ package org.microg.gms.auth.folsom.ui
 
 import android.app.Activity
 import android.util.Log
-import android.webkit.JavascriptInterface
 import com.google.android.gms.auth.folsom.SharedKey
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
+import java.net.URI
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -35,6 +35,10 @@ internal interface FolsomBridgeHost {
  * The `window.mm` interface Google's recovery page calls (GMS 26.45.31 FolsomJsBridge). Delivered keys are written
  * per domain as they arrive; the page learns the outcome through `onKeyDataSet` with status 1 (success) or 2
  * (failure). `setConsent` and `notifyDomainReset` answer nothing, and calls for another account are ignored.
+ *
+ * The page reaches it only through [SHIM]'s `window.mm`, installed in the top frame of [ALLOWED_ORIGINS] pages and
+ * forwarding to a web message listener scoped to the same origins: [receive] drops anything from another origin or a
+ * frame, so a page the WebView navigates to, or one it embeds, never reaches the vault.
  */
 internal class FolsomJsBridge(
     private val requestedDomain: String,
@@ -50,7 +54,30 @@ internal class FolsomJsBridge(
     private fun accountMatches(accountId: String?): Boolean =
         accountId != null && try { backend.currentAccountId() == accountId } catch (_: Exception) { false }
 
-    @JavascriptInterface
+    /**
+     * One `window.mm` call posted by [SHIM] as `{"method": name, "args": [...]}`. Returns whether it was accepted;
+     * calls from another origin or from any frame but the top one are dropped. Main thread.
+     */
+    fun receive(sourceOrigin: String?, isMainFrame: Boolean, message: String?): Boolean {
+        if (!isMainFrame || sourceOrigin == null || sourceOrigin !in ALLOWED_ORIGINS) {
+            Log.w(TAG, "Ignoring a recovery bridge call from an untrusted frame")
+            return false
+        }
+        if (message == null || message.length > MAX_MESSAGE_LENGTH) return false
+        val call = try { JSONObject(message) } catch (_: JSONException) { return false }
+        val args = call.optJSONArray("args") ?: JSONArray()
+        fun string(index: Int): String? = if (args.isNull(index)) null else args.optString(index)
+        when (call.optString("method")) {
+            "setVaultSharedKeys" -> setVaultSharedKeys(string(0), string(1))
+            "setConsent" -> setConsent(string(0), string(1), args.optBoolean(2))
+            "closeView" -> closeView()
+            "notifyDomainReset" -> notifyDomainReset(string(0), string(1), args.optBoolean(2), string(3))
+            "addEncryptionRecoveryMethod" -> addEncryptionRecoveryMethod(string(0), string(1), string(2), args.optInt(3))
+            else -> return false
+        }
+        return true
+    }
+
     fun setVaultSharedKeys(accountId: String?, keysJson: String?) = executor.execute {
         if (!accountMatches(accountId)) { Log.w(TAG, "JSBridge account does not match."); failed.set(true); return@execute }
         val delivered = try { parseSharedKeys(keysJson) } catch (e: JSONException) {
@@ -72,19 +99,16 @@ internal class FolsomJsBridge(
         host.deliverStatus(if (success) STATUS_SUCCESS else STATUS_FAILURE)
     }
 
-    @JavascriptInterface
     fun setConsent(accountId: String?, domain: String?, consent: Boolean) = executor.execute {
         if (!accountMatches(accountId) || domain == null) { Log.w(TAG, "JSBridge account does not match."); return@execute }
         try { backend.setConsent(domain, consent) } catch (e: Exception) { Log.w(TAG, "Failed to set LSKF usage consent: ${e::class.simpleName}") }
     }
 
-    @JavascriptInterface
     fun notifyDomainReset(accountId: String?, domain: String?, isReset: Boolean, sessionId: String?) = executor.execute {
         if (!accountMatches(accountId) || domain == null) { Log.w(TAG, "JSBridge account does not match."); return@execute }
         try { backend.markKeysStale(domain) } catch (e: Exception) { Log.w(TAG, "Failed to mark keys stale: ${e::class.simpleName}") }
     }
 
-    @JavascriptInterface
     fun addEncryptionRecoveryMethod(accountId: String?, domainsJson: String?, publicKeyJson: String?, type: Int) = executor.execute {
         if (!accountMatches(accountId)) { Log.w(TAG, "JSBridge account does not match."); failed.set(true); return@execute }
         val (domains, publicKey) = try {
@@ -109,7 +133,6 @@ internal class FolsomJsBridge(
         host.deliverStatus(if (success) STATUS_SUCCESS else STATUS_FAILURE)
     }
 
-    @JavascriptInterface
     fun closeView() = executor.execute {
         if (!closed.compareAndSet(false, true)) return@execute
         if (requestedStored.get()) {
@@ -129,6 +152,46 @@ internal class FolsomJsBridge(
         /** GenericActivity error codes (`com.google.android.gms.auth.folsom.EXTRA_ERROR_CODE`). */
         const val ERROR_PAGE_LOAD = 7
         const val ERROR_INVALID_DATA = 8
+
+        /** The only pages that get `window.mm`: Google's recovery page and the Password Manager it may hand over to. */
+        val ALLOWED_ORIGINS = setOf("https://accounts.google.com", "https://passwords.google.com")
+        /** The web message listener object [SHIM] posts to. */
+        const val LISTENER = "_microgFolsom"
+        private const val MAX_MESSAGE_LENGTH = 512 * 1024
+
+        /**
+         * Document-start script for [ALLOWED_ORIGINS]: the top frame gets a frozen `window.mm` with the five methods
+         * of Google's page contract, each posting its arguments to [LISTENER]. All of them return nothing, as the
+         * original Java bridge does; results reach the page through `window.onKeyDataSet`.
+         */
+        val SHIM = """
+            (function() {
+              if (window !== window.top || typeof $LISTENER === 'undefined') return;
+              var listener = $LISTENER;
+              function text(value) {
+                if (value === undefined || value === null) return null;
+                return typeof value === 'object' ? JSON.stringify(value) : String(value);
+              }
+              function post(method, args) { listener.postMessage(JSON.stringify({method: method, args: args})); }
+              Object.defineProperty(window, 'mm', {value: Object.freeze({
+                setVaultSharedKeys: function(accountId, keys) { post('setVaultSharedKeys', [text(accountId), text(keys)]); },
+                setConsent: function(accountId, domain, consent) { post('setConsent', [text(accountId), text(domain), !!consent]); },
+                closeView: function() { post('closeView', []); },
+                notifyDomainReset: function(accountId, domain, isReset, sessionId) {
+                  post('notifyDomainReset', [text(accountId), text(domain), !!isReset, text(sessionId)]);
+                },
+                addEncryptionRecoveryMethod: function(accountId, domains, publicKey, type) {
+                  post('addEncryptionRecoveryMethod', [text(accountId), text(domains), text(publicKey), Number(type) | 0]);
+                }
+              }), writable: false, configurable: false});
+            })();
+        """.trimIndent()
+
+        /** True when [url] is a page of [ALLOWED_ORIGINS], the only ones told the outcome of a bridge call. */
+        fun allowedPage(url: String?): Boolean = try {
+            val uri = URI(url ?: return false)
+            uri.userInfo == null && uri.port in setOf(-1, 443) && "${uri.scheme}://${uri.host}" in ALLOWED_ORIGINS
+        } catch (_: Exception) { false }
 
         fun statusScript(status: Int): String = "window.onKeyDataSet(" + JSONObject().put("status", status) + ");"
 

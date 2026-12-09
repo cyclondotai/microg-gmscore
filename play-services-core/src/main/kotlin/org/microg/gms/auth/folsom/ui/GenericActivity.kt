@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import org.microg.gms.auth.folsom.FolsomAndroidAdmission
 import org.microg.gms.auth.folsom.FolsomRecoveryRequest
@@ -21,10 +22,19 @@ import java.util.UUID
  * key or a failure ends it. The window stays FLAG_SECURE and the account's Gaia ID is checked on every bridge call.
  */
 class GenericActivity : AppCompatActivity() {
+    /**
+     * Signing the account in again for the page. Registered here rather than in the retained fragment, so a result
+     * that arrives after this activity was recreated (LoginActivity on top) reaches the new instance.
+     */
+    private val reauthentication = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        (supportFragmentManager.findFragmentByTag(FRAGMENT_TAG) as? FolsomWebFragment)?.onReauthenticated(result.resultCode == RESULT_OK)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Before the retained fragment re-attaches, so a result it delivers then is never overwritten.
+        setResult(RESULT_CANCELED)
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        setResult(RESULT_CANCELED)
         val name = intent.getStringExtra(EXTRA_ACCOUNT_NAME)
         val domain = intent.getStringExtra(EXTRA_SECURITY_DOMAIN)
         val fence = try { FolsomAndroidAdmission.account(this, name ?: throw SecurityException()) } catch (_: Exception) { null }
@@ -49,8 +59,10 @@ class GenericActivity : AppCompatActivity() {
                 utmMedium = intent.getStringExtra(EXTRA_UTM_MEDIUM),
                 utmCampaign = intent.getStringExtra(EXTRA_UTM_CAMPAIGN),
             )
+            // A page opened for a known password vault requires that vault to adopt recovered chromesync keys.
+            val passwordParent = intent.getStringExtra(EXTRA_PASSWORD_PARENT)?.takeIf { domain == "chromesync" }
             supportFragmentManager.beginTransaction()
-                .replace(android.R.id.content, FolsomWebFragment.newInstance(request, fence.name), FRAGMENT_TAG)
+                .replace(android.R.id.content, FolsomWebFragment.newInstance(request, fence.name, passwordParent), FRAGMENT_TAG)
                 .commit()
         }
     }
@@ -60,6 +72,8 @@ class GenericActivity : AppCompatActivity() {
         if (rejectsPasswordTouch(event.flags)) return false
         return super.dispatchTouchEvent(event)
     }
+
+    internal fun reauthenticate(intent: Intent) = reauthentication.launch(intent)
 
     internal fun finishRecovery(resultCode: Int, errorCode: Int?) {
         if (isFinishing) return
@@ -81,6 +95,8 @@ class GenericActivity : AppCompatActivity() {
         const val EXTRA_UTM_CAMPAIGN = "utm_campaign"
         const val EXTRA_ACCOUNT_ID = "google_user_id"
         const val EXTRA_ERROR_CODE = "com.google.android.gms.auth.folsom.EXTRA_ERROR_CODE"
+        /** microG: the password vault (Nigori parent) the recovery was opened for, when the opening page knew it. */
+        const val EXTRA_PASSWORD_PARENT = "password_parent"
         private const val FRAGMENT_TAG = "webview_fragment"
         private val SUPPORTED_OPERATIONS = setOf(
             FolsomRecoveryUrl.OPERATION_START_KEY_RETRIEVAL,

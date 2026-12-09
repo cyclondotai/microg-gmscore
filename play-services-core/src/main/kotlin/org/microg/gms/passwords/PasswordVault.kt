@@ -5,6 +5,8 @@ interface PasswordVault {
     val enabled: Boolean
     fun setEnabled(value: Boolean)
     fun refresh(): SyncReceipt
+    /** Syncs the account's settings, which need no password keys; a vault whose settings sync with its passwords refreshes both. */
+    fun refreshPreferences(): SyncReceipt = refresh()
     fun initializeEmptyVault()
     fun list(ensureInitialSync: Boolean = false): List<PasswordView>
     fun acceptsAutomaticSave(realm: String): Boolean = enabled && list().none { it.data.blocked && it.data.realm == realm }

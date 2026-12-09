@@ -45,6 +45,7 @@ import android.widget.TextView;
 
 import androidx.annotation.Nullable;
 import androidx.annotation.StringRes;
+import androidx.annotation.VisibleForTesting;
 import androidx.webkit.WebViewClientCompat;
 
 import com.google.android.gms.R;
@@ -68,6 +69,7 @@ import org.microg.gms.profile.ProfileManager;
 
 import java.io.IOException;
 import java.security.MessageDigest;
+import java.util.Arrays;
 import java.util.Locale;
 
 import static android.accounts.AccountManager.PACKAGE_NAME_KEY_LEGACY_NOT_VISIBLE;
@@ -95,6 +97,7 @@ public class LoginActivity extends AssistantActivity {
     public static final int STATUS_BAR_DISABLE_BACK = 0x00400000;
 
     private static final String TAG = "GmsAuthLoginBrowser";
+    private static final String KEY_GOOGLE_USER_ID = "GoogleUserId";
     private static final String EMBEDDED_SETUP_URL = "https://accounts.google.com/EmbeddedSetup";
     private static final String EMBEDDED_RE_AUTH_URL = "https://accounts.google.com/embedded/reauth/v2/android";
     private static final String PROGRAMMATIC_AUTH_URL = "https://accounts.google.com/o/oauth2/programmatic_auth";
@@ -118,6 +121,8 @@ public class LoginActivity extends AssistantActivity {
     private int state = 0;
     private boolean isReAuth = false;
     private Account reAuthAccount;
+    /** The Google identity (Gaia ID) {@link #reAuthAccount} had when this screen opened, when it had one. */
+    private String reAuthUserId;
 
     @SuppressLint("AddJavascriptInterface")
     @Override
@@ -177,12 +182,7 @@ public class LoginActivity extends AssistantActivity {
             }
         }
         if (getIntent().hasExtra(EXTRA_RE_AUTH_ACCOUNT)) {
-            reAuthAccount = getIntent().getParcelableExtra(EXTRA_RE_AUTH_ACCOUNT);
-            // Cyclon's device account is never signed in again through this exported screen (CYC-927).
-            if (reAuthAccount != null && !DeviceAccount.INSTANCE.mayShow(this, reAuthAccount)) reAuthAccount = null;
-            if (reAuthAccount != null && !java.util.Arrays.asList(AccountManager.get(this).getAccountsByType(reAuthAccount.type)).contains(reAuthAccount)) {
-                reAuthAccount = null;
-            }
+            reAuthAccount = reAuthTarget(this, accountType, getIntent().getParcelableExtra(EXTRA_RE_AUTH_ACCOUNT));
             if (reAuthAccount == null) {
                 // updateCredentials for an account this phone does not have is a bad request.
                 if (response != null) response.onError(AccountManager.ERROR_CODE_BAD_REQUEST, "Account not found");
@@ -190,6 +190,7 @@ public class LoginActivity extends AssistantActivity {
                 finish();
                 return;
             }
+            reAuthUserId = accountManager.getUserData(reAuthAccount, KEY_GOOGLE_USER_ID);
             isReAuth = true;
         }
         if (getIntent().hasExtra(EXTRA_TOKEN)) {
@@ -380,11 +381,12 @@ public class LoginActivity extends AssistantActivity {
                 .getResponseAsync(new HttpFormClient.Callback<AuthResponse>() {
                     @Override
                     public void onResponse(AuthResponse response) {
-                        Account account = new Account(response.email, accountType);
-                        if (isReAuth && reAuthAccount != null && reAuthAccount.name.equals(account.name)) {
-                            updateAccount(account, response);
+                        if (isReAuth && reAuthAccount != null) {
+                            // Re-authentication only ever updates the account it opened for: another account Google
+                            // signed in is neither added nor returned.
+                            updateAccount(reAuthAccount, response);
                         } else {
-                            saveAccount(account, response);
+                            saveAccount(new Account(response.email, accountType), response);
                         }
                     }
 
@@ -402,17 +404,85 @@ public class LoginActivity extends AssistantActivity {
 
     /**
      * Re-authentication replaces the account's credentials in place, like Google's updateCredentials. Removing and
-     * re-adding it would run account-removal cleanup on its synced data.
+     * re-adding it would run account-removal cleanup on its synced data (saved passwords, recovery data).
      */
     private void updateAccount(Account account, AuthResponse response) {
-        String existingId = accountManager.getUserData(account, "GoogleUserId");
-        if (!TextUtils.isEmpty(existingId) && !TextUtils.isEmpty(response.accountId) && !existingId.equals(response.accountId)) {
-            // Another Google identity now signs in with this address: it is a different account.
-            accountManager.removeAccount(account, future -> saveAccount(account, response), null);
+        String mismatch = updateInPlace(accountManager, account, reAuthUserId, response);
+        if (mismatch != null) {
+            failReAuth(mismatch);
             return;
         }
+        finishAccountData(account);
+    }
+
+    /**
+     * The account an updateCredentials intent may sign in again in place: a Google account ({@code accountType}, never
+     * the type the caller of this exported screen names) that this phone has and that apps may see.
+     */
+    @VisibleForTesting
+    @Nullable
+    public static Account reAuthTarget(Context context, String accountType, @Nullable Account requested) {
+        if (requested == null || !accountType.equals(requested.type)) return null;
+        // Cyclon's device account is never signed in again through this exported screen (CYC-927).
+        if (!DeviceAccount.INSTANCE.mayShow(context, requested)) return null;
+        return hasAccount(AccountManager.get(context), requested) ? requested : null;
+    }
+
+    /**
+     * Why Google's answer to re-authenticating {@code account} may not update it, or null when it may: Google signed in
+     * another address or another Google identity ({@code initialUserId} is the one the account had when
+     * re-authentication began), sent no token, or the account is no longer on the phone.
+     */
+    @Nullable
+    private static String reAuthMismatch(AccountManager accountManager, Account account, @Nullable String initialUserId, AuthResponse response) {
+        if (response.email == null || !account.name.equalsIgnoreCase(response.email)) return "Signed in to a different account";
+        // Without a token the stored one would be cleared and the account signed out.
+        if (TextUtils.isEmpty(response.token)) return "No sign-in token";
+        if (!hasAccount(accountManager, account)) return "Account not found";
+        String existingId = accountManager.getUserData(account, KEY_GOOGLE_USER_ID);
+        if (!TextUtils.isEmpty(response.accountId)
+                && (differentId(existingId, response.accountId) || differentId(initialUserId, response.accountId))) {
+            // Another Google identity now signs in with this address: it is a different account, and this one stays.
+            return "Signed in to a different Google account";
+        }
+        return null;
+    }
+
+    /**
+     * Updates {@code account}'s password and stored sign-in data from Google's answer, after {@link #reAuthMismatch}.
+     * Returns the mismatch, writing nothing, when the answer may not update it.
+     */
+    @VisibleForTesting
+    @Nullable
+    public static String updateInPlace(AccountManager accountManager, Account account, @Nullable String initialUserId, AuthResponse response) {
+        String mismatch = reAuthMismatch(accountManager, account, initialUserId, response);
+        if (mismatch != null) return mismatch;
         accountManager.setPassword(account, response.token);
-        storeAccountData(account, response);
+        writeAccountData(accountManager, account, response);
+        return null;
+    }
+
+    private static boolean hasAccount(AccountManager accountManager, Account account) {
+        return Arrays.asList(accountManager.getAccountsByType(account.type)).contains(account);
+    }
+
+    private static boolean differentId(@Nullable String known, String accountId) {
+        return !TextUtils.isEmpty(known) && !known.equals(accountId);
+    }
+
+    /** Re-authentication that may not update its account leaves the account as it was and reports the error. */
+    private void failReAuth(String reason) {
+        Log.w(TAG, "Re-authentication not applied: " + reason);
+        if (response != null) {
+            response.onError(AccountManager.ERROR_CODE_BAD_REQUEST, reason);
+            response = null; // Answered: closing the error screen does not answer it again.
+        }
+        setResult(RESULT_CANCELED);
+        runOnUiThread(() -> {
+            showError(R.string.auth_general_error_desc);
+            setNextButtonText(android.R.string.ok);
+        });
+        state = -2;
     }
 
     private void saveAccount(Account account, AuthResponse response) {
@@ -429,19 +499,34 @@ public class LoginActivity extends AssistantActivity {
     }
 
     private void storeAccountData(Account account, AuthResponse response) {
-        accountManager.setAuthToken(account, "SID", response.Sid);
-        accountManager.setAuthToken(account, "LSID", response.LSid);
-        accountManager.setUserData(account, "flags", "1");
-        accountManager.setUserData(account, "services", response.services);
-        accountManager.setUserData(account, "oauthAccessToken", "1");
-        accountManager.setUserData(account, "firstName", response.firstName);
-        accountManager.setUserData(account, "lastName", response.lastName);
-        if (!TextUtils.isEmpty(response.accountId))
-            accountManager.setUserData(account, "GoogleUserId", response.accountId);
+        writeAccountData(accountManager, account, response);
+        finishAccountData(account);
+    }
+
+    private void finishAccountData(Account account) {
         org.microg.gms.auth.loginservice.AccountAuthenticator.grantImageStoreAccountVisibility(this, accountManager, account);
 
         retrieveGmsToken(account);
         setResult(RESULT_OK);
+    }
+
+    /**
+     * Stores Google's sign-in answer for {@code account}. A value the answer leaves out keeps the stored one, so an
+     * account updated in place keeps its services list (Google Calendar asks for service_cl, CYC-2073) and name.
+     */
+    private static void writeAccountData(AccountManager accountManager, Account account, AuthResponse response) {
+        accountManager.setAuthToken(account, "SID", response.Sid);
+        accountManager.setAuthToken(account, "LSID", response.LSid);
+        accountManager.setUserData(account, "flags", "1");
+        setIfPresent(accountManager, account, "services", response.services);
+        accountManager.setUserData(account, "oauthAccessToken", "1");
+        setIfPresent(accountManager, account, "firstName", response.firstName);
+        setIfPresent(accountManager, account, "lastName", response.lastName);
+        setIfPresent(accountManager, account, KEY_GOOGLE_USER_ID, response.accountId);
+    }
+
+    private static void setIfPresent(AccountManager accountManager, Account account, String key, @Nullable String value) {
+        if (value != null && !value.trim().isEmpty()) accountManager.setUserData(account, key, value);
     }
 
     private void returnSuccessResponse(Account account){
@@ -484,7 +569,7 @@ public class LoginActivity extends AssistantActivity {
                         org.microg.gms.auth.loginservice.AccountAuthenticator.backfillServices(accountManager, account, response.services);
                         String accountId = PeopleManager.loadUserInfo(LoginActivity.this, account);
                         if (!TextUtils.isEmpty(accountId))
-                            accountManager.setUserData(account, "GoogleUserId", accountId);
+                            accountManager.setUserData(account, KEY_GOOGLE_USER_ID, accountId);
                         if (isAuthVisible(LoginActivity.this) && SDK_INT >= 26 && DeviceAccount.INSTANCE.mayShow(LoginActivity.this, account)) {
                             // Never Cyclon's device account (CYC-927): it stays hidden from every app.
                             accountManager.setAccountVisibility(account, PACKAGE_NAME_KEY_LEGACY_NOT_VISIBLE, VISIBILITY_USER_MANAGED_VISIBLE);

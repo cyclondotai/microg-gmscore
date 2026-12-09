@@ -28,6 +28,7 @@ import org.microg.gms.auth.login.LoginActivity
 import org.microg.gms.common.Constants.GMS_PACKAGE_NAME
 import org.microg.gms.common.NotOkayException
 import org.microg.gms.passwords.TrustedVaultRecoveryPolicy
+import java.util.concurrent.atomic.AtomicLong
 
 private const val TAG = "FolsomWebViewHelper"
 
@@ -61,19 +62,33 @@ internal object FolsomWebViewHelper {
         }
     }
 
-    /** GMS starts and ends every recovery with an empty cookie jar. */
-    fun clearCookies() {
-        CookieManager.getInstance().apply {
-            removeAllCookies(null)
-            flush()
+    /** The recovery that owns the process-wide cookie jar; claiming or releasing it moves this on. */
+    private val cookieSession = AtomicLong()
+
+    /** Claims the cookie jar for a new recovery, so an older recovery's late cleanup leaves this one's cookies alone. */
+    fun claimCookies(): Long = cookieSession.incrementAndGet()
+
+    /**
+     * Like GMS, empties the jar before setting the sign-in cookies, then runs [then]. The removal is asynchronous, so
+     * the cookies are set only once it has completed, and not at all if [session] no longer owns the jar. Main thread.
+     */
+    fun installCookies(session: Long, cookies: List<Pair<String, String>>, then: () -> Unit) {
+        if (cookieSession.get() != session) return
+        val manager = CookieManager.getInstance()
+        manager.removeAllCookies {
+            if (cookieSession.get() != session) return@removeAllCookies
+            for ((url, cookie) in cookies) manager.setCookie(url, cookie)
+            manager.flush()
+            then()
         }
     }
 
-    /** Like GMS, empties the jar before setting the sign-in cookies. Main thread. */
-    fun applyCookies(cookies: List<Pair<String, String>>) {
+    /** GMS ends every recovery with an empty jar; only the recovery that still owns it empties it. Main thread. */
+    fun releaseCookies(session: Long) {
+        // Moving the session on also drops this recovery's own install still in flight.
+        if (!cookieSession.compareAndSet(session, session + 1)) return
         CookieManager.getInstance().apply {
             removeAllCookies(null)
-            for ((url, cookie) in cookies) setCookie(url, cookie)
             flush()
         }
     }

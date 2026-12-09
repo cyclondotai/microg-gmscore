@@ -11,10 +11,13 @@ import androidx.lifecycle.LifecycleRegistry
 import com.google.android.gms.common.Feature
 import com.google.android.gms.common.api.ApiMetadata
 import com.google.android.gms.common.api.Status
+import com.google.android.gms.common.api.internal.IStatusCallback
 import com.google.android.gms.common.internal.GetServiceRequest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.microg.gms.common.negotiatedFeatures
@@ -39,11 +42,11 @@ class CredentialManagerServiceTest {
     }
 
     /** A one-way callback that records its transaction and lets [read] parse the arguments after the token. */
-    private class Callback(private val descriptor: String, private val oneway: Boolean = true, private val read: Parcel.() -> Unit) : Binder() {
+    private class Callback(private val descriptor: String, private val read: Parcel.() -> Unit) : Binder() {
         var calls = 0
         override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
             assertEquals(1, code)
-            if (oneway) assertEquals(IBinder.FLAG_ONEWAY, flags and IBinder.FLAG_ONEWAY)
+            assertEquals("one-way, as Play services sends it", IBinder.FLAG_ONEWAY, flags and IBinder.FLAG_ONEWAY)
             data.enforceInterface(descriptor)
             data.read()
             calls++
@@ -80,10 +83,24 @@ class CredentialManagerServiceTest {
         return result
     }
 
-    private fun CredentialManagerServiceImpl.set(key: String, value: ByteArray): Status? {
+    /** Play services' IStatusCallback (GMS 26.45.31 bsay): one-way transaction 1 with only the Status. */
+    private fun statusCallback(onStatus: (Status?) -> Unit) = Callback("com.google.android.gms.common.api.internal.IStatusCallback") {
+        onStatus(status())
+        assertEquals("status-only parcel", 0, dataAvail())
+    }
+
+    private fun CredentialManagerServiceImpl.set(key: String?, value: ByteArray): Status? {
         var status: Status? = null
-        val callback = Callback("com.google.android.gms.common.api.internal.IStatusCallback", oneway = false) { status = status() }
+        val callback = statusCallback { status = it }
         call(3) { writeStrongBinder(callback); writeString(key); writeByteArray(value) }
+        assertEquals(1, callback.calls)
+        return status
+    }
+
+    private fun CredentialManagerServiceImpl.setReauthRequired(required: Boolean): Status? {
+        var status: Status? = null
+        val callback = statusCallback { status = it }
+        call(5) { writeStrongBinder(callback); writeInt(if (required) 1 else 0) }
         assertEquals(1, callback.calls)
         return status
     }
@@ -96,6 +113,29 @@ class CredentialManagerServiceTest {
         assertArrayEquals(value, read.value)
         assertEquals(0, service().set("passwords_leak_detection", byteArrayOf())?.statusCode)
         assertArrayEquals(byteArrayOf(), service().get("passwords_leak_detection").value)
+    }
+
+    @Test fun aSettingWithoutKeyAnswersTheStorageErrorOneWay() {
+        val status = service().set(null, byteArrayOf(1))
+        assertEquals(CredentialManagerServiceImpl.STATUS_STORAGE_ERROR, status?.statusCode)
+        assertEquals("Error while saving settings value in storage", status?.statusMessage)
+    }
+
+    @Test fun reauthBeforeAutofillingIsSavedAndAnsweredOneWay() {
+        val context = RuntimeEnvironment.getApplication()
+        assertEquals(0, service().setReauthRequired(true)?.statusCode)
+        assertTrue(context.getSharedPreferences("credential_manager", 0).getBoolean("reauth_before_autofilling", false))
+        assertEquals(0, service().setReauthRequired(false)?.statusCode)
+        assertFalse(context.getSharedPreferences("credential_manager", 0).getBoolean("reauth_before_autofilling", true))
+    }
+
+    @Test fun aCallbackInThisProcessStillGetsItsStatus() {
+        var status: Status? = null
+        val local = object : IStatusCallback.Stub() {
+            override fun onResult(result: Status?) { status = result }
+        }
+        local.onResultOneWay(Status(CredentialManagerServiceImpl.STATUS_STORAGE_ERROR, "x"))
+        assertEquals(CredentialManagerServiceImpl.STATUS_STORAGE_ERROR, status?.statusCode)
     }
 
     @Test fun anUnsetSettingIsSuccessWithoutValue() {

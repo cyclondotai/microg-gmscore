@@ -61,6 +61,7 @@ class DomainLifecycleTest {
         var recipients = members.map { it.copyOf() }
         var generatedPairs = 0
         var generatedKeys = 0
+        var keyReads = 0
         var existing: ByteArray? = pair.copyOf()
         var saveHook: (DomainLifecycleState) -> Unit = {}
         var readHook: () -> Unit = {}
@@ -89,13 +90,14 @@ class DomainLifecycleTest {
                     return if (kind == DomainLifecycleKind.ROTATE) Proto.integer(1, epoch.toLong()) else byteArrayOf()
                 }
             }, ::state, { value -> verify(); disk = value.encode(); saveHook(value) },
-            { verify(); listOf(DomainLifecycleKey(7, old)) }, ::verify, { existing?.copyOf() })
+            { verify(); keyReads++; listOf(DomainLifecycleKey(7, old)) }, ::verify, { existing?.copyOf() })
         fun prepare(kind: DomainLifecycleKind) { val manager = manager(); manager.prepare(kind, manager.review().digest()) }
         fun apply(kind: DomainLifecycleKind, request: ByteArray) {
             val p = Proto.decode(request)
             when (kind) {
                 DomainLifecycleKind.CREATE, DomainLifecycleKind.ENROLL, DomainLifecycleKind.ADD_MEMBER -> {
-                    if (kind == DomainLifecycleKind.CREATE) epoch = 9
+                    // Joining an empty domain creates it; the server assigns the first epoch.
+                    if (kind == DomainLifecycleKind.CREATE || epoch == 0) epoch = 9
                     val keys = p.bytes(3).map { raw ->
                         val key = Proto.decode(raw)
                         if ((key.integer(1) ?: 0) == 0L) key.replaceInteger(1, epoch.toLong()).encode() else raw
@@ -290,6 +292,61 @@ class DomainLifecycleTest {
             assertArrayEquals(hmac(old, external), key.one(3))
             assertEquals(DomainLifecyclePhase.COMMITTED, f.state().attempt!!.phase)
             assertEquals(7, f.state().attempt!!.resultEpoch); assertArrayEquals(pair, f.state().pair)
+        } finally { externalPair.fill(0) }
+    }
+    /** GMS aubw.u: an external member's join on an empty domain creates it with a new key, kept at the assigned epoch. */
+    @Test fun addingExternalMemberToEmptyDomainCreatesItAndCommitsTheNewKeyAtTheServerAssignedEpoch() {
+        val f = Fixture(false)
+        f.disk = DomainLifecycleState().encode(); f.existing = null
+        val externalPair = SecureBox.generateKeyPairBytes()
+        try {
+            val external = EnrollmentWire.publicKey(externalPair)
+            val manager = f.manager()
+            manager.prepare(DomainLifecycleKind.ADD_MEMBER, manager.review().digest(), external, 6)
+            val request = f.requests.single().second
+            assertEquals(DomainLifecycleKind.ADD_MEMBER, f.requests.single().first)
+            assertArrayEquals(request, JoinSecurityDomainRequest.ADAPTER.decode(request).encode())
+            val p = Proto.decode(request); val member = Proto.decode(p.one(2))
+            assertArrayEquals(external, member.one(2)); assertNull(member.integer(4)); assertEquals(6L, p.integer(4))
+            val key = Proto.decode(p.bytes(3).single())
+            assertNull("the new key is sent without an epoch", key.integer(1))
+            assertArrayEquals(fresh, SecureBox.unwrapKey(externalPair, key.one(2), "V1 shared_key".toByteArray()))
+            assertArrayEquals(hmac(fresh, external), key.one(3))
+            val saved = f.state(); val attempt = saved.attempt!!
+            assertEquals(DomainLifecyclePhase.COMMITTED, attempt.phase)
+            assertEquals("the server-assigned epoch", 9, attempt.resultEpoch)
+            assertTrue(attempt.knownKeys.isEmpty())
+            DomainLifecycleKey.decode(attempt.proposedKey!!).use { proposed ->
+                assertEquals(0, proposed.epoch); assertArrayEquals(fresh, proposed.material)
+                // What LocalKeyManager keeps when it records the commit.
+                proposed.atEpoch(attempt.resultEpoch).use { assertEquals(9, it.epoch); assertArrayEquals(fresh, it.material) }
+            }
+            assertNull("an external member needs no phone pair", saved.pair)
+            assertEquals(1, f.generatedKeys); assertEquals(0, f.generatedPairs)
+            assertEquals("an empty domain has no keys to read", 0, f.keyReads)
+            assertEquals(DomainLifecyclePhase.COMMITTED, f.manager().reconcile().attempt!!.phase)
+            assertEquals(1, f.requests.size)
+        } finally { externalPair.fill(0) }
+    }
+    @Test fun externalJoinOnAnEmptyDomainCommitsOnlyWhenReadbackHoldsItsNewKey() {
+        val f = Fixture(false)
+        f.disk = DomainLifecycleState().encode(); f.existing = null
+        val externalPair = SecureBox.generateKeyPairBytes()
+        try {
+            val external = EnrollmentWire.publicKey(externalPair)
+            // Another device created the domain first; the server stores its key for our member, not ours.
+            f.invokeHook = { kind, request ->
+                f.apply(kind, request)
+                f.members = f.members.map { raw ->
+                    val member = Proto.decode(raw); val entry = Proto.decode(member.bytes(3).single())
+                    val keys = entry.bytes(3).map { Proto.decode(it).replace(3, hmac(old, external)).encode() }
+                    member.replaceRepeated(3, listOf(entry.replaceRepeated(3, keys).encode())).encode()
+                }
+                f.recipients = f.members
+            }
+            val manager = f.manager()
+            assertThrows(Exception::class.java) { manager.prepare(DomainLifecycleKind.ADD_MEMBER, manager.review().digest(), external, 6) }
+            assertEquals(DomainLifecyclePhase.INDETERMINATE, f.state().attempt!!.phase)
         } finally { externalPair.fill(0) }
     }
     @Test fun durableResetCommitFollowedBySaveAcknowledgementFailureCannotRestoreOldAuthorityOrReplay() {

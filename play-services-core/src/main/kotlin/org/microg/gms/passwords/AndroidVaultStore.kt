@@ -44,7 +44,10 @@ class AndroidVaultStore private constructor(context: Context, identity: String, 
         arrayOf(id), null, null, null).use { it.moveToFirst() && it.getInt(0) == 1 }
     private val registered: Boolean get() = database.readableDatabase.query("accounts", arrayOf("1"), "account_id=?",
         arrayOf(id), null, null, null).use { it.moveToFirst() }
-    /** A newly seen account syncs, as in GMS, which has no password sync switch; an existing row keeps its value. */
+    /**
+     * A newly seen account starts with sync off; an existing row keeps its value. The first first-party call (Chrome,
+     * Folsom) turns it on through [PasswordRepository.setEnabled], which also grants the token, connects push and schedules sync.
+     */
     fun registerAccount() {
         if (Build.VERSION.SDK_INT < 23) throw VaultLockedException()
         // Fast lock-free path once the account row exists: still checks account access and state fence.
@@ -55,7 +58,7 @@ class AndroidVaultStore private constructor(context: Context, identity: String, 
         locked {
             verifyAccess()
             it.load()
-            val values = ContentValues().apply { put("account_id", id); put("enabled", 1) }
+            val values = ContentValues().apply { put("account_id", id); put("enabled", 0) }
             database.writableDatabase.insertWithOnConflict("accounts", null, values, SQLiteDatabase.CONFLICT_IGNORE)
             Unit
         }

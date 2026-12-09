@@ -204,7 +204,9 @@ class PasswordRecoveryEnrollmentActivity : PasswordOwnerActivity() {
                 .putExtra(GenericActivity.EXTRA_SECURITY_DOMAIN, "chromesync")
                 .putExtra(GenericActivity.EXTRA_OPERATION, 1)
                 .putExtra(GenericActivity.EXTRA_SESSION_ID, UUID.randomUUID().toString())
-                .putExtra(GenericActivity.EXTRA_OFFER_RESET, true))
+                .putExtra(GenericActivity.EXTRA_OFFER_RESET, true)
+                // Recovered keys must open this vault; a changed vault fails the recovery instead of passing silently.
+                .putExtra(GenericActivity.EXTRA_PASSWORD_PARENT, parent))
         } catch (_: Exception) { message = R.string.passwords_recovery_enroll_failed }
     }
     private fun phaseText(phase: EnrollmentPhase): Int = when (phase) {

@@ -7,6 +7,6 @@ package com.google.android.gms.auth.folsom.internal;
 
 import com.google.android.gms.common.api.Status;
 
-interface IByteArrayListCallback {
+oneway interface IByteArrayListCallback {
     void onResult(in Status status, in List list);
 }

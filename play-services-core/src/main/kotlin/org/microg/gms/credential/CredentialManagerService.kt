@@ -8,6 +8,7 @@ package org.microg.gms.credential
 import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
+import android.os.IBinder
 import android.os.Parcel
 import android.util.Base64
 import android.util.Log
@@ -109,7 +110,7 @@ internal class CredentialManagerServiceImpl(private val context: Context, overri
                 Log.w(TAG, "setSetting failed: ${e::class.simpleName}")
                 Status(STATUS_STORAGE_ERROR, "Error while saving settings value in storage")
             }
-            runCatching { callback?.onResult(status) }.onFailure { Log.w(TAG, it) }
+            runCatching { callback?.onResultOneWay(status) }.onFailure { Log.w(TAG, it) }
         }
     }
 
@@ -126,7 +127,7 @@ internal class CredentialManagerServiceImpl(private val context: Context, overri
             val status = if (ReauthBeforeAutofilling.setRequired(context, required)) Status.SUCCESS
             else Status(8, "Failed to save 'reauth before autofilling' in storage.")
             Log.d(TAG, "setIsReauthBeforeAutofillingRequired($required): ${status.statusCode}")
-            runCatching { callback?.onResult(status) }.onFailure { Log.w(TAG, it) }
+            runCatching { callback?.onResultOneWay(status) }.onFailure { Log.w(TAG, it) }
         }
     }
 
@@ -145,6 +146,25 @@ internal class CredentialManagerServiceImpl(private val context: Context, overri
         /** Settings storage failures (GMS GetSettingOperation / SetSettingOperation). */
         const val STATUS_STORAGE_ERROR = 43510
         const val SMS_OTP_DISABLED = "SMS OTP retrieval disabled by feature flag."
+    }
+}
+
+/**
+ * Answers [IStatusCallback] as Play services 26.45.31 does (its only proxy for the interface): one-way transaction 1
+ * carrying just the Status, so a slow caller cannot hold this service's main thread waiting for a reply. microG's
+ * shared IStatusCallback AIDL stays two-way for its other services. A callback in this process is called directly:
+ * its two-way stub would write a reply that a one-way transaction does not have.
+ */
+internal fun IStatusCallback.onResultOneWay(status: Status) {
+    if (this is IStatusCallback.Stub) return onResult(status)
+    val data = Parcel.obtain()
+    try {
+        data.writeInterfaceToken(IStatusCallback.DESCRIPTOR)
+        data.writeInt(1)
+        status.writeToParcel(data, 0)
+        asBinder().transact(IBinder.FIRST_CALL_TRANSACTION, data, null, IBinder.FLAG_ONEWAY)
+    } finally {
+        data.recycle()
     }
 }
 

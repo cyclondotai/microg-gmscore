@@ -82,7 +82,6 @@ private const val KEY_OFFER_RESET = "OFFER_RESET"
 private const val KEY_UTM_SOURCE = "UTM_SOURCE"
 private const val KEY_UTM_MEDIUM = "UTM_MEDIUM"
 private const val KEY_UTM_CAMPAIGN = "UTM_CAMPAIGN"
-private const val LSKF_CHANNEL = "folsom_screen_lock_recovery"
 
 /** The folsom module features (GMS 26.45.31 ChimeraManifest) of the operations implemented here. */
 internal val FOLSOM_SUPPORTED_FEATURES = arrayOf(
@@ -122,6 +121,15 @@ internal fun productDetails(state: SecurityDomainState?): ByteArray {
         out.write(v.toInt())
     }
     return out.toByteArray()
+}
+
+/**
+ * GMS GetProductDetails (atvl) answers SUCCESS in every case: a failed domain refresh yields no bytes, and so does an
+ * account or caller check that fails after the read, so its details are never released.
+ */
+internal suspend fun productDetailsOrEmpty(read: suspend () -> ByteArray): ByteArray = try { read() } catch (e: Exception) {
+    Log.w(TAG, "getProductDetails failed: ${e::class.simpleName}")
+    ByteArray(0)
 }
 
 /** joinSecurityDomain failures as GMS reports them. */
@@ -328,7 +336,6 @@ internal class KeyRetrievalServiceImpl(
             val status = try {
                 checkCurrent(fence)
                 FolsomDirect.saveSharedKeys(context, fence, domainId, delivered)
-                LocalKeyManager.getInstance(context).setDomainStatus(fence.name, domainId, DomainStatus.RECOVERABLE)
                 checkCurrent(fence)
                 Status.SUCCESS
             } catch (e: Exception) {
@@ -504,8 +511,7 @@ internal class KeyRetrievalServiceImpl(
             callback?.onResult(Status(CommonStatusCodes.DEVELOPER_ERROR)); return
         }
         val fence = accountFence(accountName)
-        // A screen-lock (type 3) member of hw_protected is the device's own; there is nothing to add.
-        if (type == 3 && domainId == "hw_protected") { checkCurrent(fence); callback?.onResult(Status.SUCCESS); return }
+        // FolsomDirect answers a screen-lock (type 3) hw_protected member without joining, for the page's bridge too.
         val publicKey = bytes.copyOf()
         lifecycleScope.launch(Dispatchers.IO) {
             val status = try {
@@ -695,17 +701,11 @@ internal class KeyRetrievalServiceImpl(
         if (accountName.isNullOrEmpty()) { callback?.onResult(Status(CommonStatusCodes.DEVELOPER_ERROR), byteArrayOf(), ApiMetadata.DEFAULT); return }
         val fence = accountFence(accountName)
         lifecycleScope.launch(Dispatchers.IO) {
-            var details = byteArrayOf()
-            val status = try {
+            val details = productDetailsOrEmpty {
                 checkCurrent(fence)
-                details = productDetails(getSecurityDomain(context, fence.name, sessionId, domainId).state)
-                checkCurrent(fence)
-                Status.SUCCESS
-            } catch (e: Exception) {
-                Log.w(TAG, "getProductDetails failed: ${e::class.simpleName}")
-                if (e is java.io.IOException) Status(CommonStatusCodes.NETWORK_ERROR) else Status(CommonStatusCodes.INTERNAL_ERROR)
+                productDetails(getSecurityDomain(context, fence.name, sessionId, domainId).state).also { checkCurrent(fence) }
             }
-            try { callback?.onResult(status, details, ApiMetadata.DEFAULT) } catch (_: Exception) { }
+            try { callback?.onResult(Status.SUCCESS, details, ApiMetadata.DEFAULT) } catch (_: Exception) { }
         }
     }
 

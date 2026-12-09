@@ -3,9 +3,11 @@ package org.microg.gms.auth.folsom
 
 import android.app.Activity
 import com.google.android.gms.auth.folsom.SharedKey
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -13,6 +15,7 @@ import org.microg.gms.auth.folsom.ui.FolsomBridgeBackend
 import org.microg.gms.auth.folsom.ui.FolsomBridgeHost
 import org.microg.gms.auth.folsom.ui.FolsomJsBridge
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import java.util.concurrent.Executor
 
@@ -27,6 +30,8 @@ class FolsomJsBridgeTest {
         val joined = ArrayList<Triple<String, ByteArray, Int>>()
         val prompted = ArrayList<String>()
         val failingDomains = HashSet<String>()
+        /** Runs before a join is recorded; a test routes it through FolsomDirect. */
+        var join: ((String, ByteArray, Int) -> Unit)? = null
         override fun currentAccountId() = accountId
         override fun saveKeys(domain: String, keys: List<SharedKey>) {
             if (domain in failingDomains) throw IllegalStateException()
@@ -36,6 +41,7 @@ class FolsomJsBridgeTest {
         override fun markKeysStale(domain: String) { stale.add(domain) }
         override fun joinSecurityDomain(domain: String, publicKey: ByteArray, type: Int) {
             if (domain in failingDomains) throw IllegalStateException()
+            join?.invoke(domain, publicKey, type)
             joined.add(Triple(domain, publicKey, type))
         }
         override fun promptForLskfConsent(domain: String) { prompted.add(domain) }
@@ -121,6 +127,103 @@ class FolsomJsBridgeTest {
         bridge.closeView()
         assertEquals(listOf(Activity.RESULT_OK to null), host.finishes)
         assertTrue("only chromesync key delivery prompts for consent", backend.prompted.isEmpty())
+    }
+
+    private fun call(method: String, vararg args: Any) =
+        JSONObject().put("method", method).put("args", JSONArray().apply { args.forEach { put(it) } }).toString()
+
+    private val vaultCalls = listOf(
+        call("setVaultSharedKeys", "1234", keysJson),
+        call("addEncryptionRecoveryMethod", "1234", """["chromesync"]""", """{"0":4}""", 6),
+        call("notifyDomainReset", "1234", "chromesync", true, "session"),
+        call("setConsent", "1234", "chromesync", true),
+        call("closeView"),
+    )
+
+    @Test fun untrustedOriginsAndFramesCannotReachTheVault() {
+        val untrusted = listOf(
+            "https://evil.example" to true,
+            "https://accounts.google.com.evil.example" to true,
+            "http://accounts.google.com" to true,
+            "https://accounts.google.com:8443" to true,
+            "https://myaccount.google.com" to true,
+            "null" to true,
+            "https://evil.example" to false,
+            // A frame of Google's own origin is still not the page that holds the recovery session.
+            "https://accounts.google.com" to false,
+            "https://passwords.google.com" to false,
+        )
+        for ((origin, mainFrame) in untrusted) {
+            val (bridge, backend, host) = bridge()
+            for (message in vaultCalls) assertFalse("$origin main=$mainFrame", bridge.receive(origin, mainFrame, message))
+            assertFalse(bridge.receive(null, true, vaultCalls.first()))
+            assertTrue(backend.saved.isEmpty()); assertTrue(backend.joined.isEmpty()); assertTrue(backend.stale.isEmpty())
+            assertTrue(backend.consents.isEmpty()); assertTrue(backend.prompted.isEmpty())
+            assertTrue(host.statuses.isEmpty()); assertTrue(host.finishes.isEmpty())
+        }
+    }
+
+    @Test fun googleRecoveryAndPasswordManagerTopFramesReachTheVault() {
+        val (bridge, backend, host) = bridge()
+        assertTrue(bridge.receive("https://accounts.google.com", true, call("setVaultSharedKeys", "1234", keysJson)))
+        assertEquals(listOf("chromesync", "hw_protected"), backend.saved.keys.toList())
+        assertTrue(bridge.receive("https://passwords.google.com", true, call("setConsent", "1234", "chromesync", true)))
+        assertTrue(bridge.receive("https://passwords.google.com", true, call("notifyDomainReset", "1234", "hw_protected", true, "s")))
+        assertTrue(bridge.receive("https://passwords.google.com", true,
+            call("addEncryptionRecoveryMethod", "1234", """["chromesync"]""", """{"0":4,"1":-1}""", 6)))
+        assertTrue(bridge.receive("https://accounts.google.com", true, call("closeView")))
+        assertEquals(listOf("chromesync" to true), backend.consents)
+        assertEquals(listOf("hw_protected"), backend.stale)
+        assertEquals(Triple("chromesync", 6, 2), backend.joined.single().let { Triple(it.first, it.third, it.second.size) })
+        assertEquals(listOf(FolsomJsBridge.STATUS_SUCCESS, FolsomJsBridge.STATUS_SUCCESS), host.statuses)
+        assertEquals(listOf(Activity.RESULT_OK to null), host.finishes)
+    }
+
+    @Test fun malformedOrUnknownCallsAreDropped() {
+        val (bridge, backend, host) = bridge()
+        assertFalse(bridge.receive("https://accounts.google.com", true, "{not json"))
+        assertFalse(bridge.receive("https://accounts.google.com", true, null))
+        assertFalse(bridge.receive("https://accounts.google.com", true, call("eval", "1234")))
+        assertFalse(bridge.receive("https://accounts.google.com", true, "x".repeat(512 * 1024 + 1)))
+        assertTrue(backend.saved.isEmpty()); assertTrue(host.statuses.isEmpty()); assertTrue(host.finishes.isEmpty())
+    }
+
+    @Test fun shimDefinesWindowMmOnlyInTheTopFrame() {
+        val shim = FolsomJsBridge.SHIM
+        assertTrue(shim.contains("window !== window.top"))
+        assertTrue(shim.contains("typeof _microgFolsom === 'undefined'"))
+        for (method in listOf("setVaultSharedKeys", "setConsent", "closeView", "notifyDomainReset", "addEncryptionRecoveryMethod"))
+            assertTrue(method, shim.contains("$method: function("))
+        assertTrue(shim.contains("writable: false, configurable: false"))
+        assertEquals("_microgFolsom", FolsomJsBridge.LISTENER)
+        assertEquals(setOf("https://accounts.google.com", "https://passwords.google.com"), FolsomJsBridge.ALLOWED_ORIGINS)
+    }
+
+    @Test fun onlyGooglePagesAreToldTheOutcome() {
+        assertTrue(FolsomJsBridge.allowedPage("https://accounts.google.com/encryption/unlock/android?x=1"))
+        assertTrue(FolsomJsBridge.allowedPage("https://passwords.google.com/"))
+        for (url in listOf(null, "", "https://evil.example/", "https://accounts.google.com.evil.example/", "http://accounts.google.com/",
+            "https://user@accounts.google.com/", "https://accounts.google.com:8443/", "javascript:alert(1)"))
+            assertFalse(url.toString(), FolsomJsBridge.allowedPage(url))
+    }
+
+    /** GMS JoinSecurityDomainOperation answers a screen-lock member of hw_protected without joining anything. */
+    @Test fun screenLockMemberOfHwProtectedIsANoOpThroughTheBridge() {
+        val context = RuntimeEnvironment.getApplication()
+        val fence = FolsomAccountFence("owner@example.com", "1234") { "1234" }
+        val backend = Backend().apply { join = { domain, key, type -> FolsomDirect.joinSecurityDomain(context, fence, domain, key, type) } }
+        val (hw, _, host) = bridge(domain = "hw_protected", backend = backend)
+        // Not a valid SecureBox key, and no account to sign in with: only the no-op can succeed.
+        assertTrue(hw.receive("https://accounts.google.com", true, call("addEncryptionRecoveryMethod", "1234", """["hw_protected"]""", """{"0":1}""", 3)))
+        assertEquals(listOf(FolsomJsBridge.STATUS_SUCCESS), host.statuses)
+        hw.closeView()
+        assertEquals(listOf(Activity.RESULT_OK to null), host.finishes)
+
+        val (other, _, otherHost) = bridge(domain = "chromesync", backend = Backend().apply {
+            join = { domain, key, type -> FolsomDirect.joinSecurityDomain(context, fence, domain, key, type) }
+        })
+        other.addEncryptionRecoveryMethod("1234", """["chromesync"]""", """{"0":1}""", 3)
+        assertEquals("type 3 is a no-op for hw_protected only", listOf(FolsomJsBridge.STATUS_FAILURE), otherHost.statuses)
     }
 
     @Test fun statusScriptCallsOnKeyDataSet() {

@@ -26,6 +26,8 @@ import org.microg.gms.auth.folsom.utils.SecureBox
 import org.microg.gms.passwords.DomainLifecycleKind
 import org.microg.gms.passwords.DomainLifecyclePhase
 import org.microg.gms.passwords.PasswordRepository
+import org.microg.gms.passwords.VaultLockedException
+import org.microg.gms.passwords.VaultResetException
 import org.microg.gms.passwords.VersionedTrustedVaultKey
 import org.microg.gms.phenotype.FolsomPhenotypeConfiguration
 import java.security.MessageDigest
@@ -40,31 +42,56 @@ private const val LSKF_CHANNEL = "folsom_screen_lock_recovery"
  * KeyRetrievalService and the recovery WebView's `window.mm` bridge.
  */
 internal object FolsomDirect {
-    /** Persists [keys] for [domain]; `chromesync` keys are also handed to the account's password vault. */
-    fun saveSharedKeys(context: Context, fence: FolsomAccountFence, domain: String, keys: List<SharedKey>) {
+    /**
+     * Persists [keys] for [domain] and marks it recoverable (GMS setKeyMaterial); `chromesync` keys are also handed to
+     * the account's password vault. [expectedParent] is the vault the recovery was opened for, if a page knew it.
+     */
+    fun saveSharedKeys(context: Context, fence: FolsomAccountFence, domain: String, keys: List<SharedKey>, expectedParent: String? = null) {
         if (!FolsomDomainPolicy.valid(domain)) throw IllegalArgumentException("Invalid security domain")
         fence.check()
         val converted = keys.map { key ->
             Keys(keyVersion = key.key, keyMaterial = (key.keyMaterial ?: throw IllegalArgumentException("Missing key material")).toByteString())
         }
-        LocalKeyManager.getInstance(context).saveKeysForDomain(fence.name, domain, converted, expectedUserId = fence.userId)
+        val local = LocalKeyManager.getInstance(context)
+        local.saveKeysForDomain(fence.name, domain, converted, expectedUserId = fence.userId)
         fence.check()
-        if (domain == "chromesync") try { adoptPasswordKeys(context, fence, keys) }
-        catch (e: Exception) { Log.w(TAG, "Password vault did not adopt recovered keys: ${e::class.simpleName}") }
+        local.setDomainStatus(fence.name, domain, DomainStatus.RECOVERABLE)
+        fence.check()
+        if (domain == "chromesync") adoptPasswordKeys(context, fence, keys, expectedParent)
     }
 
-    /** The vault reads LocalKeyManager when it unlocks; this also keeps the versioned keys enrollment needs. */
-    private fun adoptPasswordKeys(context: Context, fence: FolsomAccountFence, keys: List<SharedKey>) {
+    /**
+     * The vault reads LocalKeyManager when it unlocks; this also keeps the versioned keys enrollment needs. Only a
+     * vault with no trusted-vault metadata yet (a new phone that hasn't synced, or sync off) is left to do that later;
+     * once metadata exists, a parent or keybag mismatch fails the delivery instead of reporting success.
+     */
+    private fun adoptPasswordKeys(context: Context, fence: FolsomAccountFence, keys: List<SharedKey>, expectedParent: String?) {
         val account = Account(fence.name, "com.google")
         val repository = PasswordRepository(context, account)
-        repository.enableForFirstParty()
-        val parent = repository.trustedVaultRecoveryParent(fence.userId)
+        val parent = passwordVaultParent(expectedParent) {
+            repository.enableForFirstParty()
+            repository.trustedVaultRecoveryParent(fence.userId)
+        } ?: return
         val versioned = ArrayList<VersionedTrustedVaultKey>()
         try {
             keys.forEach { versioned.add(VersionedTrustedVaultKey(it.key, it.keyMaterial ?: throw IllegalArgumentException())) }
             PasswordRepository(context, account, parent).acceptVersionedTrustedVaultKeys(versioned, parent, fence.userId,
                 scheduleRefresh = true, authorize = fence::check)
         } finally { versioned.forEach { it.destroy() } }
+    }
+
+    /**
+     * The password vault that adopts recovered `chromesync` keys, or null when it has no trusted-vault metadata to check
+     * them against yet. A recovery opened for a known vault [expectedParent] requires that vault.
+     */
+    fun passwordVaultParent(expectedParent: String?, lookup: () -> String): String? {
+        val parent = try { lookup() } catch (e: VaultLockedException) {
+            if (expectedParent != null) throw e
+            Log.i(TAG, "Password vault has not synced its trusted vault yet; it adopts recovered keys when it unlocks")
+            return null
+        }
+        if (expectedParent != null && parent != expectedParent) throw VaultResetException()
+        return parent
     }
 
     fun markKeysStale(context: Context, fence: FolsomAccountFence, domain: String) {
@@ -77,8 +104,14 @@ internal object FolsomDirect {
         return try { client.set(domain, consent) } finally { client.cancel() }
     }
 
-    /** Adds the member whose SecureBox [publicKey] is given to [domain], wrapping the account's current keys for it. */
+    /**
+     * Adds the member whose SecureBox [publicKey] is given to [domain], wrapping the account's current keys for it. As in
+     * GMS (aubw.u), joining an empty domain creates it with a new key, which this phone keeps at the server's epoch.
+     */
     fun joinSecurityDomain(context: Context, fence: FolsomAccountFence, domain: String, publicKey: ByteArray, type: Int) {
+        fence.check()
+        // GMS JoinSecurityDomainOperation: a screen-lock (type 3) member of hw_protected is the device's own; nothing to add.
+        if (type == 3 && domain == "hw_protected") return
         SecureBox.deserializePublicKey(publicKey)
         val client = DomainLifecycleClient(context, Account(fence.name, "com.google"), fence.userId, domain, null, fence::check)
         try {

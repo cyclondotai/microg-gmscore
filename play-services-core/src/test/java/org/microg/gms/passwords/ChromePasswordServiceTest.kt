@@ -16,6 +16,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.microg.gms.auth.folsom.ui.GenericActivity
+import org.microg.gms.auth.login.LoginActivity
 import org.microg.gms.common.negotiatedFeatures
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
@@ -40,6 +41,8 @@ class ChromePasswordServiceTest {
         private val onDelete: (ByteArray) -> Unit = {},
         private val onSetCustomKey: (ByteArray, ByteArray) -> Unit = { _, _ -> },
         private val onGetPreference: (String) -> String? = { null },
+        private val onSetPreference: (String) -> Unit = {},
+        private val onRefresh: () -> Unit = {},
         private val cached: Map<String, String> = emptyMap(),
     ) : PasswordVault {
         override val enabled: Boolean get() = on
@@ -47,11 +50,13 @@ class ChromePasswordServiceTest {
         var receivedMac: ByteArray? = null
         var enabledBy = 0
         var refreshes = 0
+        var preferenceRefreshes = 0
         val upserts = ArrayList<ByteArray>()
         val deletes = ArrayList<ByteArray>()
         val preferences = LinkedHashMap<String, String>()
         override fun setEnabled(value: Boolean) { if (value) enabledBy++; on = value }
-        override fun refresh(): SyncReceipt { refreshes++; return SyncReceipt(0, 0, 0, 0) }
+        override fun refresh(): SyncReceipt { refreshes++; onRefresh(); return SyncReceipt(0, 0, 0, 0) }
+        override fun refreshPreferences(): SyncReceipt { preferenceRefreshes++; return SyncReceipt(0, 0, 0, 0) }
         override fun initializeEmptyVault() = Unit
         override fun list(ensureInitialSync: Boolean): List<PasswordView> = onList(ensureInitialSync)
         override fun upsert(chromePassword: ByteArray) { onUpsert(chromePassword); upserts.add(chromePassword.copyOf()) }
@@ -65,7 +70,7 @@ class ChromePasswordServiceTest {
         override fun unlockPassphrase(password: ByteArray) = Unit
         override fun getPreference(name: String): String? = onGetPreference(name)
         override fun cachedPreference(name: String): String? = cached[name]
-        override fun setPreference(name: String, value: String) { preferences[name] = value }
+        override fun setPreference(name: String, value: String) { onSetPreference(name); preferences[name] = value }
     }
 
     private class TestChromePasswordService : ChromePasswordService() {
@@ -341,7 +346,34 @@ class ChromePasswordServiceTest {
         val vault = FakeVault(onUpsert = { if (attempts++ == 0) throw PendingMutationException() })
         assertEquals(0, transactUpsert(startService(vault), Proto.field(1, password)).statusCode)
         assertEquals(1, vault.refreshes)
+        assertEquals(0, vault.preferenceRefreshes)
         assertEquals(1, vault.upserts.size)
+    }
+
+    @Test fun aPendingSettingWaitsForTheSettingsUploadNotThePasswords() {
+        var attempts = 0
+        val vault = FakeVault(onSetPreference = { if (attempts++ == 0) throw PendingMutationException() },
+            onRefresh = { throw KeyRetrievalRequiredException() })
+        assertEquals(0, transactSetSetting(startService(vault), "name", "value").statusCode)
+        assertEquals(1, vault.preferenceRefreshes)
+        assertEquals("password sync, here locked, is not involved", 0, vault.refreshes)
+        assertEquals(mapOf("name" to "value"), vault.preferences)
+    }
+
+    @Test fun resolutionsKeepTheirOwnAccount() {
+        val service = Robolectric.buildService(TestChromePasswordService::class.java).create().get()
+        val other = Account("other@example.com", "com.google")
+        for ((failure, code, extra) in listOf(Triple(PassphraseRequiredException(), 11000, "account"),
+                Triple(AuthTokenUnavailableException(), 11005, LoginActivity.EXTRA_RE_AUTH_ACCOUNT))) {
+            val first = service.statusFor(2, failure, owner)
+            val second = service.statusFor(2, failure, other)
+            assertEquals(code, first.statusCode)
+            assertEquals(code, second.statusCode)
+            fun target(status: Status) = shadowOf(status.resolution).savedIntent.getParcelableExtra(extra, Account::class.java)
+            assertEquals("$failure: another account's resolution leaves this one alone", owner, target(first))
+            assertEquals(other, target(second))
+            assertEquals("the same account reuses its resolution", first.resolution, service.statusFor(2, failure, owner).resolution)
+        }
     }
 
     @Test fun anInvalidFacetIsADeveloperError() {

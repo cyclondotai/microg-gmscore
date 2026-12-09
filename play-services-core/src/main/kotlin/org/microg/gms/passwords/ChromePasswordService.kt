@@ -6,6 +6,7 @@ import android.app.PendingIntent
 import android.content.ContentValues
 import android.content.Intent
 import android.database.sqlite.SQLiteException
+import android.net.Uri
 import android.os.Binder
 import android.os.Bundle
 import android.os.IBinder
@@ -105,21 +106,22 @@ open class ChromePasswordService : BaseService("ChromePasswordService", GmsServi
                 if (code == 9 && account == null) throw LocalAccountNotSupportedException()
                 val vault = openVault(account)
                 // GMS subscribes the caller on every call for an account, which starts syncing that account's passwords.
+                // A new account's vault starts off, so its first call runs the setup: token grant, push and sync work.
                 if (account != null && code != 9 && !vault.enabled) vault.setEnabled(true)
                 when (code) {
                     2 -> values = readPasswords(vault).let { entries ->
                         try { entries.filter { request.options!!.accepts(it.data) }.map { it.chromeBytes.copyOf() } }
                         finally { entries.forEach { it.chromeBytes.fill(0) } }
                     }
-                    3 -> coalescing(vault) { vault.upsert(checkedUpsert(request.entity)) }
-                    4, 10 -> coalescing(vault) { vault.delete(ChromePasswordWire.deleteInput(checkedEntity(request.entity))) }
+                    3 -> coalescing(vault::refresh) { vault.upsert(checkedUpsert(request.entity)) }
+                    4, 10 -> coalescing(vault::refresh) { vault.delete(ChromePasswordWire.deleteInput(checkedEntity(request.entity))) }
                     5 -> setting = readSuppressingTransient({ vault.getPreference(request.preferenceName!!) }) {
                         vault.cachedPreference(request.preferenceName!!)
                     }
                     6 -> {
                         val name = request.preferenceName!!; val value = request.preferenceValue!!
                         if (Proto.field(1, name).size + Proto.field(2, value).size > MAX_ENTITY_BYTES) throw EntityTooLargeException()
-                        coalescing(vault) { vault.setPreference(name, value) }
+                        coalescing(vault::refreshPreferences) { vault.setPreference(name, value) }
                     }
                     7 -> values = affiliatedPasswords(vault, request.facet)
                     8 -> values = passwordsWithUiInfo(vault)
@@ -206,6 +208,7 @@ open class ChromePasswordService : BaseService("ChromePasswordService", GmsServi
 
     private fun passphraseIntent(account: Account): PendingIntent? = PendingIntentCompat.getActivity(this, 0,
         Intent().setClassName(this, "com.google.android.gms.credential.manager.PasswordManagerActivity")
+            .setData(resolutionData("passphrase", account))
             .putExtra("pwm.DataFieldNames.accountName", account.name).putExtra("account", account),
         PendingIntent.FLAG_UPDATE_CURRENT, false)
 
@@ -213,8 +216,13 @@ open class ChromePasswordService : BaseService("ChromePasswordService", GmsServi
         recoveryPendingIntent(account.name, "chromesync", 1, UUID.randomUUID().toString(), offerReset = true)
 
     private fun reauthIntent(account: Account): PendingIntent? = PendingIntentCompat.getActivity(this, 0,
-        Intent(this, LoginActivity::class.java).putExtra(LoginActivity.EXTRA_RE_AUTH_ACCOUNT, account),
+        Intent(this, LoginActivity::class.java).setData(resolutionData("reauth", account))
+            .putExtra(LoginActivity.EXTRA_RE_AUTH_ACCOUNT, account),
         PendingIntent.FLAG_UPDATE_CURRENT, false)
+
+    /** One PendingIntent per account: another account's resolution must not overwrite this one's extras. */
+    private fun resolutionData(kind: String, account: Account): Uri = Uri.Builder().scheme("microg-chromesync").authority(kind)
+        .appendPath(PasswordRepository.hash("${account.type}:${account.name}")).build()
 
     companion object {
         private const val LOG_TAG = "ChromePasswordService"
@@ -326,10 +334,13 @@ open class ChromePasswordService : BaseService("ChromePasswordService", GmsServi
             local()
         }
 
-        /** A change to a password whose last change is still being uploaded waits for that upload once. */
-        internal fun coalescing(vault: PasswordVault, change: () -> Unit) {
+        /**
+         * A change to an item whose last change is still being uploaded waits for that upload once. [upload] drains the
+         * queue the change waits in: passwords for passwords, settings for settings.
+         */
+        internal fun coalescing(upload: () -> SyncReceipt, change: () -> Unit) {
             try { change() } catch (_: PendingMutationException) {
-                try { vault.refresh() } catch (failure: Exception) { if (!isTransient(failure)) throw failure }
+                try { upload() } catch (failure: Exception) { if (!isTransient(failure)) throw failure }
                 change()
             }
         }

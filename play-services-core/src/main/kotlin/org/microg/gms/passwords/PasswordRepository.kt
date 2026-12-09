@@ -53,23 +53,18 @@ class PasswordRepository private constructor(context: Context, val account: Acco
             auth.setPermitted(true)
             authManager(CHROMESYNC_SCOPE).setPermitted(true)
             PasswordDeviceRegistration.requestPushConnection(context)
-            RemoteWorkManager.getInstance(context).enqueueUniquePeriodicWork("password-periodic-$marker", ExistingPeriodicWorkPolicy.KEEP,
-                PeriodicWorkRequestBuilder<PasswordSyncWorker>(1, TimeUnit.HOURS).setInputData(workDataOf("account" to account.name))
-                    .setConstraints(network()).build()).get(30, TimeUnit.SECONDS)
+            syncWork.enqueuePeriodic(context, "password-periodic-$marker", account)
             schedule()
         } else {
-            RemoteWorkManager.getInstance(context).cancelUniqueWork("password-periodic-$marker").get(30, TimeUnit.SECONDS)
-            RemoteWorkManager.getInstance(context).cancelUniqueWork("password-now-$marker").get(30, TimeUnit.SECONDS)
+            syncWork.cancel(context, "password-periodic-$marker")
+            syncWork.cancel(context, "password-now-$marker")
         }
         Unit
     }
 
     fun schedule() {
         if (!enabled) return
-        RemoteWorkManager.getInstance(context).enqueueUniqueWork("password-now-$marker", ExistingWorkPolicy.APPEND_OR_REPLACE,
-            OneTimeWorkRequestBuilder<PasswordSyncWorker>().setInputData(workDataOf("account" to account.name))
-                .setConstraints(network()).setBackoffCriteria(androidx.work.BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build())
-            .get(30, TimeUnit.SECONDS)
+        syncWork.enqueueNow(context, "password-now-$marker", account)
     }
 
     // Capture and consume cached recovery keys under the same account lock as reset.
@@ -196,14 +191,7 @@ class PasswordRepository private constructor(context: Context, val account: Acco
     override fun delete(chromePassword: ByteArray) {
         checkEnabled()
         val tag = PasswordData.decode(Proto.decode(chromePassword).one(1)).tag()
-        val queued = store.locked { session ->
-            val state = session.load()
-            // Deleting a password that is already gone succeeds without a change, as in GMS.
-            if (state.records.none { Proto.decode(it).optionalString(2) == tag } && state.mutations.none { it.tag == tag }) return@locked false
-            localEngine().enqueue(session, MutationKind.DELETE, tag)
-            true
-        }
-        if (queued) schedule()
+        if (queueDeletion(store, tag, { refresh() }) { session -> localEngine().enqueue(session, MutationKind.DELETE, tag) }) schedule()
     }
 
     /** Read only the authenticated server snapshot, not optimistic local edits. */
@@ -315,7 +303,7 @@ class PasswordRepository private constructor(context: Context, val account: Acco
     }
 
     /** Settings never require Nigori keys; they remain usable while password recovery is pending. */
-    fun refreshPreferences(): SyncReceipt {
+    override fun refreshPreferences(): SyncReceipt {
         checkEnabled()
         val registration = registration()
         val api = PasswordApi(authenticatedTransport())
@@ -470,7 +458,7 @@ class PasswordRepository private constructor(context: Context, val account: Acco
     }
     private fun requireMetadata(snapshot: VaultSnapshot): ByteArray {
         snapshot.checkPendingPassphrase()
-        return snapshot.metadata ?: throw VaultLockedException()
+        return snapshot.metadata ?: throw VaultNotSyncedException()
     }
     private fun checkSnapshotParent(metadata: ByteArray) {
         if (expectedVaultParent != null && Proto.decode(metadata).string(1) != expectedVaultParent) throw VaultResetException()
@@ -486,7 +474,50 @@ class PasswordRepository private constructor(context: Context, val account: Acco
         internal fun hash(value: String) = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it.toInt() and 255) }
         private fun network() = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+
+        /** Host tests replace this: RemoteWorkManager binds to its service, which they cannot run. */
+        @Volatile internal var syncWork: PasswordSyncWork = RemoteSyncWork
+
+        private object RemoteSyncWork : PasswordSyncWork {
+            override fun enqueuePeriodic(context: Context, name: String, account: Account) {
+                RemoteWorkManager.getInstance(context).enqueueUniquePeriodicWork(name, ExistingPeriodicWorkPolicy.KEEP,
+                    PeriodicWorkRequestBuilder<PasswordSyncWorker>(1, TimeUnit.HOURS).setInputData(workDataOf("account" to account.name))
+                        .setConstraints(network()).build()).get(30, TimeUnit.SECONDS)
+            }
+            override fun enqueueNow(context: Context, name: String, account: Account) {
+                RemoteWorkManager.getInstance(context).enqueueUniqueWork(name, ExistingWorkPolicy.APPEND_OR_REPLACE,
+                    OneTimeWorkRequestBuilder<PasswordSyncWorker>().setInputData(workDataOf("account" to account.name))
+                        .setConstraints(network()).setBackoffCriteria(androidx.work.BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build())
+                    .get(30, TimeUnit.SECONDS)
+            }
+            override fun cancel(context: Context, name: String) {
+                RemoteWorkManager.getInstance(context).cancelUniqueWork(name).get(30, TimeUnit.SECONDS)
+            }
+        }
+
+        /**
+         * Queues the deletion of [tag] with [enqueue] and says whether it did. Deleting a password that is already gone
+         * succeeds without a change, as in GMS, but only a synced vault knows what is gone: before the first sync [refresh]
+         * runs, and its failure is the deletion's.
+         */
+        internal fun queueDeletion(store: VaultStore, tag: String, refresh: () -> Unit, enqueue: (VaultSession) -> Unit): Boolean {
+            if (store.locked { it.load().metadata == null }) refresh()
+            return store.locked { session ->
+                val state = session.load()
+                if (state.metadata == null) throw VaultNotSyncedException()
+                if (state.records.none { Proto.decode(it).optionalString(2) == tag } && state.mutations.none { it.tag == tag }) return@locked false
+                enqueue(session)
+                true
+            }
+        }
     }
+}
+
+/** The account's background sync work, by unique work name. */
+internal interface PasswordSyncWork {
+    fun enqueuePeriodic(context: Context, name: String, account: Account)
+    fun enqueueNow(context: Context, name: String, account: Account)
+    fun cancel(context: Context, name: String)
 }
 
 class PasswordView(val id: String, val data: PasswordData, val chromeBytes: ByteArray, val brandName: String? = null) {
