@@ -25,15 +25,11 @@ class PasswordAutofillService : AutofillService() {
         val job = requests.launch {
             try {
                 val structure = request.fillContexts.lastOrNull()?.structure ?: throw ProtocolException()
-                if (isAutofillExcludedPackage(structure.activityComponent?.packageName)) {
-                    if (!cancellationSignal.isCanceled) callback.onSuccess(null)
-                    return@launch
-                }
                 val target = PasswordAutofillTarget.parse(this@PasswordAutofillService, structure)
-                if (isAutofillExcludedPackage(target.packageName)) {
-                    if (!cancellationSignal.isCanceled) callback.onSuccess(null)
-                    return@launch
-                }
+                // Never offer to save credentials under Cyclon's own launcher/core/GMS packages, while still letting
+                // eligible fill datasets serve fields that opt into autofill (e.g. Launcher's SecureEntryActivity).
+                val saveExcluded = isAutofillExcludedPackage(structure.activityComponent?.packageName) ||
+                    isAutofillExcludedPackage(target.packageName)
                 // Compatibility mode reconstructs the URL from accessibility text. Only
                 // Chrome's native virtual structure may select a website credential.
                 if (target.isBrowser && (request.flags and FillRequest.FLAG_COMPATIBILITY_MODE_REQUEST) != 0) throw SecurityException()
@@ -72,20 +68,20 @@ class PasswordAutofillService : AutofillService() {
                 }
 
                 val multipleVaults = activeVaults.size > 1
-                // Keyboard chips: one per saved login up to the keyboard's limit, the most relevant first; the rest
-                // (and keyboards without inline support) keep the dropdown row.
+                // Keyboard chips: Android uses inline UI for the whole FillResponse once any dataset carries an inline
+                // presentation and skips datasets without one. Use inline chips only when every login fits and builds
+                // cleanly; otherwise keep menu-only presentations so the scrollable dropdown exposes every login.
                 val inlineRequest = request.inlineSuggestionsRequest
                 val inlineSpecs = inlineRequest?.inlinePresentationSpecs.orEmpty()
                 val inlineLimit = if (inlineSpecs.isEmpty()) 0 else inlineRequest?.maxSuggestionCount ?: 0
-                val attribution = if (inlineLimit > 0) autofillInlineAttribution(this@PasswordAutofillService) else null
                 val ordered = prioritizeAutofillChoices(choices) { (_, _, data) ->
                     AutofillChoiceRank(
                         exactRealm = data.realm == target.realm,
                         recencyMicros = maxOf(data.createdWindowsMicros, data.passwordModifiedWindowsMicros),
                     )
                 }
-                ordered.forEachIndexed { index, (account, entryId, data) ->
-                    val text = formatAutofillFillText(
+                val fillTexts = ordered.map { (account, _, data) ->
+                    formatAutofillFillText(
                         username = data.username,
                         targetLabel = targetLabel,
                         fallbackLabel = fallbackFillLabel,
@@ -93,14 +89,32 @@ class PasswordAutofillService : AutofillService() {
                         onDeviceLabel = onDeviceLabel,
                         multipleVaults = multipleVaults,
                     )
-                    val inline = if (attribution != null && index < inlineLimit) runCatching {
-                        autofillInlinePresentation(this@PasswordAutofillService, inlineSpecs[minOf(index, inlineSpecs.lastIndex)], text, attribution)
-                    }.getOrNull() else null
+                }
+                val inlinePresentations = if (shouldUseAutofillInlineSuggestions(ordered.size, inlineLimit)) {
+                    val attribution = autofillInlineAttribution(this@PasswordAutofillService)
+                    val built = fillTexts.mapIndexed { index, text ->
+                        runCatching {
+                            autofillInlinePresentation(
+                                this@PasswordAutofillService,
+                                inlineSpecs[minOf(index, inlineSpecs.lastIndex)],
+                                text,
+                                attribution,
+                            )
+                        }.getOrNull()
+                    }
+                    if (built.all { it != null }) built else null
+                } else null
+                var addedDatasets = 0
+                ordered.forEachIndexed { index, (account, entryId, data) ->
+                    val text = fillTexts[index]
+                    val auth = runCatching {
+                        tickets.issueAutofill(account, entryId, target.realm, target.caller, false, target.payload(false))
+                    }.getOrNull() ?: return@forEachIndexed
+                    val inline = inlinePresentations?.get(index)
                     val presentations = Presentations.Builder()
                         .setMenuPresentation(autofillMenuPresentation(this@PasswordAutofillService, text))
                         .apply { inline?.let { setInlinePresentation(it) } }
                         .build()
-                    val auth = tickets.issueAutofill(account, entryId, target.realm, target.caller, false, target.payload(false))
                     val dataset = Dataset.Builder(presentations)
                         .setField(target.passwordId, Field.Builder().build())
                         .apply {
@@ -114,9 +128,10 @@ class PasswordAutofillService : AutofillService() {
                         .setAuthentication(auth.intentSender)
                         .build()
                     response.addDataset(dataset)
+                    addedDatasets++
                 }
 
-                val saveDecision = chooseAutofillSaveVault(saveCandidates)
+                val saveDecision = if (saveExcluded) AutofillSaveDecision.None else chooseAutofillSaveVault(saveCandidates)
                 val destination = formatAutofillSaveDestination(
                     decision = saveDecision,
                     googleAccountCount = saveCandidates.count { it.accountName != null },
@@ -143,19 +158,23 @@ class PasswordAutofillService : AutofillService() {
                     if (card != null) builder.setCustomDescription(card)
                     else builder.setDescription(formatAutofillSaveDescription(targetLabel, destination))
                     response.setSaveInfo(builder.build())
-                    // Record the promised direct vault so onSaveRequest never silently saves elsewhere if an existing
-                    // entry for the submitted username lives in a different vault.
-                    if (saveDecision is AutofillSaveDecision.Direct) {
-                        response.setClientState(Bundle().apply {
+                    // Record the promised save mode/vault so onSaveRequest never silently saves elsewhere if vault state
+                    // or save-time matching differs from what the native Save sheet displayed.
+                    when (saveDecision) {
+                        is AutofillSaveDecision.Direct -> response.setClientState(Bundle().apply {
                             putBoolean(AUTOFILL_CLIENT_STATE_PROMISED_DIRECT, true)
                             saveDecision.accountName?.let { putString(AUTOFILL_CLIENT_STATE_PROMISED_ACCOUNT, it) }
                         })
+                        is AutofillSaveDecision.Choose -> response.setClientState(Bundle().apply {
+                            putBoolean(AUTOFILL_CLIENT_STATE_PROMISED_CHOOSE, true)
+                        })
+                        AutofillSaveDecision.None -> Unit
                     }
                     // The sheet's own 60dp provider icon only repeats the card's app icon.
                     if (Build.VERSION.SDK_INT >= 34) response.setShowSaveDialogIcon(false)
                 }
                 if (!cancellationSignal.isCanceled) {
-                    callback.onSuccess(if (choices.isNotEmpty() || canSave) response.build() else null)
+                    callback.onSuccess(if (addedDatasets > 0 || canSave) response.build() else null)
                 }
             } catch (_: Exception) { if (!cancellationSignal.isCanceled) callback.onSuccess(null) }
         }
@@ -180,29 +199,44 @@ class PasswordAutofillService : AutofillService() {
                 val candidates = eligibleAutofillSaveVaults(this@PasswordAutofillService, target.realm, target.username)
                 val clientState = request.clientState
                 val hasPromisedDirect = clientState?.getBoolean(AUTOFILL_CLIENT_STATE_PROMISED_DIRECT, false) == true
+                val hasPromisedChoose = clientState?.getBoolean(AUTOFILL_CLIENT_STATE_PROMISED_CHOOSE, false) == true
                 val promisedAccount = if (hasPromisedDirect) clientState?.getString(AUTOFILL_CLIENT_STATE_PROMISED_ACCOUNT) else null
                 val rawDecision = chooseAutofillSaveVault(candidates)
-                val decision = reconcileAutofillSaveDecision(rawDecision, candidates, hasPromisedDirect, promisedAccount)
+                val decision = reconcileAutofillSaveDecision(
+                    rawDecision,
+                    candidates,
+                    hasPromisedDirect,
+                    promisedAccount,
+                    hasPromisedChoose = hasPromisedChoose,
+                )
+                fun openChooser() {
+                    val intent = PasswordRequestTickets(this@PasswordAutofillService).issueAutofill(
+                        null, null, target.realm, target.caller, true, target.payload(true, forceChoose = true)
+                    )
+                    callback.onSuccess(intent.intentSender)
+                }
                 when (decision) {
                     is AutofillSaveDecision.None -> callback.onFailure(getString(R.string.passwords_saving_disabled))
                     is AutofillSaveDecision.Direct -> {
                         val account = decision.accountName?.let { Account(it, "com.google") }
-                        saveAutofillCredential(
-                            context = this@PasswordAutofillService,
-                            account = account,
-                            realm = target.realm,
-                            username = target.username,
-                            password = target.password,
-                        )
-                        callback.onSuccess()
+                        try {
+                            saveAutofillCredential(
+                                context = this@PasswordAutofillService,
+                                account = account,
+                                realm = target.realm,
+                                username = target.username,
+                                password = target.password,
+                            )
+                            callback.onSuccess()
+                        } catch (blocked: PasswordSaveBlockedException) {
+                            throw blocked
+                        } catch (_: Exception) {
+                            // Direct save failure via callback.onFailure is silent on current Android; fall back to
+                            // the chooser sheet so the owner can see the failure or retry.
+                            openChooser()
+                        }
                     }
-                    is AutofillSaveDecision.Choose -> {
-                        val forceChoose = rawDecision is AutofillSaveDecision.Direct
-                        val intent = PasswordRequestTickets(this@PasswordAutofillService).issueAutofill(
-                            null, null, target.realm, target.caller, true, target.payload(true, forceChoose = forceChoose)
-                        )
-                        callback.onSuccess(intent.intentSender)
-                    }
+                    is AutofillSaveDecision.Choose -> openChooser()
                 }
             } catch (_: PasswordSaveBlockedException) {
                 callback.onFailure(getString(R.string.passwords_saving_disabled))

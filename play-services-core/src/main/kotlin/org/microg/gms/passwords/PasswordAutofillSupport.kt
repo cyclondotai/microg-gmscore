@@ -99,8 +99,8 @@ internal const val AUTOFILL_PREFIX_FILTER_MAX_CHARS = 64
  * username: nested optional groups, one quoted code point each, `(?:a(?:l(?:e(?:x)?)?)?)?`. Null for a blank username
  * (no filter: Android's default hides it on typing, as before).
  */
-internal fun buildUsernamePrefixFilter(username: String): Pattern? {
-    val name = username.trim().lowercase(Locale.ROOT)
+internal fun buildUsernamePrefixFilter(username: String, locale: Locale = Locale.getDefault()): Pattern? {
+    val name = username.trim().lowercase(locale)
     if (name.isEmpty()) return null
     val codePoints = name.codePoints().limit(AUTOFILL_PREFIX_FILTER_MAX_CHARS.toLong()).toArray()
     val regex = StringBuilder()
@@ -108,6 +108,14 @@ internal fun buildUsernamePrefixFilter(username: String): Pattern? {
     repeat(codePoints.size) { regex.append(")?") }
     return Pattern.compile(regex.toString(), Pattern.CASE_INSENSITIVE or Pattern.UNICODE_CASE)
 }
+
+/**
+ * Android uses inline keyboard UI for the whole FillResponse once any dataset carries an inline presentation and
+ * skips datasets that lack one. Only use inline chips when every dataset fits within the keyboard's limit; otherwise
+ * fall back to the scrollable dropdown so later logins remain reachable.
+ */
+internal fun shouldUseAutofillInlineSuggestions(datasetCount: Int, inlineLimit: Int): Boolean =
+    inlineLimit > 0 && datasetCount in 1..inlineLimit
 
 /** How a saved login ranks for this field: logins saved for exactly this app or site first, then the newest. */
 internal data class AutofillChoiceRank(val exactRealm: Boolean, val recencyMicros: Long)
@@ -179,6 +187,7 @@ internal sealed class AutofillSaveDecision {
 }
 
 internal const val AUTOFILL_CLIENT_STATE_PROMISED_DIRECT = "cyclon.promised_save_direct"
+internal const val AUTOFILL_CLIENT_STATE_PROMISED_CHOOSE = "cyclon.promised_save_choose"
 internal const val AUTOFILL_CLIENT_STATE_PROMISED_ACCOUNT = "cyclon.promised_save_account"
 internal const val AUTOFILL_PAYLOAD_FORCE_CHOOSE = "forceChoose"
 
@@ -228,11 +237,13 @@ internal fun reconcileAutofillSaveDecision(
     candidates: List<SaveVaultCandidate>,
     hasPromisedDirect: Boolean,
     promisedAccount: String?,
+    hasPromisedChoose: Boolean = false,
 ): AutofillSaveDecision {
-    if (!hasPromisedDirect) return decision
-    if (decision is AutofillSaveDecision.Direct && decision.accountName != promisedAccount) {
-        val all = orderAutofillVaultAccounts(candidates.map { it.accountName })
-        return if (all.isNotEmpty()) AutofillSaveDecision.Choose(all) else AutofillSaveDecision.None
+    if (decision is AutofillSaveDecision.Direct) {
+        if (hasPromisedChoose || (hasPromisedDirect && decision.accountName != promisedAccount)) {
+            val all = orderAutofillVaultAccounts(candidates.map { it.accountName })
+            return if (all.isNotEmpty()) AutofillSaveDecision.Choose(all) else AutofillSaveDecision.None
+        }
     }
     return decision
 }

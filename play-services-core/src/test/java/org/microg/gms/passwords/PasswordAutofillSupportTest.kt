@@ -324,7 +324,18 @@ class PasswordAutofillSupportTest {
                 promisedAccount = "alice@gmail.com",
             ),
         )
-        // Without a promised direct destination (e.g. sheet already said choose, or no clientState), keep the decision.
+        // Promised "Choose account on next step", but a vault locked leaving only one eligible vault: still ask.
+        assertEquals(
+            AutofillSaveDecision.Choose(listOf(null)),
+            reconcileAutofillSaveDecision(
+                decision = AutofillSaveDecision.Direct(null),
+                candidates = localOnly,
+                hasPromisedDirect = false,
+                promisedAccount = null,
+                hasPromisedChoose = true,
+            ),
+        )
+        // Without a promised direct or choose state (e.g. no clientState), keep the decision.
         assertEquals(
             AutofillSaveDecision.Direct(null),
             reconcileAutofillSaveDecision(
@@ -334,5 +345,22 @@ class PasswordAutofillSupportTest {
                 promisedAccount = "alice@gmail.com",
             ),
         )
+    }
+
+    @Test fun usesInlineSuggestionsOnlyWhenEveryDatasetFitsWithinKeyboardLimit() {
+        assertFalse(shouldUseAutofillInlineSuggestions(datasetCount = 0, inlineLimit = 10))
+        assertFalse(shouldUseAutofillInlineSuggestions(datasetCount = 1, inlineLimit = 0))
+        assertTrue(shouldUseAutofillInlineSuggestions(datasetCount = 1, inlineLimit = 10))
+        assertTrue(shouldUseAutofillInlineSuggestions(datasetCount = 10, inlineLimit = 10))
+        assertFalse(shouldUseAutofillInlineSuggestions(datasetCount = 11, inlineLimit = 10))
+    }
+
+    @Test fun prefixFilterMatchesTurkishDottedCapitalI() {
+        val turkish = java.util.Locale("tr", "TR")
+        val filter = buildUsernamePrefixFilter("İpek", locale = turkish)!!
+        assertTrue(filter.matcher("i".lowercase(turkish)).matches())
+        assertTrue(filter.matcher("ip".lowercase(turkish)).matches())
+        assertTrue(filter.matcher("İp".lowercase(turkish)).matches())
+        assertTrue(filter.matcher("İpek".lowercase(turkish)).matches())
     }
 }
