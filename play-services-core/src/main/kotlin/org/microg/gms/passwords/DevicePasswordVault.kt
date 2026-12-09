@@ -51,6 +51,59 @@ class DevicePasswordVault private constructor(internal val store: AndroidVaultSt
 
     override fun upsert(chromePassword: ByteArray) = upsert(chromePassword, false)
     override fun upsertAutomatic(chromePassword: ByteArray) = upsert(chromePassword, true)
+
+    /** Transactional agent password save inside `store.locked` (CYC-4329). */
+    internal fun saveAgentPassword(
+        realm: String,
+        username: String,
+        password: CharArray,
+        nowMillis: Long,
+        createIfMissing: Boolean,
+        verifyBeforeCommit: () -> Unit,
+    ): AgentPasswordSave.VaultSaveOutcome = store.locked { session ->
+        val state = session.load()
+        if (state.metadata == null && !createIfMissing) {
+            return@locked AgentPasswordSave.VaultSaveOutcome(hadMatch = false, updatedCount = 0, created = false)
+        }
+        initialize(state)
+        val keys = VaultKeys.unlock(state.metadata!!, customKey = state.customKey)
+        try {
+            val decoded = state.records.mapNotNull { raw ->
+                runCatching { PasswordResourceCodec.read(raw, keys) }.getOrNull()
+            }
+            val plan = AgentPasswordSave.planVaultWrites(
+                entries = decoded,
+                realm = realm,
+                username = username,
+                secret = String(password),
+                nowMillis = nowMillis,
+                createIfMissing = createIfMissing,
+            )
+            if (plan.writes.isNotEmpty()) {
+                verifyBeforeCommit()
+                for (entry in plan.writes) {
+                    val tag = entry.tag()
+                    val old = state.records.singleOrNull { Proto.decode(it).string(2) == tag }
+                    val merged = old?.let { PasswordResourceCodec.read(it, keys).mergeFrom(entry) } ?: entry
+                    val entity = PasswordResourceCodec.encrypt(
+                        merged,
+                        keys,
+                        old ?: (Proto.field(1, "local/$tag") + Proto.field(2, tag)),
+                    )
+                    state.records.removeAll { Proto.decode(it).string(2) == tag }
+                    state.records.add(entity)
+                }
+                session.save(state)
+            }
+            AgentPasswordSave.VaultSaveOutcome(
+                hadMatch = plan.hadMatch,
+                updatedCount = plan.updatedCount,
+                created = plan.created,
+            )
+        } finally {
+            keys.destroy()
+        }
+    }
     private fun upsert(chromePassword: ByteArray, automatic: Boolean) = store.locked { session ->
         val wrapper = Proto.decode(chromePassword)
         val data = PasswordData.decode(wrapper.one(1))

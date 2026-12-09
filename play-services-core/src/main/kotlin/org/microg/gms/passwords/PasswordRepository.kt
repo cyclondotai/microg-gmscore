@@ -69,6 +69,12 @@ class PasswordRepository private constructor(context: Context, val account: Acco
         syncWork.enqueueNow(context, "password-now-$marker", account)
     }
 
+    /** Schedules sync off the caller thread after a local commit; periodic sync covers any transient WorkManager failure. */
+    private fun scheduleAsync() {
+        if (!enabled) return
+        Thread({ runCatching { schedule() } }, "password-sync-schedule").apply { isDaemon = true }.start()
+    }
+
     // Capture and consume cached recovery keys under the same account lock as reset.
     // The pending-reset flag alone cannot fence an old in-memory copy after reset is acknowledged.
     override fun refresh(): SyncReceipt = LocalKeyManager.getInstance(context).withRecoveryAuthority(account.name, userId) {
@@ -113,6 +119,83 @@ class PasswordRepository private constructor(context: Context, val account: Acco
                 }
             } finally { keys.destroy() }
         }
+    }
+
+    /** Fast lock-free, local-keys-only check that this synced vault is enabled, initialized, and unlockable (CYC-4329). */
+    internal fun isUnlockedForSave(): Boolean = runCatching {
+        checkEnabled()
+        val (snapshot, _) = store.readCheckedSnapshot()
+        checkEnabled()
+        val metadata = requireMetadata(snapshot)
+        checkSnapshotParent(metadata)
+        val keys = unlockLocalOnly(metadata, snapshot.customKey, snapshot.trustedVaultKeys)
+        try { true } finally { keys.destroy() }
+    }.getOrDefault(false)
+
+    /**
+     * Transactional agent password save inside `store.locked` (CYC-4329): reads and updates all matching non-blocked
+     * entries atomically (tolerating unrelated corrupt records, unblocking a colliding blocked tag on explicit save,
+     * skipping no-op writes when unchanged) and schedules sync asynchronously after commit.
+     */
+    internal fun saveAgentPassword(
+        realm: String,
+        username: String,
+        password: CharArray,
+        nowMillis: Long,
+        createIfMissing: Boolean,
+        verifyBeforeCommit: () -> Unit,
+    ): AgentPasswordSave.VaultSaveOutcome {
+        checkEnabled()
+        val secret = String(password)
+        var committedWrite = false
+        val outcome = store.locked { session ->
+            val state = session.load()
+            val metadata = requireMetadata(state)
+            checkSnapshotParent(metadata)
+            val keys = unlockLocalOnly(metadata, state.customKey, state.trustedVaultKeys)
+            try {
+                val visible = visibleRecords(state)
+                val decoded = visible.values.mapNotNull { raw ->
+                    runCatching { PasswordResourceCodec.read(raw, keys) }.getOrNull()
+                }
+                val plan = AgentPasswordSave.planVaultWrites(
+                    entries = decoded,
+                    realm = realm,
+                    username = username,
+                    secret = secret,
+                    nowMillis = nowMillis,
+                    createIfMissing = createIfMissing,
+                )
+                if (plan.writes.isNotEmpty()) {
+                    verifyBeforeCommit()
+                    checkEnabled()
+                    var pendingState = state
+                    val buffered = object : VaultSession {
+                        override fun load() = pendingState
+                        override fun save(state: VaultState) { pendingState = state }
+                    }
+                    for (entry in plan.writes) {
+                        val tag = entry.tag()
+                        val base = pendingState.records.singleOrNull { Proto.decode(it).string(2) == tag }
+                        val currentVisible = visible[tag]
+                        val merged = currentVisible?.let { PasswordResourceCodec.read(it, keys).mergeFrom(entry) } ?: entry
+                        val desired = PasswordResourceCodec.encrypt(merged, keys, base ?: currentVisible)
+                        localEngine().enqueue(buffered, if (base == null) MutationKind.CREATE else MutationKind.UPDATE, tag, desired)
+                    }
+                    session.save(pendingState)
+                    committedWrite = true
+                }
+                AgentPasswordSave.VaultSaveOutcome(
+                    hadMatch = plan.hadMatch,
+                    updatedCount = plan.updatedCount,
+                    created = plan.created,
+                )
+            } finally {
+                keys.destroy()
+            }
+        }
+        if (committedWrite) scheduleAsync()
+        return outcome
     }
 
     /** Single lock-free snapshot read for candidate matching; skips per-entry branding decodes (CYC-4290). */
@@ -406,6 +489,16 @@ class PasswordRepository private constructor(context: Context, val account: Acco
     private fun checkTrustedVaultDomainAuthority() {
         if (LocalKeyManager.getInstance(context).hasPendingDomainReset(account.name, "chromesync")) throw KeyRetrievalRequiredException()
     }
+    private fun unlockLocalOnly(metadata: ByteArray, customKey: ByteArray?, cachedTrustedKeys: List<ByteArray>): VaultKeys {
+        val type = Proto.decode(Proto.decode(metadata).one(3)).integer(2)
+        if (type == 5L) {
+            checkTrustedVaultDomainAuthority()
+            if (cachedTrustedKeys.isEmpty()) throw VaultLockedException()
+            return VaultKeys.unlock(metadata, trustedVaultKeys = cachedTrustedKeys)
+        }
+        return VaultKeys.unlock(metadata, customKey = customKey)
+    }
+
     private fun unlock(metadata: ByteArray, customKey: ByteArray? = null, cachedTrustedKeys: List<ByteArray> = emptyList()): VaultKeys {
         val type = Proto.decode(Proto.decode(metadata).one(3)).integer(2)
         if (type == 5L) checkTrustedVaultDomainAuthority()
