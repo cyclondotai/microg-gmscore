@@ -182,6 +182,27 @@ class GearheadPhenotypeFlagsTest {
         assertEquals("/system/etc/textclassifier/textclassifier.en.model", deviceFlags.getValue("45461903").string)
         assertEquals(Flag.DATA_TYPE_STRING, deviceFlags.getValue("45429862").dataType)
         assertEquals("/system/etc/textclassifier/lang_id.model", deviceFlags.getValue("45429862").string)
+        // Without the product model file present on disk, 45429861 is omitted so older OS images
+        // preserve GSA's default /data/misc/textclassifier/actions_suggestions.model fallback.
+        assertFalse(deviceFlags.containsKey("45429861"))
+
+        val binderWithModel = PhenotypeServiceImpl(gsaPackage, hasProductActionsModel = { true }).asBinder()
+        var assistantDeviceWithModelSnapshot: Configurations? = null
+        transactSync(binderWithModel, txGetConfigurationSnapshotWithToken) { data ->
+            data.writeStrongInterface(configurationCallback { assistantDeviceWithModelSnapshot = it })
+            data.writeString(gsaAssistantDeviceNamespace)
+            data.writeString("")
+            data.writeString(null)
+        }
+        val deviceFlagsWithModel = requireNotNull(assistantDeviceWithModelSnapshot).field4
+            .flatMap { it.flags.toList() }
+            .associateBy { it.name }
+        assertEquals(Flag.DATA_TYPE_STRING, deviceFlagsWithModel.getValue("45461903").dataType)
+        assertEquals("/system/etc/textclassifier/textclassifier.en.model", deviceFlagsWithModel.getValue("45461903").string)
+        assertEquals(Flag.DATA_TYPE_STRING, deviceFlagsWithModel.getValue("45429862").dataType)
+        assertEquals("/system/etc/textclassifier/lang_id.model", deviceFlagsWithModel.getValue("45429862").string)
+        assertEquals(Flag.DATA_TYPE_STRING, deviceFlagsWithModel.getValue("45429861").dataType)
+        assertEquals("/product/etc/textclassifier/actions_suggestions.en.model", deviceFlagsWithModel.getValue("45429861").string)
 
         val app = RuntimeEnvironment.getApplication()
         val shadowApp = shadowOf(app)
