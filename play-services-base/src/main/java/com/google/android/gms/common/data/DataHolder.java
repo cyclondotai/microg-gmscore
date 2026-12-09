@@ -219,38 +219,55 @@ public class DataHolder extends AutoSafeParcelable implements Closeable {
             CursorWindow current = null;
             for (int rowIndex = 0; rowIndex < builder.rows.size(); rowIndex++) {
                 Map<String, Object> row = builder.rows.get(rowIndex);
-                if (current == null || !current.allocRow()) {
-                    current = new CursorWindow(false);
-                    current.setStartPosition(rowIndex);
-                    current.setNumColumns(builder.columns.length);
-                    windows.add(current);
-                    if (!current.allocRow()) {
-                        windows.remove(current);
-                        return windows.toArray(new CursorWindow[windows.size()]);
+                boolean inFreshWindow = false;
+                while (true) {
+                    if (current == null || !current.allocRow()) {
+                        if (inFreshWindow) {
+                            throw new IllegalStateException("Row " + rowIndex + " does not fit in a CursorWindow");
+                        }
+                        current = new CursorWindow(false);
+                        current.setStartPosition(rowIndex);
+                        current.setNumColumns(builder.columns.length);
+                        windows.add(current);
+                        inFreshWindow = true;
+                        if (!current.allocRow()) {
+                            throw new IllegalStateException("Row " + rowIndex + " does not fit in a CursorWindow");
+                        }
                     }
-                }
-                for (int columnIndex = 0; columnIndex < builder.columns.length; columnIndex++) {
-                    Object val = row.get(builder.columns[columnIndex]);
-                    if (val == null) {
-                        current.putNull(rowIndex, columnIndex);
-                    } else if (val instanceof String) {
-                        current.putString((String) val, rowIndex, columnIndex);
-                    } else if (val instanceof Long) {
-                        current.putLong((Long) val, rowIndex, columnIndex);
-                    } else if (val instanceof Integer) {
-                        current.putLong((Integer) val, rowIndex, columnIndex);
-                    } else if (val instanceof Boolean) {
-                        if ((Boolean) val)
-                            current.putLong(1, rowIndex, columnIndex);
-                    } else if (val instanceof byte[]) {
-                        current.putBlob((byte[]) val, rowIndex, columnIndex);
-                    } else if (val instanceof Double) {
-                        current.putDouble((Double) val, rowIndex, columnIndex);
-                    } else if (val instanceof Float) {
-                        current.putDouble((Float) val, rowIndex, columnIndex);
-                    } else {
-                        throw new IllegalArgumentException("Unsupported object for column " + columnIndex + ": " + val);
+                    boolean ok = true;
+                    for (int columnIndex = 0; columnIndex < builder.columns.length; columnIndex++) {
+                        Object val = row.get(builder.columns[columnIndex]);
+                        if (val == null) {
+                            ok = current.putNull(rowIndex, columnIndex);
+                        } else if (val instanceof String) {
+                            ok = current.putString((String) val, rowIndex, columnIndex);
+                        } else if (val instanceof Long) {
+                            ok = current.putLong((Long) val, rowIndex, columnIndex);
+                        } else if (val instanceof Integer) {
+                            ok = current.putLong((Integer) val, rowIndex, columnIndex);
+                        } else if (val instanceof Boolean) {
+                            ok = current.putLong((Boolean) val ? 1L : 0L, rowIndex, columnIndex);
+                        } else if (val instanceof byte[]) {
+                            ok = current.putBlob((byte[]) val, rowIndex, columnIndex);
+                        } else if (val instanceof Double) {
+                            ok = current.putDouble((Double) val, rowIndex, columnIndex);
+                        } else if (val instanceof Float) {
+                            ok = current.putDouble((Float) val, rowIndex, columnIndex);
+                        } else {
+                            throw new IllegalArgumentException("Unsupported object for column " + columnIndex + ": " + val);
+                        }
+                        if (!ok) {
+                            break;
+                        }
                     }
+                    if (ok) {
+                        break;
+                    }
+                    current.freeLastRow();
+                    if (inFreshWindow) {
+                        throw new IllegalStateException("Row " + rowIndex + " does not fit in a CursorWindow");
+                    }
+                    current = null;
                 }
             }
         } catch (RuntimeException e) {

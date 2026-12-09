@@ -21,7 +21,7 @@ object AuthManager {
 
         val deviceCheckInConsistencyToken = CheckinServiceClient.getConsistencyToken(context)
         val gsfId = GServices.getString(context.contentResolver, "android_id", "0")!!.toBigInteger().toString(16)
-        if (Log.isLoggable(TAG, Log.DEBUG)) Log.d(TAG, "gsfId: $gsfId, deviceDataVersionInfo: $deviceCheckInConsistencyToken")
+        if (Log.isLoggable(TAG, Log.DEBUG)) Log.d(TAG, "gsfId: $gsfId, hasConsistencyToken: ${!deviceCheckInConsistencyToken.isNullOrEmpty()}")
         val accountManager: AccountManager = AccountManager.get(context)
         val future = accountManager.getAuthToken(account, TOKEN_TYPE, false, null, null)
         val bundle = future.getResult(15, TimeUnit.SECONDS)

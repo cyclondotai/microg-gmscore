@@ -154,6 +154,12 @@
         android:protectionLevel="signature" />
     <uses-permission android:name="com.google.android.gms.permission.PHENOTYPE_UPDATE_BROADCAST" />
 
+    <!-- Apps register their TrustedTime receiver with this permission as the sender's; only microG holds it. -->
+    <permission
+        android:name="com.google.android.gms.time.permission.SEND_TRUSTED_TIME_SIGNAL"
+        android:protectionLevel="signature"/>
+    <uses-permission android:name="com.google.android.gms.time.permission.SEND_TRUSTED_TIME_SIGNAL" />
+
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Explicit owner opt-in Wi-Fi sync requires the matching privileged image allowlist. -->
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
@@ -168,6 +174,11 @@
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <!-- Constellation phone number verification (CYC-4248): the SIM's own numbers, and the MO / MT SMS challenges.
+         MT challenges also arrive without RECEIVE_SMS through an app-specific SMS token; MO needs SEND_SMS. -->
+    <uses-permission android:name="android.permission.READ_PHONE_NUMBERS" />
+    <uses-permission android:name="android.permission.SEND_SMS" />
+    <uses-permission android:name="android.permission.RECEIVE_SMS" />
 
     <uses-permission android:name="android.permission.AUTHENTICATE_ACCOUNTS" />
     <uses-permission android:name="android.permission.GET_ACCOUNTS" />
@@ -219,6 +230,9 @@
     <uses-permission android:name="android.permission.CAMERA"/>
     <uses-feature
         android:name="android.hardware.camera"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.telephony"
         android:required="false" />
 
     <uses-sdk tools:overrideLibrary="coil.svg, coil.compose.singleton, coil.compose.base,
@@ -436,6 +450,86 @@
             </intent-filter>
         </service>
 
+        <!-- Service Entitlement service 359: GSMA TS.43 temporary tokens (EAP-AKA) for Google Messages' RCS provisioning.
+             SIM authentication needs READ_PRIVILEGED_PHONE_STATE from the image's privapp allowlist (CYC-3310). -->
+        <service
+            android:name="org.microg.gms.serviceentitlement.ServiceEntitlementService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.gms.serviceentitlement.service.ServiceEntitlementChimeraService.START" />
+            </intent-filter>
+        </service>
+
+        <!-- Constellation service 155: Play services' own Instance ID tokens (Google Messages needs one before RCS
+             provisioning, CYC-3310), SIM verification capabilities and reads of verified phone numbers. -->
+        <service
+            android:name="org.microg.gms.constellation.ConstellationService"
+            android:exported="true"
+            android:process=":persistent">
+            <intent-filter>
+                <action android:name="com.google.android.gms.constellation.service.START" />
+            </intent-filter>
+        </service>
+
+        <!-- Asterism service 199: consents of apps that use verified phone numbers (Google Messages). -->
+        <service
+            android:name="org.microg.gms.constellation.AsterismService"
+            android:exported="true"
+            android:process=":persistent">
+            <intent-filter>
+                <action android:name="com.google.android.gms.asterism.service.START" />
+            </intent-filter>
+        </service>
+
+        <!-- TrustedTime service 326: an SNTP time signal anchored to elapsed realtime (Google Messages' MLS keys). -->
+        <service
+            android:name="org.microg.gms.time.TrustedTimeService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.gms.time.trustedtime.service.START" />
+            </intent-filter>
+        </service>
+
+        <!-- ContactKeys service 382: end-to-end encryption keys and their verification states (Key Verifier). -->
+        <service
+            android:name="org.microg.gms.contactkeys.ContactKeyService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.gms.contactkeys.service.ContactKeyApiService.START" />
+            </intent-filter>
+        </service>
+
+        <!-- Key verification screens of service 382, opened only through the PendingIntents it hands out. Main process,
+             like the service, so apps' key listeners hear about verifications; a task of their own (the intents clear
+             their task), so microG's other screens stay. -->
+        <activity
+            android:name="org.microg.gms.contactkeys.ShowQrCodeActivity"
+            android:exported="false"
+            android:taskAffinity="org.microg.gms.contactkeys"
+            android:theme="@style/Theme.Cyclon" />
+        <activity
+            android:name="org.microg.gms.contactkeys.ScanQrCodeActivity"
+            android:exported="false"
+            android:taskAffinity="org.microg.gms.contactkeys"
+            android:theme="@style/Theme.Cyclon" />
+        <activity
+            android:name="org.microg.gms.contactkeys.KeyVerifierOnboardingActivity"
+            android:exported="false"
+            android:taskAffinity="org.microg.gms.contactkeys"
+            android:theme="@style/Theme.Cyclon" />
+
+        <!-- Instance ID messages for Play services' own registration (google.com/iid CMD=RST/RST_FULL/SYNC,
+             gcm.googleapis.com/refresh): reset or drop the tokens Constellation hands to Google Messages. McsService
+             delivers them to this package's c2dm receivers; same process as ConstellationService. -->
+        <receiver
+            android:name="org.microg.gms.constellation.ConstellationIidEventReceiver"
+            android:exported="false"
+            android:process=":persistent">
+            <intent-filter>
+                <action android:name="com.google.android.c2dm.intent.RECEIVE" />
+            </intent-filter>
+        </receiver>
+
         <!-- Cyclon: read-only push state for holders of READ_PUSH_STATE; call() enforces it, in McsService's process. -->
         <provider
             android:name="org.microg.gms.cyclon.PushStateProvider"
@@ -499,7 +593,8 @@
         </receiver>
 
         <receiver
-            android:name="org.microg.gms.common.PersistentTrustedReceiver">
+            android:name="org.microg.gms.common.PersistentTrustedReceiver"
+            android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.PACKAGE_DATA_CLEARED" />
                 <action android:name="android.intent.action.PACKAGE_FULLY_REMOVED" />
@@ -1775,7 +1870,6 @@
                 <action android:name="com.google.android.gms.ads.service.HTTP" />
                 <action android:name="com.google.android.gms.appstate.service.START" />
                 <action android:name="com.google.android.gms.appusage.service.START" />
-                <action android:name="com.google.android.gms.asterism.service.START" />
                 <action android:name="com.google.android.gms.audiomodem.service.AudioModemService.START" />
                 <action android:name="com.google.android.gms.auth.account.authapi.START" />
                 <action android:name="com.google.android.gms.auth.account.authenticator.auto.service.START" />
@@ -1801,7 +1895,6 @@
                 <action android:name="com.google.android.gms.chromesync.service.START" />
                 <action android:name="com.google.android.gms.common.download.START" />
                 <action android:name="com.google.android.gms.config.START" />
-                <action android:name="com.google.android.gms.constellation.service.START" />
                 <action android:name="com.google.android.gms.deviceconnection.service.START" />
                 <action android:name="com.google.android.gms.enterprise.loader.service.START" />
                 <action android:name="com.google.android.gms.facs.internal.service.START" />

@@ -38,7 +38,7 @@ class CalendarTransferTest {
         assertFalse(prefs.hasSavedChoice)
         assertEquals("consent_required", call().getString("result"))
         assertFalse(prefs.enabled)
-        assertFalse(prefs.twoWay)
+        assertFalse(prefs.twoWayChosen) // a transfer saves no write choice; two-way is only the default
         assertFalse(prefs.hasSavedChoice)
     }
     @Test fun transferNeverOverridesSavedOffOrWriteChoice() {

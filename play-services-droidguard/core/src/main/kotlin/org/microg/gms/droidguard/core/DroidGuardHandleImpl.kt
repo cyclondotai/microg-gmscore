@@ -75,6 +75,7 @@ class DroidGuardHandleImpl(private val context: Context, private val packageName
                     }
                 }
             } catch (e: Exception) {
+                Log.w(TAG, "Error preparing the init reply for $flow", e)
                 this.handleProxy = null
                 handleInitError = e
             }
@@ -90,6 +91,7 @@ class DroidGuardHandleImpl(private val context: Context, private val packageName
         return try {
             handleProxy.handle::class.java.getDeclaredMethod("ss", Map::class.java).invoke(handleProxy.handle, map) as ByteArray
         } catch (e: Exception) {
+            Log.w(TAG, "Snapshot failed for $flow", e)
             try {
                 throw BytesException(handleProxy.extra, e)
             } catch (e2: Exception) {

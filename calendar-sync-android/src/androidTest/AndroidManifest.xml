@@ -1,7 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
     <application>
+        <!-- Avoid authority collision with the installed com.google.android.gms when running on a real Cyclon device. -->
+        <provider android:name="org.microg.gms.calendar.CalendarTransferProvider"
+            android:authorities="org.microg.gms.migration.calendar"
+            tools:node="remove" />
         <service android:name="org.microg.gms.calendar.FixtureAuthenticatorService" android:exported="true"
             android:permission="android.permission.BIND_ACCOUNT_AUTHENTICATOR">
             <intent-filter><action android:name="android.accounts.AccountAuthenticator" /></intent-filter>

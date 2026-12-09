@@ -480,6 +480,8 @@ public class LoginActivity extends AssistantActivity {
                     @Override
                     public void onResponse(AuthResponse response) {
                         authManager.storeResponse(response);
+                        // An account added with only its token has no services list yet: Google Calendar asks for one (CYC-2073).
+                        org.microg.gms.auth.loginservice.AccountAuthenticator.backfillServices(accountManager, account, response.services);
                         String accountId = PeopleManager.loadUserInfo(LoginActivity.this, account);
                         if (!TextUtils.isEmpty(accountId))
                             accountManager.setUserData(account, "GoogleUserId", accountId);
