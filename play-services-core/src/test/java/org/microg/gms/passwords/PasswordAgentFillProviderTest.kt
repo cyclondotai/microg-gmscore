@@ -321,4 +321,54 @@ class PasswordAgentFillProviderTest {
         assertFalse(nonCoreExtras.containsKey("password"))
     }
 
+    @Test fun saveRejectsCategoryAppBrowserWithoutOriginAndDoesNotCrashOnOrdinaryAppBrowserCheck() {
+        val cert = MessageDigest.getInstance("SHA-256").digest(signature.toByteArray())
+        val browserPkg = "org.mozilla.firefox"
+        val browserUid = 10446
+        shadowOf(context.packageManager).installPackage(PackageInfo().apply {
+            packageName = browserPkg
+            applicationInfo = ApplicationInfo().apply { packageName = browserPkg; uid = browserUid }
+            signingInfo = SigningInfo().also { shadowOf(it).setSignatures(arrayOf(signature)) }
+        })
+        val browserActivity = android.content.pm.ResolveInfo().apply {
+            activityInfo = android.content.pm.ActivityInfo().apply {
+                packageName = browserPkg
+                name = "$browserPkg.App"
+            }
+        }
+        val browserQuery = Intent(Intent.ACTION_MAIN)
+            .addCategory(Intent.CATEGORY_APP_BROWSER)
+            .setPackage(browserPkg)
+        shadowOf(context.packageManager).addResolveInfoForIntent(browserQuery, browserActivity)
+
+        val browserSecret = "ff-secret".toCharArray()
+        val browserExtras = Bundle().apply {
+            putString("package", browserPkg)
+            putInt("uid", browserUid)
+            putByteArray("certificate", cert)
+            putString("username", "alice@example.com")
+            putCharArray("password", browserSecret)
+        }
+        assertThrows(SecurityException::class.java) { provider.call("save", null, browserExtras) }
+        assertTrue(browserSecret.all { it == '\u0000' })
+        assertFalse(browserExtras.containsKey("password"))
+
+        // An ordinary non-browser app passes the browser check cleanly (no IllegalArgumentException from selector Intent).
+        val appSecret = "app-secret".toCharArray()
+        val appExtras = Bundle().apply {
+            putString("package", target)
+            putInt("uid", targetUid)
+            putByteArray("certificate", cert)
+            putString("username", "alice@example.com")
+            putCharArray("password", appSecret)
+        }
+        val outcome = runCatching { provider.call("save", null, appExtras) }
+        assertTrue(appSecret.all { it == '\u0000' })
+        assertFalse(appExtras.containsKey("password"))
+        assertFalse(
+            "ordinary app save must not fail with IllegalArgumentException from browser intent check",
+            outcome.exceptionOrNull() is IllegalArgumentException,
+        )
+    }
+
 }

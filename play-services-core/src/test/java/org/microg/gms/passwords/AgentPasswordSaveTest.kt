@@ -212,4 +212,35 @@ class AgentPasswordSaveTest {
             AgentPasswordSave.save(appRealm, "u", emptyPw, null, emptyList(), device.target(appRealm, "u", emptyPw))
         }
     }
+
+    @Test fun propagatesDeviceVaultSyncFailureAfterGoogleSave() {
+        val synced = FakeVault(
+            "owner@gmail.com",
+            listOf(PasswordData.create(appRealm, appRealm, "alice", "old-pw", 1_000L)),
+        )
+        val brokenDevice = AgentPasswordSave.VaultTarget(null) { throw IllegalStateException("device vault locked") }
+        val pw = "new-pw".toCharArray()
+        assertThrows(IllegalStateException::class.java) {
+            AgentPasswordSave.save(
+                realm = appRealm,
+                username = "alice",
+                password = pw,
+                preferredAccount = null,
+                syncedVaults = listOf(synced.target(appRealm, "alice", pw)),
+                deviceVault = brokenDevice,
+            )
+        }
+
+        val freshSynced = FakeVault("owner@gmail.com")
+        assertThrows(IllegalStateException::class.java) {
+            AgentPasswordSave.save(
+                realm = appRealm,
+                username = "bob",
+                password = pw,
+                preferredAccount = null,
+                syncedVaults = listOf(freshSynced.target(appRealm, "bob", pw)),
+                deviceVault = brokenDevice,
+            )
+        }
+    }
 }

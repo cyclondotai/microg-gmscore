@@ -166,7 +166,8 @@ internal class AgentSignInBroker(private val context: Context) {
 
     private fun isBrowserPackage(packageName: String): Boolean {
         if (packageName in AgentPasswordSave.BROWSER_PACKAGES) return true
-        val browserIntent = Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_BROWSER)
+        val browserIntent = Intent(Intent.ACTION_MAIN)
+            .addCategory(Intent.CATEGORY_APP_BROWSER)
             .setPackage(packageName)
         return runCatching {
             context.packageManager.queryIntentActivities(browserIntent, PackageManager.MATCH_ALL).isNotEmpty()

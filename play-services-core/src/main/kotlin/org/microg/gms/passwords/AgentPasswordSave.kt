@@ -110,7 +110,8 @@ internal object AgentPasswordSave {
         }
         if (updatedSyncedAccounts.isNotEmpty()) {
             // Keep any stale on-device copy in sync so candidates() never offers an outdated local password first.
-            val deviceSync = runCatching { deviceVault.save(false) }.getOrNull()
+            // Propagate device-vault failures instead of silently leaving a stale higher-priority local entry behind.
+            val deviceSync = deviceVault.save(false)
             val primaryAccount = preferredAccount?.let { pref ->
                 updatedSyncedAccounts.firstOrNull { it.equals(pref, ignoreCase = true) }
             } ?: updatedSyncedAccounts.first()
@@ -118,7 +119,7 @@ internal object AgentPasswordSave {
                 destination = "google",
                 account = primaryAccount,
                 updatedExisting = true,
-                updatedCount = totalUpdated + (deviceSync?.updatedCount ?: 0),
+                updatedCount = totalUpdated + deviceSync.updatedCount,
             )
         }
 
@@ -133,12 +134,12 @@ internal object AgentPasswordSave {
         for (candidate in orderedSynced) {
             val outcome = runCatching { candidate.save(true) }.getOrNull() ?: continue
             if (outcome.created || outcome.hadMatch) {
-                val deviceSync = runCatching { deviceVault.save(false) }.getOrNull()
+                val deviceSync = deviceVault.save(false)
                 return SaveResult(
                     destination = "google",
                     account = candidate.accountName,
-                    updatedExisting = outcome.hadMatch || (deviceSync?.hadMatch == true),
-                    updatedCount = outcome.updatedCount + (deviceSync?.updatedCount ?: 0),
+                    updatedExisting = outcome.hadMatch || deviceSync.hadMatch,
+                    updatedCount = outcome.updatedCount + deviceSync.updatedCount,
                 )
             }
         }

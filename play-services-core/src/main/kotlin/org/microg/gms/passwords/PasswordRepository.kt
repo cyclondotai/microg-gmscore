@@ -493,8 +493,33 @@ class PasswordRepository private constructor(context: Context, val account: Acco
         val type = Proto.decode(Proto.decode(metadata).one(3)).integer(2)
         if (type == 5L) {
             checkTrustedVaultDomainAuthority()
-            if (cachedTrustedKeys.isEmpty()) throw VaultLockedException()
-            return VaultKeys.unlock(metadata, trustedVaultKeys = cachedTrustedKeys)
+            val localKeys = runCatching {
+                LocalKeyManager.getInstance(context).getKeysForDomain(
+                    account.name,
+                    "chromesync",
+                    validateLegacyKeys = { candidates ->
+                        val raw = candidates.mapNotNull { it.keyMaterial?.toByteArray() }
+                        try { runCatching { VaultKeys.unlock(metadata, trustedVaultKeys = raw).destroy() }.isSuccess }
+                        finally { raw.forEach { it.fill(0) } }
+                    },
+                ).mapNotNull { it.keyMaterial?.toByteArray() }
+            }.getOrDefault(emptyList())
+            val combined = ArrayList<ByteArray>(cachedTrustedKeys.size + localKeys.size)
+            cachedTrustedKeys.forEach { combined.add(it.copyOf()) }
+            combined.addAll(localKeys)
+            val keys = try {
+                if (combined.isEmpty()) throw VaultLockedException()
+                VaultKeys.unlock(metadata, trustedVaultKeys = combined)
+            } finally {
+                combined.forEach { it.fill(0) }
+            }
+            return try {
+                checkTrustedVaultDomainAuthority()
+                keys
+            } catch (failure: Exception) {
+                keys.destroy()
+                throw failure
+            }
         }
         return VaultKeys.unlock(metadata, customKey = customKey)
     }
