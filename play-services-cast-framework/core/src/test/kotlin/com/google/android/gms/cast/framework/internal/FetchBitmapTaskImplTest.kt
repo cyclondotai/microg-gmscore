@@ -37,10 +37,8 @@ private class HttpServer(private vararg val responses: Response) : AutoCloseable
     private val socket = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
     val requests: MutableList<String> = Collections.synchronizedList(mutableListOf())
 
-    init {
-        thread(isDaemon = true) {
-            while (true) runCatching { socket.accept() }.onSuccess { client -> runCatching { client.use(::answer) } }.onFailure { return@thread }
-        }
+    private val acceptThread = thread(isDaemon = true) {
+        while (true) runCatching { socket.accept() }.onSuccess { client -> runCatching { client.use(::answer) } }.onFailure { return@thread }
     }
 
     private fun answer(client: Socket) {
@@ -57,7 +55,10 @@ private class HttpServer(private vararg val responses: Response) : AutoCloseable
 
     fun uri(path: String): Uri = Uri.parse("http://127.0.0.1:${socket.localPort}$path")
 
-    override fun close() = socket.close()
+    override fun close() {
+        socket.close()
+        acceptThread.join(1000)
+    }
 }
 
 @Suppress("DEPRECATION")
@@ -237,7 +238,8 @@ class FetchBitmapTaskImplTest {
 
     @Test
     fun noServer() {
-        val uri = server(ok(png(10, 10))).also { it.close() }.uri("/")
+        val port = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+        val uri = Uri.parse("http://127.0.0.1:$port/")
         assertNull(fetchTask(maxRetries = 1).doFetch(uri))
     }
 
