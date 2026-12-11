@@ -1,0 +1,5 @@
+# The sources libcyclon_openscreen.so is built from. CMakeLists.txt refuses any other commit.
+OPENSCREEN_URL=https://chromium.googlesource.com/openscreen
+OPENSCREEN_COMMIT=dd57df508f463f65df35ee297564707969e1e789
+BORINGSSL_URL=https://boringssl.googlesource.com/boringssl
+BORINGSSL_COMMIT=26e8a8acb91a0cfbd2f95bf7245e2eb87d533a2f

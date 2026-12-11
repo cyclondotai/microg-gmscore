@@ -1,0 +1,123 @@
+/*
+ * SPDX-FileCopyrightText: 2026 microG Project Team
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+apply plugin: 'com.android.library'
+apply plugin: 'kotlin-android'
+apply plugin: 'maven-publish'
+apply plugin: 'signing'
+
+// The system's library com.android.media.remotedisplay is not in the SDK. Never packaged.
+def compileRemoteDisplayStubs = tasks.register('compileRemoteDisplayStubs', JavaCompile) {
+    source 'src/remotedisplay-stubs/java'
+    classpath = files(androidComponents.sdkComponents.bootClasspath)
+    destinationDirectory = layout.buildDirectory.dir('remotedisplay-stubs/classes')
+    sourceCompatibility = 1.8
+    targetCompatibility = 1.8
+    options.compilerArgs << '-Xlint:-options'
+}
+def remoteDisplayStubs = tasks.register('remoteDisplayStubs', Jar) {
+    from compileRemoteDisplayStubs
+    archiveFileName = 'remotedisplay-stubs.jar'
+    destinationDirectory = layout.buildDirectory.dir('remotedisplay-stubs')
+}
+
+// libcyclon_openscreen.so is built from the Open Screen sources that src/main/cpp/openscreen.pin names. They are fetched,
+// unless -Pcyclon.openscreenDir or the environment variable OPENSCREEN_DIR has a checkout of them.
+def openscreenCheckout = providers.gradleProperty('cyclon.openscreenDir').orElse(providers.environmentVariable('OPENSCREEN_DIR'))
+def openscreenDir = openscreenCheckout.getOrElse(layout.buildDirectory.dir('openscreen').get().asFile.path)
+def fetchOpenScreen = tasks.register('fetchOpenScreen', Exec) {
+    onlyIf { !openscreenCheckout.present }
+    commandLine file('src/main/cpp/fetch-openscreen.sh'), openscreenDir
+}
+tasks.configureEach { if (name.startsWith('configureCMake')) dependsOn fetchOpenScreen }
+
+dependencies {
+    implementation project(':play-services-cast')
+    implementation project(':play-services-base-core')
+
+    compileOnly files(remoteDisplayStubs)
+
+    implementation "androidx.annotation:annotation:$annotationVersion"
+    implementation "androidx.core:core:$coreVersion"
+    implementation "androidx.mediarouter:mediarouter:$mediarouterVersion"
+
+    implementation "org.jetbrains.kotlin:kotlin-stdlib-jdk7:$kotlinVersion"
+    implementation "org.jetbrains.kotlinx:kotlinx-coroutines-core:$coroutineVersion"
+    implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:$coroutineVersion"
+
+    testImplementation files(remoteDisplayStubs)
+    testImplementation "junit:junit:4.13.2"
+    testImplementation "org.robolectric:robolectric:4.16.1"
+    testImplementation "org.jetbrains.kotlinx:kotlinx-coroutines-test:$coroutineVersion"
+}
+
+android {
+    namespace "org.microg.gms.cast.mirroring"
+
+    compileSdkVersion androidCompileSdk
+    buildToolsVersion "$androidBuildVersionTools"
+    ndkVersion "30.0.16248370"
+
+    defaultConfig {
+        versionName version
+        // For capturing the screen from a foreground service. play-services-core needs more.
+        minSdkVersion 29
+        targetSdkVersion androidTargetSdk
+
+        externalNativeBuild {
+            cmake {
+                arguments "-DOPENSCREEN_DIR=$openscreenDir"
+                targets 'cyclon_openscreen'
+            }
+        }
+        ndk {
+            abiFilters 'arm64-v8a', 'x86_64'
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path 'src/main/cpp/CMakeLists.txt'
+            version '3.22.1'
+        }
+    }
+
+    buildFeatures {
+        aidl = true
+    }
+
+    sourceSets {
+        main.java.srcDirs += 'src/main/kotlin'
+        test.java.srcDirs += 'src/test/kotlin'
+    }
+
+    lintOptions {
+        disable 'MissingTranslation'
+    }
+
+    compileOptions {
+        sourceCompatibility = 1.8
+        targetCompatibility = 1.8
+    }
+
+    kotlinOptions {
+        jvmTarget = 1.8
+    }
+
+    testOptions {
+        // For MediaRouter.
+        unitTests.includeAndroidResources = true
+        unitTests.all {
+            // For the tests that need the native library.
+            def libraryDir = System.getenv('CAST_LOOPBACK_LIBRARY_DIR')
+            if (libraryDir) systemProperty 'java.library.path', libraryDir
+            maxHeapSize = '2g'
+        }
+    }
+}
+
+apply from: '../gradle/publish-android.gradle'
+
+description = 'microG service implementation for mirroring the screen to Cast devices'
