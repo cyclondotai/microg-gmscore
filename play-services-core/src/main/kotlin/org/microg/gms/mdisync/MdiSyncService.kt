@@ -30,15 +30,19 @@ import org.microg.gms.common.GmsService
 import org.microg.gms.common.PackageUtils
 import org.microg.gms.mobstore.MobStoreUriResolver
 import java.io.IOException
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionException
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executor
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 private const val TAG = "MdiSyncService"
 
-// Matches stock GMS 26.11.36 MdiSync features (dcgb.java).
+// Only advertise the implemented profile backend (do not advertise unimplemented mdisync_gis_backend).
 internal val MDI_SYNC_FEATURES: Array<Feature>
     get() = arrayOf(
-        Feature("mdisync_gis_backend", 1L),
         Feature("mdisync_profile_backend", 1L)
     )
 
@@ -88,8 +92,15 @@ internal class MdiSyncServiceImpl(
     private val account: Account?,
     private val callerUid: Int,
     private val executor: Executor = defaultExecutor,
-    private val syncHandler: (Context, Account, Long) -> ByteArray = { ctx, acct, ts ->
-        MdiProfileSyncManager.syncAccount(ctx, acct, nowMillis = ts).encode()
+    private val syncHandler: ((Context, Account, Long) -> ByteArray)? = null,
+    private val syncFutureHandler: (Context, Account, Long, Executor) -> CompletableFuture<ByteArray> = { ctx, acct, minFreshnessMillis, exec ->
+        MdiProfileSyncManager.syncAccountFuture(
+            context = ctx,
+            account = acct,
+            executor = exec,
+            nowMillis = System.currentTimeMillis(),
+            minFreshnessMillis = minFreshnessMillis
+        ).thenApply { it.encode() }
     }
 ) : IMdiSyncService.Stub() {
 
@@ -136,21 +147,30 @@ internal class MdiSyncServiceImpl(
             )
             return
         }
-        val syncTimeMillis = if (request.syncTimeMillis > 0L) request.syncTimeMillis else System.currentTimeMillis()
-        executor.execute {
-            try {
-                val responseBytes = syncHandler(context, targetAccount, syncTimeMillis)
+        val minFreshnessMillis = request.syncTimeMillis.coerceAtLeast(0L)
+        val customSync = syncHandler
+        if (customSync != null) {
+            executor.execute {
+                try {
+                    val responseBytes = customSync(context, targetAccount, minFreshnessMillis)
+                    deliver(callbacks, Status.SUCCESS, SyncResult(responseBytes), replyMeta)
+                } catch (t: Throwable) {
+                    deliverFailure(callbacks, op, t, replyMeta)
+                }
+            }
+            return
+        }
+        val future = try {
+            syncFutureHandler(context, targetAccount, minFreshnessMillis, executor)
+        } catch (t: Throwable) {
+            deliverFailure(callbacks, op, t, replyMeta)
+            return
+        }
+        future.whenComplete { responseBytes, throwable ->
+            if (throwable == null && responseBytes != null) {
                 deliver(callbacks, Status.SUCCESS, SyncResult(responseBytes), replyMeta)
-            } catch (e: MdiSyncException) {
-                deliver(callbacks, Status(e.statusCode, e.message), null, replyMeta)
-            } catch (e: InterruptedException) {
-                Thread.currentThread().interrupt()
-                deliver(callbacks, Status(CommonStatusCodes.INTERRUPTED, "Sync was interrupted!"), null, replyMeta)
-            } catch (e: IOException) {
-                deliver(callbacks, Status(CommonStatusCodes.NETWORK_ERROR, "Sync failed with a network error!"), null, replyMeta)
-            } catch (e: Exception) {
-                Log.w(TAG, "MdiSync op=$op failed for $packageName", e)
-                deliver(callbacks, Status(CommonStatusCodes.INTERNAL_ERROR, "Sync failed with an internal error!"), null, replyMeta)
+            } else {
+                deliverFailure(callbacks, op, unwrapFailure(throwable), replyMeta)
             }
         }
     }
@@ -164,12 +184,45 @@ internal class MdiSyncServiceImpl(
         sync(callbacks, request?.syncRequest, callerInfo, apiMetadata)
     }
 
+    private fun unwrapFailure(t: Throwable?): Throwable {
+        var cur = t ?: IllegalStateException("Null sync result")
+        while ((cur is CompletionException || cur is ExecutionException) && cur.cause != null) {
+            cur = cur.cause!!
+        }
+        return cur
+    }
+
+    private fun deliverFailure(
+        callbacks: IMdiSyncCallbacks,
+        op: Int,
+        t: Throwable,
+        replyMeta: ApiMetadata
+    ) {
+        when (t) {
+            is MdiSyncException -> deliver(callbacks, Status(t.statusCode, t.message), null, replyMeta)
+            is InterruptedException -> {
+                Thread.currentThread().interrupt()
+                deliver(callbacks, Status(CommonStatusCodes.INTERRUPTED, "Sync was interrupted!"), null, replyMeta)
+            }
+            is IOException -> deliver(callbacks, Status(CommonStatusCodes.NETWORK_ERROR, "Sync failed with a network error!"), null, replyMeta)
+            is OutOfMemoryError -> {
+                Log.w(TAG, "MdiSync op=$op hit OOM for $packageName", t)
+                deliver(callbacks, Status(CommonStatusCodes.INTERNAL_ERROR, "Sync failed with an internal error!"), null, replyMeta)
+            }
+            else -> {
+                Log.w(TAG, "MdiSync op=$op failed for $packageName", t)
+                deliver(callbacks, Status(CommonStatusCodes.INTERNAL_ERROR, "Sync failed with an internal error!"), null, replyMeta)
+            }
+        }
+    }
+
     private fun deliver(
         callbacks: IMdiSyncCallbacks,
         status: Status,
         result: SyncResult?,
         apiMetadata: ApiMetadata
     ) {
+        Log.d(TAG, "onSyncComplete for $packageName status=${status.statusCode} bytes=${result?.data?.size ?: 0}")
         try {
             callbacks.onSyncComplete(status, result, apiMetadata)
         } catch (e: RemoteException) {
@@ -178,8 +231,16 @@ internal class MdiSyncServiceImpl(
     }
 
     companion object {
-        private val defaultExecutor: Executor = Executors.newFixedThreadPool(2) { r ->
+        private val defaultExecutor: Executor = ThreadPoolExecutor(
+            4,
+            4,
+            30L,
+            TimeUnit.SECONDS,
+            LinkedBlockingQueue()
+        ) { r ->
             Thread(r, "microg-mdisync-worker").apply { isDaemon = true }
+        }.apply {
+            allowCoreThreadTimeOut(true)
         }
     }
 }

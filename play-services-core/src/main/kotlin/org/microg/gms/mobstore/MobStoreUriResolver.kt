@@ -52,6 +52,7 @@ object MobStoreUriResolver {
 
     internal const val MANAGED_MDISYNC_PREFIX = "/managed/mdisync/"
     internal const val PROFILE_INFO_REL_PATH = "profilesync/public/profile_info.pb"
+    internal const val PROFILE_INFO_LOCK_REL_PATH = "profilesync/public/profile_info.pb.lock"
     internal const val PROFILE_PUBLIC_DIR_REL_PATH = "profilesync/public"
     private const val ACCOUNT_DIR_PREFIX = "acct_"
 
@@ -249,11 +250,17 @@ object MobStoreUriResolver {
     internal fun profileInfoFile(context: Context, account: Account): File =
         File(managedMdiSyncAccountDir(context, account), PROFILE_INFO_REL_PATH)
 
+    internal fun profileInfoLockFile(context: Context, account: Account): File =
+        File(managedMdiSyncAccountDir(context, account), PROFILE_INFO_LOCK_REL_PATH)
+
     internal fun profilePhotoFile(context: Context, account: Account, fileName: String): File =
         File(profilePublicDir(context, account), fileName)
 
     internal fun buildMdiProfileInfoUri(account: Account): Uri =
         buildMdiManagedUri(account, PROFILE_INFO_REL_PATH)
+
+    internal fun buildMdiProfileInfoLockUri(account: Account): Uri =
+        buildMdiManagedUri(account, PROFILE_INFO_LOCK_REL_PATH)
 
     internal fun buildMdiProfilePhotoUri(account: Account, fileName: String): Uri =
         buildMdiManagedUri(account, "$PROFILE_PUBLIC_DIR_REL_PATH/$fileName")

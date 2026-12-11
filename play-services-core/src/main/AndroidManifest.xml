@@ -2027,6 +2027,9 @@
                 <action android:name="android.accounts.LOGIN_ACCOUNTS_CHANGED" />
             </intent-filter>
         </receiver>
+        <receiver
+            android:name="org.microg.gms.mdisync.MdiProfileInternalSyncReceiver"
+            android:exported="false" />
         <service android:name="org.microg.gms.migration.TargetQuickStartService" android:exported="false" />
         <service android:name="org.microg.gms.migration.nearby.NearbyDctService" android:exported="true">
             <intent-filter><action android:name="com.google.android.gms.nearby.connection.service.START" /></intent-filter>

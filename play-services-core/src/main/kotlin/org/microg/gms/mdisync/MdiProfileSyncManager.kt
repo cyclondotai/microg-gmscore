@@ -7,15 +7,18 @@ package org.microg.gms.mdisync
 
 import android.accounts.Account
 import android.accounts.AccountManager
+import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
 import android.util.Log
 import android.util.TypedValue
 import com.google.android.gms.common.api.CommonStatusCodes
 import org.microg.gms.auth.AuthConstants
+import org.microg.gms.common.NotOkayException
 import org.microg.gms.cyclon.DeviceAccount
 import org.microg.gms.mdisync.proto.MdiFieldMetadata
 import org.microg.gms.mdisync.proto.MdiGetPeopleResponse
@@ -34,10 +37,13 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -60,6 +66,7 @@ internal const val ACTION_PROFILE_PHOTO_UPDATED = "com.google.android.mdi.sync.p
 internal const val EXTRA_ACCOUNT_INDEX = "account_index"
 
 private const val MAX_PHOTO_BYTES = 8 * 1024 * 1024
+private const val MAX_DECODED_DIMENSION_PX = 1024
 private const val HTTP_CONNECT_TIMEOUT_MS = 15_000
 private const val HTTP_READ_TIMEOUT_MS = 15_000
 
@@ -78,7 +85,11 @@ internal data class OwnerProfileSnapshot(
 )
 
 internal interface MdiProfileDataSource {
-    /** Refreshes remote userinfo and returns the latest owner snapshot, or null if unavailable. */
+    /**
+     * Refreshes remote userinfo and returns the latest owner snapshot.
+     * Throws [MdiSyncException] or [IOException] on auth/network failure instead of returning null.
+     */
+    @Throws(IOException::class, MdiSyncException::class)
     fun fetchProfile(context: Context, account: Account): OwnerProfileSnapshot?
 
     /** Reads the already-cached owner snapshot without network, if any. */
@@ -93,8 +104,15 @@ internal interface MdiProfileDataSource {
 }
 
 internal object DefaultMdiProfileDataSource : MdiProfileDataSource {
+    @Throws(IOException::class, MdiSyncException::class)
     override fun fetchProfile(context: Context, account: Account): OwnerProfileSnapshot? {
-        PeopleManager.loadUserInfo(context, account)
+        try {
+            PeopleManager.loadUserInfoStrict(context, account)
+        } catch (e: NotOkayException) {
+            throw MdiSyncException(MDI_STATUS_AUTH_ERROR, "Sync failed with an authentication error!", e)
+        } catch (e: IOException) {
+            throw MdiSyncException(CommonStatusCodes.NETWORK_ERROR, "Sync failed with a network error!", e)
+        }
         return readCachedProfile(context, account)
     }
 
@@ -159,7 +177,18 @@ internal object DefaultMdiProfileDataSource : MdiProfileDataSource {
  * matching stock GMS 26.11.36 (`gbtz` / `gbsx` / `gbsf`).
  */
 object MdiProfileSyncManager {
+    private data class InFlightSync(
+        val startedAtMillis: Long,
+        val future: CompletableFuture<MdiGetPeopleResponse>
+    )
+
+    private data class DecodedPhoto(
+        val rawBytes: ByteArray,
+        val bitmap: Bitmap
+    )
+
     private val accountLocks = ConcurrentHashMap<String, ReentrantLock>()
+    private val inFlightSyncs = ConcurrentHashMap<String, InFlightSync>()
     private val backgroundExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "microg-mdi-profile-sync").apply { isDaemon = true }
     }
@@ -202,31 +231,161 @@ object MdiProfileSyncManager {
 
     @JvmStatic
     fun syncAccountAsync(context: Context, account: Account?) {
-        if (account == null || account.type != AuthConstants.DEFAULT_ACCOUNT_TYPE) return
-        val appContext = context.applicationContext ?: context
-        if (!DeviceAccount.mayShow(appContext, account)) return
-        backgroundExecutor.execute {
-            runCatching {
-                syncAccount(appContext, account)
-            }.onFailure {
-                Log.w(TAG, "Background MDI profile sync failed", it)
-            }
-        }
+        dispatchBackgroundSync(context, account, refreshRemote = true)
     }
 
     @JvmStatic
     fun syncAccountByNameAsync(context: Context, accountName: String?) {
         if (accountName.isNullOrBlank()) return
-        syncAccountAsync(context, Account(accountName, AuthConstants.DEFAULT_ACCOUNT_TYPE))
+        dispatchBackgroundSync(context, Account(accountName, AuthConstants.DEFAULT_ACCOUNT_TYPE), refreshRemote = true)
+    }
+
+    @JvmStatic
+    fun syncAccountFromCacheAsync(context: Context, account: Account?) {
+        dispatchBackgroundSync(context, account, refreshRemote = false)
+    }
+
+    @JvmStatic
+    fun syncAccountFromCacheByNameAsync(context: Context, accountName: String?) {
+        if (accountName.isNullOrBlank()) return
+        dispatchBackgroundSync(context, Account(accountName, AuthConstants.DEFAULT_ACCOUNT_TYPE), refreshRemote = false)
+    }
+
+    private fun dispatchBackgroundSync(context: Context, account: Account?, refreshRemote: Boolean) {
+        if (account == null || account.type != AuthConstants.DEFAULT_ACCOUNT_TYPE) return
+        val appContext = context.applicationContext ?: context
+        if (!DeviceAccount.mayShow(appContext, account)) return
+        if (!isMainProcess(appContext)) {
+            val intent = Intent(appContext, MdiProfileInternalSyncReceiver::class.java).apply {
+                action = MdiProfileInternalSyncReceiver.ACTION_INTERNAL_PROFILE_SYNC
+                putExtra(MdiProfileInternalSyncReceiver.EXTRA_ACCOUNT_NAME, account.name)
+                putExtra(MdiProfileInternalSyncReceiver.EXTRA_ACCOUNT_TYPE, account.type)
+                putExtra(MdiProfileInternalSyncReceiver.EXTRA_REFRESH_REMOTE, refreshRemote)
+            }
+            appContext.sendBroadcast(intent)
+            return
+        }
+        executeBackgroundSyncInCurrentProcess(appContext, account, refreshRemote, onComplete = null)
+    }
+
+    internal fun executeBackgroundSyncInCurrentProcess(
+        context: Context,
+        account: Account,
+        refreshRemote: Boolean,
+        onComplete: (() -> Unit)? = null
+    ) {
+        val appContext = context.applicationContext ?: context
+        backgroundExecutor.execute {
+            try {
+                if (DeviceAccount.mayShow(appContext, account)) {
+                    syncAccount(appContext, account, refreshRemote = refreshRemote)
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Background MDI profile sync failed", t)
+            } finally {
+                onComplete?.invoke()
+            }
+        }
+    }
+
+    internal fun isMainProcess(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT >= 28) {
+            val processName = runCatching { Application.getProcessName() }.getOrNull()
+            if (!processName.isNullOrEmpty()) {
+                return processName == context.packageName
+            }
+        }
+        return true
     }
 
     @JvmStatic
     fun cleanupRemovedAccountsAsync(context: Context) {
+        cleanupRemovedAccountsAsync(context, onComplete = null)
+    }
+
+    internal fun cleanupRemovedAccountsAsync(context: Context, onComplete: (() -> Unit)?) {
         val appContext = context.applicationContext ?: context
         backgroundExecutor.execute {
-            runCatching { cleanupRemovedAccounts(appContext) }
-                .onFailure { Log.w(TAG, "Failed cleaning up removed MDI profile caches", it) }
+            try {
+                cleanupRemovedAccounts(appContext)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed cleaning up removed MDI profile caches", t)
+            } finally {
+                onComplete?.invoke()
+            }
         }
+    }
+
+    /**
+     * Asynchronous, per-account coalesced entry point used by [MdiSyncServiceImpl] so multiple
+     * apps requesting `PROFILE_FORCE_SYNC` for the same account share a single network fetch and
+     * never park additional worker threads on the per-account lock.
+     */
+    internal fun syncAccountFuture(
+        context: Context,
+        account: Account,
+        executor: Executor,
+        nowMillis: Long = System.currentTimeMillis(),
+        minFreshnessMillis: Long = 0L,
+        refreshRemote: Boolean = true,
+        dataSource: MdiProfileDataSource = DefaultMdiProfileDataSource,
+        visibleAccountsProvider: (Context) -> Array<Account> = { ctx ->
+            DeviceAccount.visible(ctx, AccountManager.get(ctx).accounts)
+        },
+        broadcastSender: (Context, Intent) -> Unit = { ctx, intent -> ctx.sendBroadcast(intent) }
+    ): CompletableFuture<MdiGetPeopleResponse> {
+        val visibleAccounts = try {
+            validateAndLoadVisibleAccounts(context, account, visibleAccountsProvider)
+        } catch (e: MdiSyncException) {
+            return failedFuture(e)
+        }
+
+        if (minFreshnessMillis > 0L) {
+            val fresh = freshStoredResponseIfValid(context, account, minFreshnessMillis)
+            if (fresh != null) {
+                return CompletableFuture.completedFuture(fresh)
+            }
+        }
+
+        val lockKey = MobStoreUriResolver.accountDirName(account)
+        var shouldLaunch = false
+        val entry = inFlightSyncs.compute(lockKey) { _, existing ->
+            if (existing != null && !existing.future.isDone && (minFreshnessMillis <= 0L || existing.startedAtMillis >= minFreshnessMillis)) {
+                existing
+            } else {
+                shouldLaunch = true
+                InFlightSync(nowMillis, CompletableFuture())
+            }
+        }!!
+
+        if (shouldLaunch) {
+            try {
+                executor.execute {
+                    try {
+                        val response = syncAccountWithLock(
+                            context = context,
+                            account = account,
+                            lockKey = lockKey,
+                            nowMillis = nowMillis,
+                            minFreshnessMillis = minFreshnessMillis,
+                            refreshRemote = refreshRemote,
+                            dataSource = dataSource,
+                            visibleAccountsProvider = visibleAccountsProvider,
+                            broadcastSender = broadcastSender
+                        )
+                        entry.future.complete(response)
+                    } catch (t: Throwable) {
+                        entry.future.completeExceptionally(t)
+                    } finally {
+                        inFlightSyncs.remove(lockKey, entry)
+                    }
+                }
+            } catch (t: Throwable) {
+                inFlightSyncs.remove(lockKey, entry)
+                entry.future.completeExceptionally(t)
+            }
+        }
+        return entry.future
     }
 
     /**
@@ -238,12 +397,35 @@ object MdiProfileSyncManager {
         context: Context,
         account: Account,
         nowMillis: Long = System.currentTimeMillis(),
+        minFreshnessMillis: Long = 0L,
+        refreshRemote: Boolean = true,
         dataSource: MdiProfileDataSource = DefaultMdiProfileDataSource,
         visibleAccountsProvider: (Context) -> Array<Account> = { ctx ->
             DeviceAccount.visible(ctx, AccountManager.get(ctx).accounts)
         },
         broadcastSender: (Context, Intent) -> Unit = { ctx, intent -> ctx.sendBroadcast(intent) }
     ): MdiGetPeopleResponse {
+        validateAndLoadVisibleAccounts(context, account, visibleAccountsProvider)
+        val lockKey = MobStoreUriResolver.accountDirName(account)
+        return syncAccountWithLock(
+            context = context,
+            account = account,
+            lockKey = lockKey,
+            nowMillis = nowMillis,
+            minFreshnessMillis = minFreshnessMillis,
+            refreshRemote = refreshRemote,
+            dataSource = dataSource,
+            visibleAccountsProvider = visibleAccountsProvider,
+            broadcastSender = broadcastSender
+        )
+    }
+
+    @Throws(MdiSyncException::class)
+    private fun validateAndLoadVisibleAccounts(
+        context: Context,
+        account: Account,
+        visibleAccountsProvider: (Context) -> Array<Account>
+    ): Array<Account> {
         if (account.type != AuthConstants.DEFAULT_ACCOUNT_TYPE || account.name.isBlank()) {
             throw MdiSyncException(MDI_STATUS_AUTH_ERROR, "Sync failed with an authentication error!")
         }
@@ -254,14 +436,31 @@ object MdiProfileSyncManager {
         if (visibleAccounts.none { it == account }) {
             throw MdiSyncException(MDI_STATUS_AUTH_ERROR, "Account not found for sync")
         }
+        return visibleAccounts
+    }
 
-        val lockKey = "${account.type}:${account.name}"
+    private fun syncAccountWithLock(
+        context: Context,
+        account: Account,
+        lockKey: String,
+        nowMillis: Long,
+        minFreshnessMillis: Long,
+        refreshRemote: Boolean,
+        dataSource: MdiProfileDataSource,
+        visibleAccountsProvider: (Context) -> Array<Account>,
+        broadcastSender: (Context, Intent) -> Unit
+    ): MdiGetPeopleResponse {
         val lock = accountLocks.computeIfAbsent(lockKey) { ReentrantLock() }
         return lock.withLock {
+            // Re-validate inside the per-account lock so a concurrent account removal cannot
+            // be undone by a queued sync recreating the directory.
+            val visibleAccounts = validateAndLoadVisibleAccounts(context, account, visibleAccountsProvider)
             syncAccountLocked(
                 context = context,
                 account = account,
                 nowMillis = nowMillis,
+                minFreshnessMillis = minFreshnessMillis,
+                refreshRemote = refreshRemote,
                 dataSource = dataSource,
                 visibleAccounts = visibleAccounts,
                 broadcastSender = broadcastSender
@@ -273,63 +472,100 @@ object MdiProfileSyncManager {
         context: Context,
         account: Account,
         nowMillis: Long,
+        minFreshnessMillis: Long,
+        refreshRemote: Boolean,
         dataSource: MdiProfileDataSource,
         visibleAccounts: Array<Account>,
         broadcastSender: (Context, Intent) -> Unit
     ): MdiGetPeopleResponse {
         val oldProfile = readStoredProfileInfo(context, account)
-
-        val snapshot = dataSource.fetchProfile(context, account)
-            ?: dataSource.readCachedProfile(context, account)
-            ?: buildMinimalAccountSnapshot(context, account)
-
-        val sizes = photoPixelSizes(context)
-        val avatarUrl = snapshot.avatarUrl
-        var photoUris: MdiProfilePhotoUris? = null
-        var photoToken: String? = null
-        val keptPhotoFiles = HashSet<String>()
-
-        if (!avatarUrl.isNullOrBlank()) {
-            val photoBytes = downloadOrLoadCachedPhoto(context, account, avatarUrl, sizes, dataSource)
-            if (photoBytes != null && photoBytes.isNotEmpty()) {
-                val hash8 = sha256Prefix(photoBytes, 8)
-                photoToken = hash8
-                val publicDir = MobStoreUriResolver.profilePublicDir(context, account)
-                if (!publicDir.exists() && !publicDir.mkdirs()) {
-                    throw MdiSyncException(CommonStatusCodes.INTERNAL_ERROR, "Unable to create MDI profile directory")
-                }
-                val uriList = ArrayList<String>(sizes.size)
-                val decoded = runCatching { BitmapFactory.decodeByteArray(photoBytes, 0, photoBytes.size) }.getOrNull()
-                try {
-                    for (idx in sizes.indices) {
-                        val fileName = "photo_${hash8}_${idx}.img"
-                        keptPhotoFiles.add(fileName)
-                        val targetFile = MobStoreUriResolver.profilePhotoFile(context, account, fileName)
-                        if (!targetFile.isFile || targetFile.length() == 0L) {
-                            val bytesToWrite = if (decoded != null) {
-                                encodeScaledBitmap(decoded, sizes[idx]) ?: photoBytes
-                            } else {
-                                photoBytes
-                            }
-                            writeFileAtomically(targetFile, bytesToWrite)
-                        }
-                        uriList.add(MobStoreUriResolver.buildMdiProfilePhotoUri(account, fileName).toString())
-                    }
-                } finally {
-                    decoded?.recycle()
-                }
-                photoUris = MdiProfilePhotoUris(
-                    tiny_photo_uri = uriList[0],
-                    small_photo_uri = uriList[1],
-                    medium_photo_uri = uriList[2],
-                    large_photo_uri = uriList[3],
-                    thumbnail_photo_uri = uriList[4],
-                    x_large_photo_uri = uriList[5]
-                )
+        if (minFreshnessMillis > 0L) {
+            val fresh = freshStoredResponseIfValid(context, account, minFreshnessMillis, oldProfile)
+            if (fresh != null) {
+                return fresh
             }
         }
 
-        val response = buildGetPeopleResponse(snapshot, photoToken, hasPhoto = photoUris != null)
+        val snapshot = try {
+            if (refreshRemote) {
+                dataSource.fetchProfile(context, account)
+            } else {
+                dataSource.readCachedProfile(context, account)
+                    ?: dataSource.fetchProfile(context, account)
+            }
+        } catch (e: MdiSyncException) {
+            throw e
+        } catch (e: IOException) {
+            throw MdiSyncException(CommonStatusCodes.NETWORK_ERROR, "Sync failed with a network error!", e)
+        } ?: throw MdiSyncException(CommonStatusCodes.NETWORK_ERROR, "Profile metadata unavailable")
+
+        val sizes = photoPixelSizes(context)
+        val oldPhoto = oldProfile?.get_people_response?.person_response?.firstOrNull()?.person?.photo?.firstOrNull()
+        val oldPhotoUris = oldProfile?.photo_uris
+        val oldPhotoFileNames = if (oldPhotoUris != null) validStoredPhotoFileNames(context, account, oldPhotoUris) else null
+        val oldPhotosIntact = oldPhotoUris != null && oldPhotoFileNames != null
+
+        val avatarUrl = snapshot.avatarUrl
+        var photoUris: MdiProfilePhotoUris? = null
+        var photoToken: String? = null
+        var effectivePhotoUrl: String? = null
+        val keptPhotoFiles = HashSet<String>()
+
+        if (!avatarUrl.isNullOrBlank()) {
+            if (oldPhotosIntact && avatarUrl == oldPhoto?.url) {
+                photoUris = oldPhotoUris
+                photoToken = oldPhoto.photo_token
+                effectivePhotoUrl = oldPhoto.url
+                keptPhotoFiles.addAll(oldPhotoFileNames!!)
+            } else {
+                val decodedPhoto = downloadAndDecodePhoto(context, account, avatarUrl, sizes, dataSource)
+                if (decodedPhoto != null) {
+                    val photoBytes = decodedPhoto.rawBytes
+                    val decoded = decodedPhoto.bitmap
+                    try {
+                        val hash8 = sha256Prefix(photoBytes, 8)
+                        photoToken = hash8
+                        effectivePhotoUrl = avatarUrl
+                        val publicDir = MobStoreUriResolver.profilePublicDir(context, account)
+                        if (!publicDir.exists() && !publicDir.mkdirs()) {
+                            throw MdiSyncException(CommonStatusCodes.INTERNAL_ERROR, "Unable to create MDI profile directory")
+                        }
+                        val uriList = ArrayList<String>(sizes.size)
+                        for (idx in sizes.indices) {
+                            val fileName = "photo_${hash8}_${idx}.img"
+                            keptPhotoFiles.add(fileName)
+                            val targetFile = MobStoreUriResolver.profilePhotoFile(context, account, fileName)
+                            if (!targetFile.isFile || targetFile.length() == 0L) {
+                                val bytesToWrite = encodeScaledBitmap(decoded, sizes[idx]) ?: photoBytes
+                                writeFileAtomically(targetFile, bytesToWrite)
+                            }
+                            uriList.add(MobStoreUriResolver.buildMdiProfilePhotoUri(account, fileName).toString())
+                        }
+                        photoUris = MdiProfilePhotoUris(
+                            tiny_photo_uri = uriList[0],
+                            small_photo_uri = uriList[1],
+                            medium_photo_uri = uriList[2],
+                            large_photo_uri = uriList[3],
+                            thumbnail_photo_uri = uriList[4],
+                            x_large_photo_uri = uriList[5]
+                        )
+                    } finally {
+                        decoded.recycle()
+                    }
+                } else if (oldPhotosIntact) {
+                    // Photo download/decode failed, so preserve the existing stored avatar and keep
+                    // oldPhoto.url so a future sync retries the new avatarUrl.
+                    photoUris = oldPhotoUris
+                    photoToken = oldPhoto?.photo_token
+                    effectivePhotoUrl = oldPhoto?.url
+                    keptPhotoFiles.addAll(oldPhotoFileNames!!)
+                } else {
+                    throw MdiSyncException(CommonStatusCodes.NETWORK_ERROR, "Profile photo download failed")
+                }
+            }
+        }
+
+        val response = buildGetPeopleResponse(snapshot, effectivePhotoUrl, photoToken, hasPhoto = photoUris != null)
         val newProfile = MdiProfileInfo(
             get_people_response = response,
             photo_uris = photoUris,
@@ -340,7 +576,8 @@ object MdiProfileSyncManager {
         )
 
         val profileFile = MobStoreUriResolver.profileInfoFile(context, account)
-        writeFileAtomically(profileFile, newProfile.encode())
+        val lockFile = MobStoreUriResolver.profileInfoLockFile(context, account)
+        writeProfileInfoWithLock(profileFile, lockFile, newProfile.encode())
         cleanupSupersededPhotos(MobStoreUriResolver.profilePublicDir(context, account), keptPhotoFiles)
 
         val infoChanged = oldProfile == null || oldProfile.get_people_response != newProfile.get_people_response
@@ -363,55 +600,157 @@ object MdiProfileSyncManager {
         return response
     }
 
-    private fun buildMinimalAccountSnapshot(context: Context, account: Account): OwnerProfileSnapshot {
-        val am = AccountManager.get(context)
-        val gaiaId = runCatching { am.getUserData(account, "GoogleUserId") }.getOrNull()?.takeIf { it.isNotBlank() }
-        val first = runCatching { am.getUserData(account, "firstName") }.getOrNull()?.takeIf { it.isNotBlank() }
-        val last = runCatching { am.getUserData(account, "lastName") }.getOrNull()?.takeIf { it.isNotBlank() }
-        val display = listOfNotNull(first, last).joinToString(" ").takeIf { it.isNotBlank() }
-        return OwnerProfileSnapshot(
-            gaiaId = gaiaId,
-            displayName = display,
-            givenName = first,
-            familyName = last,
-            avatarUrl = null
-        )
+    private fun freshStoredResponseIfValid(
+        context: Context,
+        account: Account,
+        minFreshnessMillis: Long,
+        stored: MdiProfileInfo? = readStoredProfileInfo(context, account)
+    ): MdiGetPeopleResponse? {
+        val profile = stored ?: return null
+        val response = profile.get_people_response ?: return null
+        val ts = profile.last_sync_time ?: return null
+        val storedMillis = (ts.seconds ?: 0L) * 1000L + ((ts.nanos ?: 0) / 1_000_000L)
+        if (storedMillis < minFreshnessMillis) return null
+        val photoUris = profile.photo_uris
+        if (photoUris != null && validStoredPhotoFileNames(context, account, photoUris) == null) {
+            return null
+        }
+        if (!MobStoreUriResolver.profileInfoLockFile(context, account).isFile) {
+            return null
+        }
+        return response
     }
 
-    private fun downloadOrLoadCachedPhoto(
+    private fun validStoredPhotoFileNames(
+        context: Context,
+        account: Account,
+        photoUris: MdiProfilePhotoUris
+    ): Set<String>? {
+        val uris = listOf(
+            photoUris.tiny_photo_uri,
+            photoUris.small_photo_uri,
+            photoUris.medium_photo_uri,
+            photoUris.large_photo_uri,
+            photoUris.thumbnail_photo_uri,
+            photoUris.x_large_photo_uri
+        )
+        val fileNames = HashSet<String>(uris.size)
+        for (uriStr in uris) {
+            if (uriStr.isNullOrBlank()) return null
+            val fileName = runCatching { Uri.parse(uriStr).lastPathSegment }.getOrNull()
+            if (fileName.isNullOrBlank() || !fileName.startsWith("photo_") || !fileName.endsWith(".img")) {
+                return null
+            }
+            val file = MobStoreUriResolver.profilePhotoFile(context, account, fileName)
+            if (!file.isFile || file.length() <= 0L) return null
+            fileNames.add(fileName)
+        }
+        return fileNames
+    }
+
+    private fun downloadAndDecodePhoto(
         context: Context,
         account: Account,
         avatarUrl: String,
         sizes: IntArray,
         dataSource: MdiProfileDataSource
-    ): ByteArray? {
+    ): DecodedPhoto? {
         val maxTargetPx = min(max(sizes.maxOrNull() ?: 512, 512), 720)
         val highResUrl = buildSizedPhotoUrl(avatarUrl, maxTargetPx)
         try {
-            return dataSource.downloadPhoto(highResUrl)
+            val bytes = dataSource.downloadPhoto(highResUrl)
+            decodePhotoSafely(bytes)?.let { return DecodedPhoto(bytes, it) }
+            Log.w(TAG, "High-res profile photo response was not a decodable image")
         } catch (e: IOException) {
             Log.d(TAG, "High-res photo download failed, retrying original URL: ${e.message}")
         }
         if (highResUrl != avatarUrl) {
             try {
-                return dataSource.downloadPhoto(avatarUrl)
+                val bytes = dataSource.downloadPhoto(avatarUrl)
+                decodePhotoSafely(bytes)?.let { return DecodedPhoto(bytes, it) }
+                Log.w(TAG, "Original profile photo response was not a decodable image")
             } catch (e: IOException) {
                 Log.w(TAG, "Profile photo download failed, falling back to cached file: ${e.message}")
             }
         }
-        return dataSource.readCachedPhoto(context, account)
+        val cached = dataSource.readCachedPhoto(context, account)
+        if (cached != null && cached.isNotEmpty()) {
+            decodePhotoSafely(cached)?.let { return DecodedPhoto(cached, it) }
+        }
+        return null
     }
 
-    private fun encodeScaledBitmap(source: Bitmap, targetPx: Int): ByteArray? {
+    internal fun hasKnownImageHeader(bytes: ByteArray): Boolean {
+        if (bytes.size < 4) return false
+        val b0 = bytes[0].toInt() and 0xFF
+        val b1 = bytes[1].toInt() and 0xFF
+        val b2 = bytes[2].toInt() and 0xFF
+        val b3 = bytes[3].toInt() and 0xFF
+        // JPEG: FF D8 FF
+        if (b0 == 0xFF && b1 == 0xD8 && b2 == 0xFF) return true
+        // PNG: 89 50 4E 47
+        if (b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && b3 == 0x47) return true
+        // GIF: GIF8
+        if (b0 == 0x47 && b1 == 0x49 && b2 == 0x46 && b3 == 0x38) return true
+        // BMP: BM
+        if (b0 == 0x42 && b1 == 0x4D) return true
+        // WebP: RIFF....WEBP
+        if (bytes.size >= 12 &&
+            b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46 &&
+            bytes[8].toInt() == 0x57 && bytes[9].toInt() == 0x45 &&
+            bytes[10].toInt() == 0x42 && bytes[11].toInt() == 0x50
+        ) return true
+        // HEIF/AVIF ISO BMFF: ....ftyp
+        if (bytes.size >= 12 &&
+            bytes[4].toInt() == 0x66 && bytes[5].toInt() == 0x74 &&
+            bytes[6].toInt() == 0x79 && bytes[7].toInt() == 0x70
+        ) return true
+        return false
+    }
+
+    private fun decodePhotoSafely(bytes: ByteArray): Bitmap? {
+        if (bytes.isEmpty() || !hasKnownImageHeader(bytes)) return null
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            var sampleSize = 1
+            if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                var w = bounds.outWidth
+                var h = bounds.outHeight
+                while (w / 2 >= MAX_DECODED_DIMENSION_PX || h / 2 >= MAX_DECODED_DIMENSION_PX) {
+                    w /= 2
+                    h /= 2
+                    sampleSize *= 2
+                }
+            }
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
+            if (bitmap != null && bitmap.width > 0 && bitmap.height > 0) bitmap else null
+        } catch (e: OutOfMemoryError) {
+            Log.w(TAG, "OOM decoding profile photo (${bytes.size} bytes)", e)
+            null
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Failed decoding profile photo", e)
+            null
+        }
+    }
+
+    internal fun encodeScaledBitmap(source: Bitmap, targetPx: Int): ByteArray? {
         if (source.width <= 0 || source.height <= 0) return null
-        val dim = targetPx.coerceIn(32, max(source.width, source.height))
-        val scaled = if (source.width == dim && source.height == dim) {
-            source
-        } else {
-            val scale = min(dim.toFloat() / source.width, dim.toFloat() / source.height)
-            val w = max(1, (source.width * scale).roundToInt())
-            val h = max(1, (source.height * scale).roundToInt())
-            Bitmap.createScaledBitmap(source, w, h, true)
+        val maxSide = max(source.width, source.height)
+        val dim = min(max(targetPx, 1), maxSide)
+        val scaled = try {
+            if (source.width == dim && source.height == dim) {
+                source
+            } else {
+                val scale = min(dim.toFloat() / source.width, dim.toFloat() / source.height)
+                val w = max(1, (source.width * scale).roundToInt())
+                val h = max(1, (source.height * scale).roundToInt())
+                Bitmap.createScaledBitmap(source, w, h, true)
+            }
+        } catch (e: OutOfMemoryError) {
+            Log.w(TAG, "OOM scaling profile photo to ${dim}px", e)
+            return null
         }
         return try {
             val out = ByteArrayOutputStream()
@@ -419,6 +758,9 @@ object MdiProfileSyncManager {
             val quality = if (format == Bitmap.CompressFormat.PNG) 100 else 90
             if (!scaled.compress(format, quality, out)) return null
             out.toByteArray().takeIf { it.isNotEmpty() }
+        } catch (e: OutOfMemoryError) {
+            Log.w(TAG, "OOM compressing profile photo", e)
+            null
         } finally {
             if (scaled !== source) {
                 scaled.recycle()
@@ -428,6 +770,7 @@ object MdiProfileSyncManager {
 
     internal fun buildGetPeopleResponse(
         snapshot: OwnerProfileSnapshot,
+        photoUrl: String?,
         photoToken: String?,
         hasPhoto: Boolean
     ): MdiGetPeopleResponse {
@@ -449,11 +792,11 @@ object MdiProfileSyncManager {
             emptyList()
         }
 
-        val photos = if (hasPhoto && !snapshot.avatarUrl.isNullOrBlank()) {
+        val photos = if (hasPhoto && !photoUrl.isNullOrBlank()) {
             listOf(
                 MdiPersonPhoto(
                     metadata = primaryMeta,
-                    url = snapshot.avatarUrl,
+                    url = photoUrl,
                     is_default = false,
                     photo_token = photoToken
                 )
@@ -493,13 +836,17 @@ object MdiProfileSyncManager {
     ): Int {
         val root = MobStoreUriResolver.managedMdiSyncRoot(context)
         if (!root.isDirectory) return 0
-        val activeDirs = visibleAccountsProvider(context).mapTo(HashSet()) { MobStoreUriResolver.accountDirName(it) }
-        var removed = 0
         val children = root.listFiles() ?: return 0
+        var removed = 0
         for (child in children) {
-            if (MobStoreUriResolver.isManagedAccountDir(child) && child.name !in activeDirs) {
-                if (child.deleteRecursively()) {
-                    removed++
+            if (!MobStoreUriResolver.isManagedAccountDir(child)) continue
+            val lock = accountLocks.computeIfAbsent(child.name) { ReentrantLock() }
+            lock.withLock {
+                val activeDirs = visibleAccountsProvider(context).mapTo(HashSet()) { MobStoreUriResolver.accountDirName(it) }
+                if (child.name !in activeDirs && child.exists()) {
+                    if (child.deleteRecursively()) {
+                        removed++
+                    }
                 }
             }
         }
@@ -509,9 +856,45 @@ object MdiProfileSyncManager {
     private fun cleanupSupersededPhotos(publicDir: File, keptPhotoFiles: Set<String>) {
         val files = publicDir.listFiles() ?: return
         for (file in files) {
-            if (file.isFile && file.name.startsWith("photo_") && file.name.endsWith(".img") && file.name !in keptPhotoFiles) {
+            if (!file.isFile) continue
+            val name = file.name
+            val isStalePhoto = name.startsWith("photo_") && name.endsWith(".img") && name !in keptPhotoFiles
+            val isOrphanTmp = name.contains(".tmp.")
+            if (isStalePhoto || isOrphanTmp) {
                 file.delete()
             }
+        }
+    }
+
+    /**
+     * Ensures OneGoogle's ProtoDataStore companion lock file (`profile_info.pb.lock`) exists and
+     * holds an exclusive POSIX file lock on it while atomically replacing `profile_info.pb`,
+     * matching stock GMS `ProtoDataStore` cross-process locking (`bsoi` / `bsmf`).
+     */
+    private fun writeProfileInfoWithLock(profileFile: File, lockFile: File, bytes: ByteArray) {
+        val parent = lockFile.parentFile
+        if (parent != null && !parent.exists() && !parent.mkdirs()) {
+            throw MdiSyncException(CommonStatusCodes.INTERNAL_ERROR, "Unable to create directory ${parent.name}")
+        }
+        try {
+            if (!lockFile.exists()) {
+                lockFile.createNewFile()
+            }
+            RandomAccessFile(lockFile, "rw").use { raf ->
+                val fileLock = try {
+                    raf.channel.lock()
+                } catch (e: IOException) {
+                    Log.w(TAG, "Unable to acquire POSIX lock on ${lockFile.name}, continuing under process lock", e)
+                    null
+                }
+                try {
+                    writeFileAtomically(profileFile, bytes)
+                } finally {
+                    runCatching { fileLock?.release() }
+                }
+            }
+        } catch (e: IOException) {
+            throw MdiSyncException(CommonStatusCodes.INTERNAL_ERROR, "Unable to lock/write MDI profile: ${e.message}", e)
         }
     }
 
@@ -543,4 +926,7 @@ object MdiProfileSyncManager {
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
         return digest.joinToString("") { "%02x".format(it) }.take(hexChars)
     }
+
+    private fun <T> failedFuture(error: Throwable): CompletableFuture<T> =
+        CompletableFuture<T>().apply { completeExceptionally(error) }
 }

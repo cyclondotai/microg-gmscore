@@ -124,7 +124,7 @@ public class PeopleManager {
         String url = profile != null ? profile.avatarUrl : null;
         if (url == null && network && accountName != null) {
             Account account = new Account(accountName, org.microg.gms.auth.AuthConstants.DEFAULT_ACCOUNT_TYPE);
-            if (org.microg.gms.cyclon.DeviceAccount.INSTANCE.mayShow(context, account)) {
+            if (accountExists(context, account) && org.microg.gms.cyclon.DeviceAccount.INSTANCE.mayShow(context, account)) {
                 loadUserInfo(context, account);
                 profile = getOwnerProfile(context, accountName);
                 url = profile != null ? profile.avatarUrl : null;
@@ -158,6 +158,18 @@ public class PeopleManager {
         return BitmapFactory.decodeFile(avaterFile.getPath());
     }
 
+    private static boolean accountExists(Context context, Account account) {
+        try {
+            android.accounts.AccountManager am = android.accounts.AccountManager.get(context);
+            for (Account existing : am.getAccountsByType(account.type)) {
+                if (account.equals(existing)) return true;
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Unable to verify account existence", e);
+        }
+        return false;
+    }
+
     public static void updateOwnerAvatar(Context context, String accountName, String newAvatar) {
         try (DatabaseHelper databaseHelper = new DatabaseHelper(context); SQLiteDatabase db = databaseHelper.getWritableDatabase()) {
             ContentValues contentValues = new ContentValues();
@@ -167,13 +179,32 @@ public class PeopleManager {
         } catch (Exception e) {
             Log.e(TAG, "Error updating avatar: " + e.getMessage());
         }
-        org.microg.gms.mdisync.MdiProfileSyncManager.syncAccountByNameAsync(context, accountName);
+        org.microg.gms.mdisync.MdiProfileSyncManager.syncAccountFromCacheByNameAsync(context, accountName);
     }
 
     public static String loadUserInfo(Context context, Account account) {
         try {
-            byte[] bytes = fetchUserInfoBytes(context, account, false);
-            if (bytes == null) return null;
+            return loadUserInfoInternal(context, account, true);
+        } catch (Exception e) {
+            Log.w(TAG, e);
+            return null;
+        }
+    }
+
+    /**
+     * Refreshes userinfo without posting background "sign in again" resolution notifications
+     * and propagates transport/auth failures instead of swallowing them.
+     */
+    public static String loadUserInfoStrict(Context context, Account account) throws IOException {
+        return loadUserInfoInternal(context, account, false);
+    }
+
+    private static String loadUserInfoInternal(Context context, Account account, boolean allowBackgroundResolution) throws IOException {
+        byte[] bytes = fetchUserInfoBytes(context, account, false, allowBackgroundResolution);
+        if (bytes == null) {
+            throw new org.microg.gms.common.NotOkayException("Unable to obtain userinfo auth token", 401);
+        }
+        try {
             JSONObject info = new JSONObject(new String(bytes));
             ContentValues contentValues = new ContentValues();
             contentValues.put("account_name", account.name);
@@ -187,17 +218,19 @@ public class PeopleManager {
             contentValues.put("last_successful_sync_time", System.currentTimeMillis());
             contentValues.put("last_full_people_sync_time", System.currentTimeMillis());
             DatabaseHelper databaseHelper = new DatabaseHelper(context);
-            databaseHelper.putOwner(contentValues);
-            databaseHelper.close();
+            try {
+                databaseHelper.putOwner(contentValues);
+            } finally {
+                databaseHelper.close();
+            }
             return contentValues.getAsString("gaia_id");
-        } catch (Exception e) {
-            Log.w(TAG, e);
-            return null;
+        } catch (org.json.JSONException e) {
+            throw new IOException("Malformed userinfo JSON response", e);
         }
     }
 
-    private static byte[] fetchUserInfoBytes(Context context, Account account, boolean forceRefresh) throws IOException {
-        String token = getUserInfoAuthKey(context, account, forceRefresh);
+    private static byte[] fetchUserInfoBytes(Context context, Account account, boolean forceRefresh, boolean allowBackgroundResolution) throws IOException {
+        String token = getUserInfoAuthKey(context, account, forceRefresh, allowBackgroundResolution);
         if (token == null || token.isEmpty()) return null;
         java.net.HttpURLConnection conn = (java.net.HttpURLConnection) new URL(USERINFO_URL).openConnection();
         conn.setConnectTimeout(15000);
@@ -209,7 +242,10 @@ public class PeopleManager {
             if (code == 401 && !forceRefresh) {
                 AuthManager authManager = new AuthManager(context, account.name, Constants.GMS_PACKAGE_NAME, USERINFO_SCOPE);
                 authManager.invalidateAuthToken();
-                return fetchUserInfoBytes(context, account, true);
+                return fetchUserInfoBytes(context, account, true, allowBackgroundResolution);
+            }
+            if (code == 401 || code == 403) {
+                throw new org.microg.gms.common.NotOkayException("HTTP " + code + " loading userinfo", code);
             }
             if (code < 200 || code >= 300) {
                 throw new IOException("HTTP " + code + " loading userinfo");
@@ -221,21 +257,23 @@ public class PeopleManager {
     }
 
     public static String getUserInfoAuthKey(Context context, Account account) {
-        return getUserInfoAuthKey(context, account, false);
+        try {
+            return getUserInfoAuthKey(context, account, false, true);
+        } catch (IOException e) {
+            Log.w(TAG, e);
+            return null;
+        }
     }
 
-    private static String getUserInfoAuthKey(Context context, Account account, boolean forceRefresh) {
+    private static String getUserInfoAuthKey(Context context, Account account, boolean forceRefresh, boolean allowBackgroundResolution) throws IOException {
         AuthManager authManager = new AuthManager(context, account.name, Constants.GMS_PACKAGE_NAME, USERINFO_SCOPE);
         authManager.setPermitted(true);
         String result = forceRefresh ? null : authManager.getAuthToken();
         if (result == null) {
-            try {
-                AuthResponse response = authManager.requestAuthWithBackgroundResolution(false);
-                result = response.auth;
-            } catch (IOException e) {
-                Log.w(TAG, e);
-                return null;
-            }
+            AuthResponse response = allowBackgroundResolution
+                    ? authManager.requestAuthWithBackgroundResolution(false)
+                    : authManager.requestAuth(false);
+            result = response != null ? response.auth : null;
         }
         return result;
     }

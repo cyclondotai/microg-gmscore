@@ -85,7 +85,7 @@ public class CheckinService extends IntentService {
                     String accountType = AuthConstants.DEFAULT_ACCOUNT_TYPE;
                     for (Account account : AccountManager.get(this).getAccountsByType(accountType)) {
                         PeopleManager.loadUserInfo(this, account);
-                        org.microg.gms.mdisync.MdiProfileSyncManager.syncAccountAsync(this, account);
+                        org.microg.gms.mdisync.MdiProfileSyncManager.syncAccountFromCacheAsync(this, account);
                     }
                     McsService.scheduleReconnect(this);
                     if (intent.hasExtra(EXTRA_RESULT_RECEIVER)) {

@@ -205,7 +205,7 @@ class MdiSyncServiceTest {
         assertNotNull(selfBinder)
         assertEquals("com.google.android.gms.mdisync.internal.IMdiSyncService", selfBinder!!.interfaceDescriptor)
         assertEquals(
-            mapOf("mdisync_gis_backend" to 1L, "mdisync_profile_backend" to 1L),
+            mapOf("mdisync_profile_backend" to 1L),
             selfInfo?.features?.associate { it.name to it.version }.orEmpty()
         )
     }
@@ -323,7 +323,27 @@ class MdiSyncServiceTest {
         assertEquals(1, broadcasts[1].getIntExtra(EXTRA_ACCOUNT_INDEX, -1))
         assertTrue(deviceAccount != alice)
 
-        // Step 5: OneGoogle opens profile_info.pb via MobStore and reads all 6 photo URIs
+        // Step 5: OneGoogle locks profile_info.pb.lock, opens profile_info.pb via MobStore, and reads all 6 photo URIs
+        val lockUri = MobStoreUriResolver.buildMdiProfileInfoLockUri(alice)
+        var lockStatus: Status? = null
+        var lockPfd: ParcelFileDescriptor? = null
+        val lockCb = object : IMobStoreFileCallbacks.Stub() {
+            override fun onFileDescriptorOpened(status: Status?, response: OpenFileDescriptorResponse?, meta: ApiMetadata?) {
+                lockStatus = status
+                lockPfd = response?.fileDescriptor
+            }
+            override fun onFileDeleted(status: Status?, meta: ApiMetadata?) = Unit
+            override fun onRenamed(status: Status?, meta: ApiMetadata?) = Unit
+        }
+        mobStore.openFileDescriptor(lockCb, OpenFileDescriptorRequest(lockUri, 0), ApiMetadata.DEFAULT)
+        assertEquals("profile_info.pb.lock must exist for OneGoogle ProtoDataStore locking", CommonStatusCodes.SUCCESS, lockStatus?.statusCode)
+        assertNotNull(lockPfd)
+        ParcelFileDescriptor.AutoCloseInputStream(lockPfd!!).use { fis ->
+            val sharedLock = fis.channel.lock(0L, Long.MAX_VALUE, true)
+            assertNotNull(sharedLock)
+            sharedLock.release()
+        }
+
         val (afterStatus, afterBytes) = openMobStoreBytes(mobStore, profileInfoUri)
         assertEquals(CommonStatusCodes.SUCCESS, afterStatus.statusCode)
         val profileInfo = MdiProfileInfo.ADAPTER.decode(afterBytes!!)
@@ -360,17 +380,21 @@ class MdiSyncServiceTest {
         )
         assertTrue("Unchanged sync must not emit broadcasts", broadcasts.isEmpty())
 
-        // Step 7: Updating the user's photo rotates photo URIs, cleans up superseded files, and emits PROFILE_PHOTO_UPDATED
+        // Step 7: Updating the user's photo URL rotates photo URIs, cleans up superseded files & orphan .tmp files, and emits PROFILE_PHOTO_UPDATED
+        val avatarUrlV2 = "https://lh3.googleusercontent.com/a/ACg8ocNewPhotoV2=s96-c"
+        val highResUrlV2 = MdiProfileSyncManager.buildSizedPhotoUrl(avatarUrlV2, 512)
         val photoPayloadV2 = createTestPngBytes(Color.RED)
+        val orphanTmp = File(MobStoreUriResolver.profilePublicDir(context, alice), "photo_deadbeef_0.img.tmp.12345")
+        orphanTmp.writeBytes(byteArrayOf(1, 2, 3))
         val dataSourceV2 = fakeDataSource(
             profile = OwnerProfileSnapshot(
                 gaiaId = "108456789012345678901",
                 displayName = "Alice Example",
                 givenName = "Alice",
                 familyName = "Example",
-                avatarUrl = avatarUrl
+                avatarUrl = avatarUrlV2
             ),
-            photosByUrl = mapOf(highResUrl to photoPayloadV2)
+            photosByUrl = mapOf(highResUrlV2 to photoPayloadV2)
         )
         MdiProfileSyncManager.syncAccount(
             context = context,
@@ -381,6 +405,7 @@ class MdiSyncServiceTest {
             broadcastSender = { _, intent -> broadcasts.add(intent) }
         )
         assertTrue(broadcasts.any { it.action == ACTION_PROFILE_PHOTO_UPDATED && it.getIntExtra(EXTRA_ACCOUNT_INDEX, -1) == 1 })
+        assertFalse("Orphaned .tmp files must be removed during sync cleanup", orphanTmp.exists())
         val updatedProfile = MdiProfileSyncManager.readStoredProfileInfo(context, alice)!!
         assertNotEquals(uris.tiny_photo_uri, updatedProfile.photo_uris?.tiny_photo_uri)
         val remainingPhotos = MobStoreUriResolver.profilePublicDir(context, alice)
@@ -518,7 +543,7 @@ class MdiSyncServiceTest {
     fun fallsBackToOriginalUrlAndOfflineCachedPhoto() {
         val alice = Account("alice@gmail.com", "com.google")
         val rawUrl = "https://lh3.googleusercontent.com/a/ACg8ocFallback=s96-c"
-        val origBytes = "ORIGINAL_URL_IMAGE_BYTES".toByteArray()
+        val origBytes = createTestPngBytes(Color.BLUE)
 
         // High-res =s512-c fails (404), original =s96-c succeeds
         MdiProfileSyncManager.syncAccount(
@@ -534,13 +559,14 @@ class MdiSyncServiceTest {
         val stored1 = MdiProfileSyncManager.readStoredProfileInfo(context, alice)!!
         assertNotNull(stored1.photo_uris?.medium_photo_uri)
 
-        // Both URLs fail -> falls back to PeopleManager cached photo
+        // New URL where both network URLs fail -> falls back to PeopleManager cached photo
+        val newUrl = "https://lh3.googleusercontent.com/a/ACg8ocFallbackV2=s96-c"
         val cachedBytes = createTestPngBytes(Color.GREEN)
         MdiProfileSyncManager.syncAccount(
             context = context,
             account = alice,
             dataSource = fakeDataSource(
-                profile = OwnerProfileSnapshot("123", "Alice", "Alice", null, rawUrl),
+                profile = OwnerProfileSnapshot("123", "Alice", "Alice", null, newUrl),
                 photosByUrl = emptyMap(),
                 cachedPhoto = cachedBytes
             ),
@@ -558,12 +584,233 @@ class MdiSyncServiceTest {
     }
 
     @Test
+    fun offlineOrFailedSyncPreservesGoodAvatarAndReturnsNetworkError() {
+        val alice = Account("alice@gmail.com", "com.google")
+        val urlV1 = "https://lh3.googleusercontent.com/a/ACg8ocGoodV1=s96-c"
+        val highResV1 = MdiProfileSyncManager.buildSizedPhotoUrl(urlV1, 512)
+        val pngV1 = createTestPngBytes(Color.BLUE)
+
+        // 1. Initial successful sync writes profile_info.pb + 6 photo files
+        MdiProfileSyncManager.syncAccount(
+            context = context,
+            account = alice,
+            nowMillis = 10_000L,
+            dataSource = fakeDataSource(
+                profile = OwnerProfileSnapshot("123", "Alice", "Alice", "L", urlV1),
+                photosByUrl = mapOf(highResV1 to pngV1)
+            ),
+            visibleAccountsProvider = { arrayOf(alice) },
+            broadcastSender = { _, _ -> }
+        )
+        val goodProfile = MdiProfileSyncManager.readStoredProfileInfo(context, alice)!!
+        val goodUri = Uri.parse(goodProfile.photo_uris!!.large_photo_uri!!)
+
+        // 2. Offline userinfo fetch throws IOException -> NETWORK_ERROR, existing pb & photos untouched, 0 broadcasts
+        val broadcasts = mutableListOf<Intent>()
+        val offlineDataSource = object : MdiProfileDataSource {
+            override fun fetchProfile(context: Context, account: Account): OwnerProfileSnapshot? {
+                throw IOException("Offline")
+            }
+            override fun readCachedProfile(context: Context, account: Account): OwnerProfileSnapshot? = null
+            override fun downloadPhoto(url: String): ByteArray = throw IOException("Offline")
+            override fun readCachedPhoto(context: Context, account: Account): ByteArray? = null
+        }
+        val ex = assertThrows(MdiSyncException::class.java) {
+            MdiProfileSyncManager.syncAccount(
+                context = context,
+                account = alice,
+                nowMillis = 20_000L,
+                dataSource = offlineDataSource,
+                visibleAccountsProvider = { arrayOf(alice) },
+                broadcastSender = { _, intent -> broadcasts.add(intent) }
+            )
+        }
+        assertEquals(CommonStatusCodes.NETWORK_ERROR, ex.statusCode)
+        assertTrue(broadcasts.isEmpty())
+        assertEquals(goodProfile, MdiProfileSyncManager.readStoredProfileInfo(context, alice))
+        val mobStore = MobStoreFileServiceImpl(context, googlePackage, Binder.getCallingUid()) { _, _ -> true }
+        assertEquals(CommonStatusCodes.SUCCESS, openMobStoreBytes(mobStore, goodUri).first.statusCode)
+
+        // 3. New avatar URL where photo download fails (and non-image 200 HTML response) -> keeps good V1 photo intact!
+        val urlV2 = "https://lh3.googleusercontent.com/a/ACg8ocBrokenV2=s96-c"
+        val highResV2 = MdiProfileSyncManager.buildSizedPhotoUrl(urlV2, 512)
+        MdiProfileSyncManager.syncAccount(
+            context = context,
+            account = alice,
+            nowMillis = 30_000L,
+            dataSource = fakeDataSource(
+                profile = OwnerProfileSnapshot("123", "Alice Updated", "Alice", "Updated", urlV2),
+                photosByUrl = mapOf(highResV2 to "<html>502 Bad Gateway</html>".toByteArray())
+            ),
+            visibleAccountsProvider = { arrayOf(alice) },
+            broadcastSender = { _, intent -> broadcasts.add(intent) }
+        )
+        val afterPhotoFail = MdiProfileSyncManager.readStoredProfileInfo(context, alice)!!
+        assertEquals("Good photo URIs must be preserved when new photo download fails", goodProfile.photo_uris, afterPhotoFail.photo_uris)
+        assertEquals(urlV1, afterPhotoFail.get_people_response!!.person_response[0].person!!.photo[0].url)
+        assertEquals("Alice Updated", afterPhotoFail.get_people_response!!.person_response[0].person!!.name[0].display_name)
+        assertEquals(CommonStatusCodes.SUCCESS, openMobStoreBytes(mobStore, goodUri).first.statusCode)
+
+        // 4. First sync for a fresh account where photo download returns non-image HTML -> throws NETWORK_ERROR (never saves HTML as avatar)
+        val charlie = Account("charlie@gmail.com", "com.google")
+        val firstFailEx = assertThrows(MdiSyncException::class.java) {
+            MdiProfileSyncManager.syncAccount(
+                context = context,
+                account = charlie,
+                nowMillis = 40_000L,
+                dataSource = fakeDataSource(
+                    profile = OwnerProfileSnapshot("999", "Charlie", "Charlie", null, urlV2),
+                    photosByUrl = mapOf(highResV2 to "<html>not-an-image</html>".toByteArray())
+                ),
+                visibleAccountsProvider = { arrayOf(alice, charlie) },
+                broadcastSender = { _, _ -> }
+            )
+        }
+        assertEquals(CommonStatusCodes.NETWORK_ERROR, firstFailEx.statusCode)
+        assertNull(MdiProfileSyncManager.readStoredProfileInfo(context, charlie))
+    }
+
+    @Test
+    fun unchangedUrlSkipsPhotoDownloadAndFreshnessAndCoalescingWork() {
+        val alice = Account("alice@gmail.com", "com.google")
+        val url = "https://lh3.googleusercontent.com/a/ACg8ocStable=s96-c"
+        val highRes = MdiProfileSyncManager.buildSizedPhotoUrl(url, 512)
+        val png = createTestPngBytes(Color.BLUE)
+        var profileFetches = 0
+        var photoDownloads = 0
+
+        val countingDs = object : MdiProfileDataSource {
+            override fun fetchProfile(context: Context, account: Account): OwnerProfileSnapshot {
+                profileFetches++
+                return OwnerProfileSnapshot("123", "Alice", "Alice", null, url)
+            }
+            override fun readCachedProfile(context: Context, account: Account): OwnerProfileSnapshot =
+                OwnerProfileSnapshot("123", "Alice From Cache", "Alice", null, url)
+            override fun downloadPhoto(url: String): ByteArray {
+                photoDownloads++
+                return if (url == highRes) png else throw IOException("404")
+            }
+            override fun readCachedPhoto(context: Context, account: Account): ByteArray? = null
+        }
+
+        // 1. Initial sync downloads photo once
+        MdiProfileSyncManager.syncAccount(
+            context = context,
+            account = alice,
+            nowMillis = 100_000L,
+            dataSource = countingDs,
+            visibleAccountsProvider = { arrayOf(alice) },
+            broadcastSender = { _, _ -> }
+        )
+        assertEquals(1, profileFetches)
+        assertEquals(1, photoDownloads)
+
+        // 2. Second sync with unchanged URL skips photo download completely
+        MdiProfileSyncManager.syncAccount(
+            context = context,
+            account = alice,
+            nowMillis = 105_000L,
+            dataSource = countingDs,
+            visibleAccountsProvider = { arrayOf(alice) },
+            broadcastSender = { _, _ -> }
+        )
+        assertEquals(2, profileFetches)
+        assertEquals("Unchanged URL with intact files must skip photo download", 1, photoDownloads)
+
+        // 3. minFreshnessMillis <= last_sync_time short-circuits without hitting fetchProfile
+        val cachedResp = MdiProfileSyncManager.syncAccount(
+            context = context,
+            account = alice,
+            nowMillis = 110_000L,
+            minFreshnessMillis = 104_000L,
+            dataSource = countingDs,
+            visibleAccountsProvider = { arrayOf(alice) },
+            broadcastSender = { _, _ -> }
+        )
+        assertEquals(2, profileFetches)
+        assertEquals("Alice", cachedResp.person_response[0].person!!.name[0].display_name)
+
+        // 4. refreshRemote = false (used after updateOwnerAvatar / loadUserInfo) uses cached profile without calling fetchProfile
+        val fromCacheResp = MdiProfileSyncManager.syncAccount(
+            context = context,
+            account = alice,
+            nowMillis = 120_000L,
+            refreshRemote = false,
+            dataSource = countingDs,
+            visibleAccountsProvider = { arrayOf(alice) },
+            broadcastSender = { _, _ -> }
+        )
+        assertEquals(2, profileFetches)
+        assertEquals("Alice From Cache", fromCacheResp.person_response[0].person!!.name[0].display_name)
+
+        // 5. Concurrent syncAccountFuture calls coalesce into a single in-flight fetchProfile
+        val gate = CountDownLatch(1)
+        val started = CountDownLatch(1)
+        var coalescedFetches = 0
+        val slowDs = object : MdiProfileDataSource {
+            override fun fetchProfile(context: Context, account: Account): OwnerProfileSnapshot {
+                coalescedFetches++
+                started.countDown()
+                gate.await(5, TimeUnit.SECONDS)
+                return OwnerProfileSnapshot("123", "Alice Coalesced", "Alice", null, url)
+            }
+            override fun readCachedProfile(context: Context, account: Account): OwnerProfileSnapshot? = null
+            override fun downloadPhoto(url: String): ByteArray = png
+            override fun readCachedPhoto(context: Context, account: Account): ByteArray? = null
+        }
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            val f1 = MdiProfileSyncManager.syncAccountFuture(
+                context = context,
+                account = alice,
+                executor = pool,
+                nowMillis = 200_000L,
+                dataSource = slowDs,
+                visibleAccountsProvider = { arrayOf(alice) },
+                broadcastSender = { _, _ -> }
+            )
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            val f2 = MdiProfileSyncManager.syncAccountFuture(
+                context = context,
+                account = alice,
+                executor = pool,
+                nowMillis = 200_100L,
+                dataSource = slowDs,
+                visibleAccountsProvider = { arrayOf(alice) },
+                broadcastSender = { _, _ -> }
+            )
+            gate.countDown()
+            assertEquals("Alice Coalesced", f1.get(5, TimeUnit.SECONDS).person_response[0].person!!.name[0].display_name)
+            assertEquals("Alice Coalesced", f2.get(5, TimeUnit.SECONDS).person_response[0].person!!.name[0].display_name)
+            assertEquals("Concurrent calls for the same account must coalesce into 1 fetch", 1, coalescedFetches)
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun tinyImageUnder32PxScalesSafelyAndOnlyImplementedFeatureIsAdvertised() {
+        val tinyBitmap = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+        try {
+            tinyBitmap.eraseColor(Color.RED)
+            val encoded = MdiProfileSyncManager.encodeScaledBitmap(tinyBitmap, 64)
+            assertNotNull("16x16 bitmap must encode cleanly without IllegalArgumentException", encoded)
+            assertTrue(encoded!!.isNotEmpty())
+        } finally {
+            tinyBitmap.recycle()
+        }
+
+        val featureNames = MDI_SYNC_FEATURES.map { it.name }.toSet()
+        assertEquals(setOf("mdisync_profile_backend"), featureNames)
+    }
+
+    @Test
     fun concurrentSyncsAndRemovedAccountCleanupAreSafe() {
         val alice = Account("alice@gmail.com", "com.google")
         val bob = Account("bob@gmail.com", "com.google")
         val ds = fakeDataSource(
             profile = OwnerProfileSnapshot("1", "Alice", "Alice", "A", "https://example.com/a.jpg"),
-            photosByUrl = mapOf("https://example.com/a.jpg?sz=512" to "IMG".toByteArray())
+            photosByUrl = mapOf("https://example.com/a.jpg?sz=512" to createTestPngBytes(Color.BLUE))
         )
         val pool = Executors.newFixedThreadPool(4)
         val latch = CountDownLatch(8)
