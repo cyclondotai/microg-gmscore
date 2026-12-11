@@ -1,1 +1,3 @@
 /.cxx
+!/src/main/cpp/stub/build/
+!/src/main/cpp/stub/build/build_config.h
