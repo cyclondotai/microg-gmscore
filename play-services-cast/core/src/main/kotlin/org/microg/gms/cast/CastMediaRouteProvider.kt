@@ -261,11 +261,10 @@ class CastMediaRouteProvider internal constructor(
         controlFilters.add(categoryFilter(CastMediaControlIntent.CATEGORY_CAST))
         if (supportsRemotePlayback) {
             controlFilters.addAll(REMOTE_PLAYBACK_FILTERS)
-            if (hasVideo) controlFilters.add(categoryFilter(CastControlCategory.FEATURE_REMOTE_VIDEO_PLAYBACK))
+            // MediaRouter2Utils automatically adds REMOTE_VIDEO_PLAYBACK / REMOTE_AUDIO_PLAYBACK from deviceType
+            // (DEVICE_TYPE_TV / DEVICE_TYPE_SPEAKER), so adding them here duplicates them in MediaRoute2Info.features.
             if (isGroup) {
                 controlFilters.add(categoryFilter(CastControlCategory.FEATURE_REMOTE_GROUP_PLAYBACK))
-            } else if (hasAudio) {
-                controlFilters.add(categoryFilter(CastControlCategory.FEATURE_REMOTE_AUDIO_PLAYBACK))
             }
         }
         categories.mapTo(controlFilters) { categoryFilter(it) }

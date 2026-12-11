@@ -452,10 +452,8 @@ class CastMediaRouteProviderTest {
             CastMediaControlIntent.CATEGORY_CAST, CastMediaControlIntent.categoryForCast(APP_A), CastMediaControlIntent.CATEGORY_CAST_REMOTE_PLAYBACK,
             MediaControlIntent.CATEGORY_REMOTE_PLAYBACK, MediaRoute2Info.FEATURE_REMOTE_PLAYBACK
         )
-        val video = MediaRoute2Info.FEATURE_REMOTE_VIDEO_PLAYBACK
-        val audio = MediaRoute2Info.FEATURE_REMOTE_AUDIO_PLAYBACK
-        assertEquals(common + video + audio, route(TV_ID).categories)
-        assertEquals(common + audio, route(SPEAKER_ID).categories)
+        assertEquals(common, route(TV_ID).categories)
+        assertEquals(common, route(SPEAKER_ID).categories)
         assertEquals(common + "android.media.route.feature.REMOTE_GROUP_PLAYBACK", route(GROUP_ID).categories)
         for (id in listOf(TV_ID, SPEAKER_ID, GROUP_ID)) {
             assertEquals(setOf(id), route(id).deduplicationIds)

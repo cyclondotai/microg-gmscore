@@ -108,8 +108,11 @@ class CastMediaRouteProviderServiceTest {
         )
         val audio = MediaRoute2Info.FEATURE_REMOTE_AUDIO_PLAYBACK
         assertEquals(common + audio + MediaRoute2Info.FEATURE_REMOTE_VIDEO_PLAYBACK, tv.features.toSet())
+        assertEquals(tv.features.distinct(), tv.features)
         assertEquals(common + audio, speaker.features.toSet())
+        assertEquals(speaker.features.distinct(), speaker.features)
         assertEquals(common + "android.media.route.feature.REMOTE_GROUP_PLAYBACK", group.features.toSet())
+        assertEquals(group.features.distinct(), group.features)
         assertEquals(listOf(20, 50, 50), listOf(tv, speaker, group).map { it.volumeMax })
         assertEquals(listOf(MediaRoute2Info.TYPE_REMOTE_TV, MediaRoute2Info.TYPE_REMOTE_SPEAKER, MediaRoute2Info.TYPE_GROUP), listOf(tv, speaker, group).map { it.type })
         assertEquals(listOf("Chromecast Ultra", "Nest Audio", "Google Cast Group"), listOf(tv, speaker, group).map { it.description.toString() })
