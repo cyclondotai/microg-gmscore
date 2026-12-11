@@ -37,14 +37,12 @@ class MdiProfileInternalSyncReceiver : BroadcastReceiver() {
         if (accountName.isNullOrBlank()) return
         val accountType = intent.getStringExtra(EXTRA_ACCOUNT_TYPE) ?: AuthConstants.DEFAULT_ACCOUNT_TYPE
         val refreshRemote = intent.getBooleanExtra(EXTRA_REFRESH_REMOTE, true)
-        val pendingResult = goAsync()
+        // Dispatch without holding goAsync() across network I/O so slow HTTP timeouts cannot trigger a broadcast ANR.
         MdiProfileSyncManager.executeBackgroundSyncInCurrentProcess(
             context = context,
             account = Account(accountName, accountType),
             refreshRemote = refreshRemote
-        ) {
-            pendingResult?.finish()
-        }
+        )
     }
 
     companion object {

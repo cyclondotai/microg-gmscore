@@ -98,7 +98,6 @@ internal class MdiSyncServiceImpl(
             context = ctx,
             account = acct,
             executor = exec,
-            nowMillis = System.currentTimeMillis(),
             minFreshnessMillis = minFreshnessMillis
         ).thenApply { it.encode() }
     }
@@ -124,7 +123,7 @@ internal class MdiSyncServiceImpl(
         if (callbacks == null) return
         val replyMeta = replyMetadata(apiMetadata)
         if (request == null) {
-            deliver(callbacks, Status(MDI_STATUS_MALFORMED_REQUEST, "Given request is malformed!"), null, replyMeta)
+            deliver(callbacks, Status(MDI_STATUS_MALFORMED_REQUEST, "Given request is malformed!"), null, ApiMetadata.SKIP)
             return
         }
         val op = request.operation
@@ -133,7 +132,7 @@ internal class MdiSyncServiceImpl(
                 callbacks,
                 Status(MDI_STATUS_UNSUPPORTED_OPERATION, "Unknown or unsupported sync operation requested!"),
                 null,
-                replyMeta
+                ApiMetadata.SKIP
             )
             return
         }
@@ -143,7 +142,7 @@ internal class MdiSyncServiceImpl(
                 callbacks,
                 Status(MDI_STATUS_AUTH_ERROR, "Sync failed with an authentication error!"),
                 null,
-                replyMeta
+                ApiMetadata.SKIP
             )
             return
         }
@@ -199,19 +198,19 @@ internal class MdiSyncServiceImpl(
         replyMeta: ApiMetadata
     ) {
         when (t) {
-            is MdiSyncException -> deliver(callbacks, Status(t.statusCode, t.message), null, replyMeta)
+            is MdiSyncException -> deliver(callbacks, Status(t.statusCode, t.message), null, ApiMetadata.SKIP)
             is InterruptedException -> {
                 Thread.currentThread().interrupt()
-                deliver(callbacks, Status(CommonStatusCodes.INTERRUPTED, "Sync was interrupted!"), null, replyMeta)
+                deliver(callbacks, Status(CommonStatusCodes.INTERRUPTED, "Sync was interrupted!"), null, ApiMetadata.SKIP)
             }
-            is IOException -> deliver(callbacks, Status(CommonStatusCodes.NETWORK_ERROR, "Sync failed with a network error!"), null, replyMeta)
+            is IOException -> deliver(callbacks, Status(CommonStatusCodes.NETWORK_ERROR, "Sync failed with a network error!"), null, ApiMetadata.SKIP)
             is OutOfMemoryError -> {
                 Log.w(TAG, "MdiSync op=$op hit OOM for $packageName", t)
-                deliver(callbacks, Status(CommonStatusCodes.INTERNAL_ERROR, "Sync failed with an internal error!"), null, replyMeta)
+                deliver(callbacks, Status(CommonStatusCodes.INTERNAL_ERROR, "Sync failed with an internal error!"), null, ApiMetadata.SKIP)
             }
             else -> {
                 Log.w(TAG, "MdiSync op=$op failed for $packageName", t)
-                deliver(callbacks, Status(CommonStatusCodes.INTERNAL_ERROR, "Sync failed with an internal error!"), null, replyMeta)
+                deliver(callbacks, Status(CommonStatusCodes.INTERNAL_ERROR, "Sync failed with an internal error!"), null, ApiMetadata.SKIP)
             }
         }
     }

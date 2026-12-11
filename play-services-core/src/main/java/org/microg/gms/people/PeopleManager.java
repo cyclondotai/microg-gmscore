@@ -83,13 +83,21 @@ public class PeopleManager {
         public final String givenName;
         public final String familyName;
         public final String avatarUrl;
+        public final boolean isDasher;
+        public final String dasherDomain;
 
         public OwnerProfile(String gaiaId, String displayName, String givenName, String familyName, String avatarUrl) {
+            this(gaiaId, displayName, givenName, familyName, avatarUrl, false, null);
+        }
+
+        public OwnerProfile(String gaiaId, String displayName, String givenName, String familyName, String avatarUrl, boolean isDasher, String dasherDomain) {
             this.gaiaId = gaiaId;
             this.displayName = displayName;
             this.givenName = givenName;
             this.familyName = familyName;
             this.avatarUrl = avatarUrl;
+            this.isDasher = isDasher;
+            this.dasherDomain = dasherDomain;
         }
     }
 
@@ -99,12 +107,16 @@ public class PeopleManager {
         Cursor cursor = databaseHelper.getOwner(accountName);
         try {
             if (cursor.moveToNext()) {
+                int dasherIdx = cursor.getColumnIndex("is_dasher");
+                boolean isDasher = dasherIdx >= 0 && !cursor.isNull(dasherIdx) && cursor.getInt(dasherIdx) != 0;
                 return new OwnerProfile(
                         getNullableString(cursor, "gaia_id"),
                         getNullableString(cursor, "display_name"),
                         getNullableString(cursor, "given_name"),
                         getNullableString(cursor, "family_name"),
-                        getNullableString(cursor, "avatar")
+                        getNullableString(cursor, "avatar"),
+                        isDasher,
+                        getNullableString(cursor, "dasher_domain")
                 );
             }
             return null;
@@ -139,11 +151,22 @@ public class PeopleManager {
         if (!network) return null;
         try {
             URLConnection conn = new URL(url).openConnection();
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(15000);
             conn.setDoInput(true);
             byte[] bytes = Utils.readStreamToEnd(conn.getInputStream());
-            FileOutputStream outputStream = new FileOutputStream(file);
-            outputStream.write(bytes);
-            outputStream.close();
+            File tmp = new File(file.getParentFile(), file.getName() + ".tmp." + System.nanoTime());
+            try (FileOutputStream outputStream = new FileOutputStream(tmp)) {
+                outputStream.write(bytes);
+                outputStream.flush();
+            }
+            if (!tmp.renameTo(file)) {
+                if (!file.delete() || !tmp.renameTo(file)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    tmp.delete();
+                    return null;
+                }
+            }
             return file;
         } catch (Exception e) {
             Log.w(TAG, e);
@@ -213,6 +236,13 @@ public class PeopleManager {
             if (info.has("name")) contentValues.put("display_name", info.getString("name"));
             if (info.has("given_name")) contentValues.put("given_name", info.getString("given_name"));
             if (info.has("family_name")) contentValues.put("family_name", info.getString("family_name"));
+            if (info.has("hd") && !info.isNull("hd")) {
+                String hd = info.getString("hd");
+                if (!hd.isEmpty()) {
+                    contentValues.put("is_dasher", 1);
+                    contentValues.put("dasher_domain", hd);
+                }
+            }
             contentValues.put("last_sync_start_time", System.currentTimeMillis());
             contentValues.put("last_sync_finish_time", System.currentTimeMillis());
             contentValues.put("last_successful_sync_time", System.currentTimeMillis());

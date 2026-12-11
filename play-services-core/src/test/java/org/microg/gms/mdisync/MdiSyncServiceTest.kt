@@ -504,6 +504,7 @@ class MdiSyncServiceTest {
             return requireNotNull(got)
         }
 
+        // Ops 2/3 (write mutations) are not yet implemented and return 38001 alongside unknown/GIS ops.
         assertEquals(MDI_STATUS_MALFORMED_REQUEST, callSync(null).statusCode)
         for (unsupportedOp in listOf(
             SyncRequest.OPERATION_UNKNOWN,
@@ -651,23 +652,119 @@ class MdiSyncServiceTest {
         assertEquals("Alice Updated", afterPhotoFail.get_people_response!!.person_response[0].person!!.name[0].display_name)
         assertEquals(CommonStatusCodes.SUCCESS, openMobStoreBytes(mobStore, goodUri).first.statusCode)
 
-        // 4. First sync for a fresh account where photo download returns non-image HTML -> throws NETWORK_ERROR (never saves HTML as avatar)
+        // 4. First sync for a fresh account where photo download returns non-image HTML -> matches stock GMS gbtz.d:
+        // persists Charlie's name & Photo.url with photo_uris = null (never saves HTML as avatar, never blocks name!)
         val charlie = Account("charlie@gmail.com", "com.google")
-        val firstFailEx = assertThrows(MdiSyncException::class.java) {
-            MdiProfileSyncManager.syncAccount(
-                context = context,
-                account = charlie,
-                nowMillis = 40_000L,
-                dataSource = fakeDataSource(
-                    profile = OwnerProfileSnapshot("999", "Charlie", "Charlie", null, urlV2),
-                    photosByUrl = mapOf(highResV2 to "<html>not-an-image</html>".toByteArray())
-                ),
-                visibleAccountsProvider = { arrayOf(alice, charlie) },
-                broadcastSender = { _, _ -> }
+        val charlieResp = MdiProfileSyncManager.syncAccount(
+            context = context,
+            account = charlie,
+            nowMillis = 40_000L,
+            dataSource = fakeDataSource(
+                profile = OwnerProfileSnapshot("999", "Charlie", "Charlie", null, urlV2),
+                photosByUrl = mapOf(highResV2 to "<html>not-an-image</html>".toByteArray())
+            ),
+            visibleAccountsProvider = { arrayOf(alice, charlie) },
+            broadcastSender = { _, _ -> }
+        )
+        assertEquals("Charlie", charlieResp.person_response[0].person!!.name[0].display_name)
+        assertEquals(urlV2, charlieResp.person_response[0].person!!.photo[0].url)
+        val charlieStored = MdiProfileSyncManager.readStoredProfileInfo(context, charlie)!!
+        assertNull("Non-image HTTP 200 payload must never be stored in photo_uris", charlieStored.photo_uris)
+        val charlieImgs = MobStoreUriResolver.profilePublicDir(context, charlie)
+            .listFiles { f -> f.name.endsWith(".img") }.orEmpty()
+        assertTrue("Non-image HTTP 200 payload must never create .img files", charlieImgs.isEmpty())
+    }
+
+    @Test
+    fun degradedFallbackPhotoUpgradesWhenHighResRecoversAndOwnerUserTypesAndPathFifeWork() {
+        // 1. Legacy path-style FIFE URL resizes segment in place instead of appending =s512-c
+        assertEquals(
+            "https://lh3.googleusercontent.com/-abc/AAA/BBB/s512-c/photo.jpg",
+            MdiProfileSyncManager.buildSizedPhotoUrl(
+                "https://lh3.googleusercontent.com/-abc/AAA/BBB/s96-c/photo.jpg",
+                512
             )
-        }
-        assertEquals(CommonStatusCodes.NETWORK_ERROR, firstFailEx.statusCode)
-        assertNull(MdiProfileSyncManager.readStoredProfileInfo(context, charlie))
+        )
+
+        // 2. Owner user types derived from Workspace (4), child (7), and Google One (10)
+        assertEquals(
+            listOf(OWNER_USER_TYPE_WORKSPACE, OWNER_USER_TYPE_CHILD, OWNER_USER_TYPE_GOOGLE_ONE),
+            MdiProfileSyncManager.deriveOwnerUserTypes(
+                isDasher = true,
+                dasherDomain = "cyclon.ai",
+                servicesCsv = "mail,uca,googleone,hosted_or_google"
+            )
+        )
+        assertTrue(
+            "Consumer hosted_or_google alone must not be flagged as Workspace",
+            MdiProfileSyncManager.deriveOwnerUserTypes(
+                isDasher = false,
+                dasherDomain = null,
+                servicesCsv = "mail,hosted_or_google"
+            ).isEmpty()
+        )
+
+        // 3. Degraded 96px fallback is stored with photo_lowres_ prefix and upgrades on next sync
+        val alice = Account("alice@gmail.com", "com.google")
+        val rawUrl = "https://lh3.googleusercontent.com/a/ACg8ocUpgrade=s96-c"
+        val highResUrl = MdiProfileSyncManager.buildSizedPhotoUrl(rawUrl, 512)
+        val lowResPng = createTestPngBytes(Color.YELLOW)
+        val highResPng = createTestPngBytes(Color.CYAN)
+
+        MdiProfileSyncManager.syncAccount(
+            context = context,
+            account = alice,
+            nowMillis = 10_000L,
+            dataSource = fakeDataSource(
+                profile = OwnerProfileSnapshot("123", "Alice", "Alice", null, rawUrl, isDasher = true, dasherDomain = "cyclon.ai"),
+                photosByUrl = mapOf(rawUrl to lowResPng)
+            ),
+            visibleAccountsProvider = { arrayOf(alice) },
+            broadcastSender = { _, _ -> }
+        )
+        val lowResStored = MdiProfileSyncManager.readStoredProfileInfo(context, alice)!!
+        assertTrue(lowResStored.photo_uris!!.large_photo_uri!!.contains("photo_lowres_"))
+        assertEquals(
+            listOf(OWNER_USER_TYPE_WORKSPACE),
+            lowResStored.get_people_response!!.person_response[0].person!!.read_only_profile_info[0].owner_user_type
+        )
+
+        // Next sync with same URL retries high-res because stored files are degraded photo_lowres_
+        MdiProfileSyncManager.syncAccount(
+            context = context,
+            account = alice,
+            nowMillis = 20_000L,
+            dataSource = fakeDataSource(
+                profile = OwnerProfileSnapshot("123", "Alice", "Alice", null, rawUrl, isDasher = true, dasherDomain = "cyclon.ai"),
+                photosByUrl = mapOf(highResUrl to highResPng)
+            ),
+            visibleAccountsProvider = { arrayOf(alice) },
+            broadcastSender = { _, _ -> }
+        )
+        val upgradedStored = MdiProfileSyncManager.readStoredProfileInfo(context, alice)!!
+        assertFalse(upgradedStored.photo_uris!!.large_photo_uri!!.contains("photo_lowres_"))
+        assertNotEquals(lowResStored.photo_uris!!.large_photo_uri, upgradedStored.photo_uris!!.large_photo_uri)
+
+        // 4. last_sync_time is stamped at completion time (not start time)
+        var currentTime = 50_000L
+        MdiProfileSyncManager.syncAccount(
+            context = context,
+            account = alice,
+            clock = { currentTime },
+            dataSource = object : MdiProfileDataSource {
+                override fun fetchProfile(context: Context, account: Account): OwnerProfileSnapshot {
+                    currentTime = 55_000L
+                    return OwnerProfileSnapshot("123", "Alice", "Alice", null, rawUrl)
+                }
+                override fun readCachedProfile(context: Context, account: Account): OwnerProfileSnapshot? = null
+                override fun downloadPhoto(url: String): ByteArray = highResPng
+                override fun readCachedPhoto(context: Context, account: Account): ByteArray? = null
+            },
+            visibleAccountsProvider = { arrayOf(alice) },
+            broadcastSender = { _, _ -> }
+        )
+        val ts = MdiProfileSyncManager.readStoredProfileInfo(context, alice)!!.last_sync_time!!
+        assertEquals(55L, ts.seconds)
     }
 
     @Test

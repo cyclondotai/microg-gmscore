@@ -30,7 +30,7 @@ import java.io.RandomAccessFile;
  */
 @Hide
 public class TeleportingSyncRequest extends AbstractSafeParcelable {
-    private static final int MAX_TELEPORT_BYTES = 1024 * 1024;
+    private static final int MAX_TELEPORT_BYTES = 16 * 1024 * 1024;
 
     @Nullable
     public final SyncRequest syncRequest;
