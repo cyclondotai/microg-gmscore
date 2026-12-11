@@ -6,6 +6,7 @@
 package org.microg.gms.cast.protocol
 
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 
 /** An app that runs on a receiver. */
@@ -119,6 +120,16 @@ data class CastMultizoneStatus(val devices: List<Device>, val isMultichannel: Bo
             isMultichannel = json.optBoolean("isMultichannel", false)
         )
     }
+}
+
+/** Returns `null` if this is not a JSON object. */
+internal fun parseJsonObject(text: String): JSONObject? = try {
+    JSONObject(text)
+} catch (e: JSONException) {
+    null
+} catch (e: StackOverflowError) {
+    // The parser is recursive, and there is no limit to how deep JSON may be nested
+    null
 }
 
 internal fun JSONArray?.objects(): List<JSONObject> = if (this == null) emptyList() else (0 until length()).mapNotNull { optJSONObject(it) }

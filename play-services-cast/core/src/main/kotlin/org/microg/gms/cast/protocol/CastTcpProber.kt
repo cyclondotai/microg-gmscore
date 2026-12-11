@@ -144,7 +144,6 @@ class CastTcpProber(
 
         fun connect(): Int {
             transport.connect()
-            failure = CastStatusCodes.TIMEOUT
             if (!connected.await(CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)) return CastStatusCodes.TIMEOUT
             if (transport.state != CastV2Transport.State.CONNECTED) return failure
             val payload = JSONObject().put("type", "CONNECT").put("package", PACKAGE_NAME).put("origin", JSONObject()).toString()

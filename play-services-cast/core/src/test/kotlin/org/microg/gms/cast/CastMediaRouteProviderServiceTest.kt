@@ -30,6 +30,7 @@ import org.robolectric.annotation.Config
 import org.w3c.dom.Element
 import java.io.File
 import java.net.InetAddress
+import java.net.ServerSocket
 import javax.xml.parsers.DocumentBuilderFactory
 
 @RunWith(RobolectricTestRunner::class)
@@ -72,13 +73,13 @@ class CastMediaRouteProviderServiceTest {
     }
 
     /** The devices of `CastLab`. */
-    private fun announceAll() {
+    private fun announceAll(tvPort: Int = unusedPort()) {
         // There is no need to ask them
         val app = CastMediaControlIntent.DEFAULT_MEDIA_RECEIVER_APPLICATION_ID
         for (id in listOf("tv", "speaker")) CastAppAvailabilityCache.instance.putAll(id, mapOf(app to true))
         CastAppAvailabilityCache.instance.putAll("legacy", mapOf(app to false))
         network.announce(
-            castService("TV", castRecords("tv", "Living Room TV") + ("ca" to "5"), InetAddress.getByName(LOCALHOST), unusedPort()),
+            castService("TV", castRecords("tv", "Living Room TV") + ("ca" to "5"), InetAddress.getByName(LOCALHOST), tvPort),
             castService("Speaker", castRecords("speaker", "Kitchen Speaker", model = "Nest Audio") + ("ca" to "4"), port = 8010),
             castService("Group", castRecords("group", "Home Group", model = "Google Cast Group") + ("ca" to "36"), port = 32123),
             castService("Legacy", castRecords("legacy", "Legacy Display") + ("ca" to "5"))
@@ -103,11 +104,11 @@ class CastMediaRouteProviderServiceTest {
         val routes = router.routes()
         val (tv, speaker, group) = listOf("Living Room TV", "Kitchen Speaker", "Home Group").map { routes[it]!! }
         val common = setOf(
-            category, CastMediaControlIntent.CATEGORY_CAST, CastMediaControlIntent.CATEGORY_CAST_REMOTE_PLAYBACK, MediaRoute2Info.FEATURE_REMOTE_PLAYBACK,
-            MediaRoute2Info.FEATURE_REMOTE_AUDIO_PLAYBACK
+            category, CastMediaControlIntent.CATEGORY_CAST, CastMediaControlIntent.CATEGORY_CAST_REMOTE_PLAYBACK, MediaRoute2Info.FEATURE_REMOTE_PLAYBACK
         )
-        assertEquals(common + MediaRoute2Info.FEATURE_REMOTE_VIDEO_PLAYBACK, tv.features.toSet())
-        assertEquals(common, speaker.features.toSet())
+        val audio = MediaRoute2Info.FEATURE_REMOTE_AUDIO_PLAYBACK
+        assertEquals(common + audio + MediaRoute2Info.FEATURE_REMOTE_VIDEO_PLAYBACK, tv.features.toSet())
+        assertEquals(common + audio, speaker.features.toSet())
         assertEquals(common + "android.media.route.feature.REMOTE_GROUP_PLAYBACK", group.features.toSet())
         assertEquals(listOf(20, 50, 50), listOf(tv, speaker, group).map { it.volumeMax })
         assertEquals(listOf(MediaRoute2Info.TYPE_REMOTE_TV, MediaRoute2Info.TYPE_REMOTE_SPEAKER, MediaRoute2Info.TYPE_GROUP), listOf(tv, speaker, group).map { it.type })
@@ -129,7 +130,9 @@ class CastMediaRouteProviderServiceTest {
     fun `output switcher can select and release routes`() {
         val router = bindMediaRouter2()
         router.request(MediaRoute2Info.FEATURE_REMOTE_PLAYBACK)
-        announceAll()
+        // It never answers, the connection would otherwise fail at some point
+        val tv = ServerSocket(0, 1, InetAddress.getByName(LOCALHOST))
+        announceAll(tv.localPort)
         val route = router.routes()["Living Room TV"]!!
         router.createSession(route.id)
         val session: RoutingSessionInfo = router.allSessionInfo.single()
@@ -141,6 +144,7 @@ class CastMediaRouteProviderServiceTest {
         idleMain()
         assertEquals(emptyList<RoutingSessionInfo>(), router.allSessionInfo)
         eventually("connection to be closed") { CastSessionRegistry.getSession("tv") == null }
+        tv.close()
         controller.destroy()
         idleMain()
     }

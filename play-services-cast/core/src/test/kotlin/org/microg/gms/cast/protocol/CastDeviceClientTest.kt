@@ -111,6 +111,9 @@ class CastDeviceClientTest {
         assertEquals("org.example", connect.json!!.getJSONObject("origin").getString("package"))
         assertTrue(connect.json.getString("userAgent").startsWith("Android CastSDK,"))
         assertEquals(1, connect.json.getJSONObject("senderInfo").getInt("platform"))
+        assertEquals(3, connect.json.getInt("protocolVersion"))
+        assertFalse(connect.json.getBoolean("multiplexed"))
+        assertFalse(connect.json.has("connType"))
     }
 
     @Test
@@ -142,6 +145,7 @@ class CastDeviceClientTest {
         assertEquals(1, pool.connectionCount)
         assertEquals(1, receiver.connections.size)
         assertNotEquals(first.sourceId, second.sourceId)
+        eventually { receiver.awaitConnection().virtualConnections.size >= 2 }
         assertEquals(listOf(first.sourceId, second.sourceId), receiver.awaitConnection().virtualConnections.map { it.first })
 
         // Both see what the other does, but only one uses the app
@@ -171,14 +175,14 @@ class CastDeviceClientTest {
 
         // The connection lasts as long as anyone uses it
         first.disconnect()
-        eventually { connection.virtualConnections.none { it.first == first.sourceId } }
-        assertEquals(2, connection.virtualConnections.size)
+        eventually { connection.virtualConnections.none { it == first.sourceId to transportId } }
+        assertEquals(listOf(second.sourceId to "receiver-0", second.sourceId to transportId), connection.virtualConnections.filter { it.first == second.sourceId })
         assertTrue(connection.isOpen)
         value<CastReceiverStatus> { second.getStatus(it) }
         second.disconnect()
         eventually { !connection.isOpen }
         assertEquals(0, pool.connectionCount)
-        assertEquals(emptyList<Any>(), connection.virtualConnections)
+        assertEquals(emptyList<Any>(), connection.virtualConnections.filter { it.second == transportId })
         assertEquals("App keeps running", DEFAULT_MEDIA_RECEIVER, receiver.app?.getString("appId"))
     }
 
@@ -554,6 +558,23 @@ class CastDeviceClientTest {
         assertTrue(volumes.toString(), volumes.size in 2..9)
         val levels = volumes.filter { it.has("level") }.map { it.getDouble("level") }
         assertEquals(levels.sortedDescending(), levels)
+    }
+
+    @Test
+    fun `volume builds on the previous change`() {
+        val client = connected()
+        eventually { recorder.statuses.isNotEmpty() }
+        receiver.volumeDelayMs = 50
+        client.setVolume(0.35)
+        client.setMute(true)
+        eventually { receiver.level == 0.35 && receiver.muted }
+        client.setVolume(0.4)
+        client.setMute(false)
+        eventually { receiver.level == 0.4 && !receiver.muted }
+        assertEquals(
+            listOf("0.5 false", "0.35 false", "0.35 true", "0.4 true"),
+            receiver.received(CastNamespaces.RECEIVER, "SET_VOLUME").map { it.json!!.getJSONObject("expectedVolume") }.map { "${it.get("level")} ${it.get("muted")}" }
+        )
     }
 
     @Test

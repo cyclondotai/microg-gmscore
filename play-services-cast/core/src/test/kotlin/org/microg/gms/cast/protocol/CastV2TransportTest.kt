@@ -178,6 +178,50 @@ class CastV2TransportTest {
     }
 
     @Test
+    fun `invalid JSON is ignored`() {
+        val transport = connected()
+        transport.open()
+        val connection = receiver.awaitConnection()
+        receiver.answerRequests = false
+        var result: CastResult<JSONObject>? = null
+        transport.request("s-1", "receiver-0", CastNamespaces.RECEIVER, getStatus()) { result = it }
+        receiver.awaitReceived(CastNamespaces.RECEIVER, "GET_STATUS")
+        // The parser is recursive
+        val nested = "[".repeat(60_000)
+        val invalid = listOf("", "null", "[]", "5", "{", "\"text\"", "{\"requestId\":", "{\"requestId\":{}}", "{\"requestId\":\"1e999\"}", nested, "{\"a\":$nested", "{\"requestId\":1,\"status\":$nested")
+        for (namespace in listOf(CastNamespaces.RECEIVER, CastNamespaces.HEARTBEAT, CastNamespaces.CONNECTION, CastNamespaces.MULTIZONE)) {
+            for (text in invalid) connection.send(CastMessage("receiver-0", "s-1", namespace, text))
+        }
+        eventually { recorder.messages.size == 2 * invalid.size }
+        assertEquals(null, result)
+        connection.send("receiver-0", "s-1", CastNamespaces.RECEIVER, JSONObject().put("type", "RECEIVER_STATUS").put("requestId", 1))
+        eventually { result as? CastResult.Success }
+        assertEquals(listOf("connected"), recorder.events)
+    }
+
+    @Test
+    fun `invalid device authentication does not end the connection`() {
+        val noise = java.util.Random(1)
+        fun garbage(size: Int) = ByteArray(size).also { noise.nextBytes(it) }
+        val valid = receiver.identity.certificate.encoded
+        val responses = listOf(
+            ByteArray(0), garbage(1), garbage(1000), DeviceAuthMessage.Response().encode(),
+            DeviceAuthMessage.Response(signature = garbage(256), clientAuthCertificate = garbage(500)).encode(),
+            DeviceAuthMessage.Response(signature = garbage(256), clientAuthCertificate = "-----BEGIN CERTIFICATE-----".toByteArray()).encode(),
+            DeviceAuthMessage.Response(signature = garbage(256), clientAuthCertificate = valid.copyOf(valid.size - 5)).encode(),
+            DeviceAuthMessage.Response(signature = ByteArray(0), clientAuthCertificate = valid, intermediateCertificates = listOf(ByteArray(0))).encode(),
+            DeviceAuthMessage.Response(signature = garbage(3), clientAuthCertificate = valid, signatureAlgorithm = 99, hashAlgorithm = -1).encode()
+        )
+        connected()
+        val connection = receiver.awaitConnection()
+        for (response in responses) connection.send(CastMessage("receiver-0", "sender-0", CastNamespaces.DEVICE_AUTH, response))
+        connection.send(CastMessage("receiver-0", "sender-0", CastNamespaces.DEVICE_AUTH, "text"))
+        connection.send(CastMessage("app", "sender-0", "urn:x-cast:test", "still there"))
+        eventually { recorder.messages.any { it.payloadUtf8 == "still there" } }
+        assertEquals(listOf("connected"), recorder.events)
+    }
+
+    @Test
     fun `binary messages are received and sent`() {
         val transport = connected()
         receiver.awaitConnection().send(CastMessage("app", "s-1", "urn:x-cast:test", byteArrayOf(0, -1)))
@@ -303,8 +347,9 @@ class CastV2TransportTest {
         val connection = eventually { receiver.openConnections.firstOrNull { it.virtualConnections.size == 2 } }
         transport.close()
         eventually { !connection.isOpen }
-        assertEquals(emptyList<Any>(), connection.virtualConnections)
-        assertEquals(2, receiver.received(CastNamespaces.CONNECTION, "CLOSE").size)
+        // Only the one with the app. Receivers may end the whole connection if it is the one with the receiver.
+        assertEquals(listOf("s-1" to "receiver-0"), connection.virtualConnections)
+        assertEquals("app-1", receiver.received(CastNamespaces.CONNECTION, "CLOSE").single().message.destinationId)
         assertEquals(listOf("connected"), recorder.events)
     }
 

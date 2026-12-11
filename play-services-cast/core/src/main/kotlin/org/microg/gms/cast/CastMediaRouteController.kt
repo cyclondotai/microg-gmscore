@@ -31,7 +31,7 @@ class CastMediaRouteController internal constructor(
     private val connectionPool: () -> CastConnectionPool
 ) : MediaRouteProvider.RouteController() {
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val deviceId = device.deviceId
+    internal val deviceId: String = device.deviceId
     private val volumeMax = CastMediaRouteProvider.volumeMax(device)
     private var connection: Connection? = null
 

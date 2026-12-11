@@ -140,7 +140,9 @@ class CastMediaRouteControllerTest {
         announce()
         receiver.answerRequests = false
         controller().onSelect()
-        awaitRoute("connecting") { it.connectionState != MediaRouter.RouteInfo.CONNECTION_STATE_DISCONNECTED }
+        // Right away, and the volume can be changed already. This is what others see when they learn that the route was selected.
+        assertEquals(MediaRouter.RouteInfo.CONNECTION_STATE_CONNECTING, route()!!.connectionState)
+        assertEquals(MediaRouter.RouteInfo.PLAYBACK_VOLUME_VARIABLE, route()!!.volumeHandling)
         // There is no status
         val route = awaitRoute("connected") { it.connectionState == MediaRouter.RouteInfo.CONNECTION_STATE_CONNECTED }
         assertEquals(0, route.volume)
@@ -359,6 +361,8 @@ class CastMediaRouteControllerTest {
         // Not by making it even quieter
         controller.onUpdateVolume(-1)
         eventually { receiver.level in 0.4499..0.4501 }
+        // What is shown next is based on this
+        eventually { CastSessionRegistry.getSession(ID)!!.volume in 0.4499..0.4501 }
         assertTrue(receiver.muted)
         controller.onUpdateVolume(1)
         eventually { !receiver.muted }

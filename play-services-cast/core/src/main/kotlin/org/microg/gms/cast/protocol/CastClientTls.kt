@@ -395,7 +395,7 @@ object CastDeviceAuth {
         if (response.senderNonce.isNotEmpty() && !Arrays.equals(response.senderNonce, nonce)) return Result.NONCE_MISMATCH
         val chain = try {
             (listOf(response.clientAuthCertificate) + response.intermediateCertificates).map { parseCertificate(it) }
-        } catch (e: CertificateException) {
+        } catch (e: Exception) {
             return Result.INVALID_RESPONSE
         }
         return try {

@@ -299,11 +299,12 @@ class CastDeviceClient internal constructor(
         timeoutMs: Long = pool.config.requestTimeoutMs,
         accept: (JSONObject) -> Boolean = { true },
         callback: (CastResult<JSONObject>) -> Unit
-    ) = CastExecutors.onControl {
+    ) = CastExecutors.runOnControl {
+        // Must be sent before anything that was asked for later happens. For example, an app is stopped right before disconnecting.
         val connection = connection
         if (connection == null) {
-            callback(CastResult.Failure(CastStatusCodes.NETWORK_ERROR))
-            return@onControl
+            CastExecutors.onControl { callback(CastResult.Failure(CastStatusCodes.NETWORK_ERROR)) }
+            return@runOnControl
         }
         connection.connectVirtual(this, CastV2Transport.PLATFORM_RECEIVER)
         connection.transport.request(
@@ -413,6 +414,8 @@ class CastDeviceClient internal constructor(
         /** The app ended on its own, or was ended by someone else. */
         const val APP_ENDED = 2055
 
+        private const val PROTOCOL_VERSION = 3
+
         private const val RECEIVER_STATUS = "RECEIVER_STATUS"
         private const val LAUNCH_ERROR = "LAUNCH_ERROR"
         private const val INVALID_REQUEST = "INVALID_REQUEST"
@@ -482,6 +485,8 @@ class CastDeviceClient internal constructor(
                         .put("model", Build.MODEL.orEmpty())
                         .put("connectionType", 1)
                 )
+                .put("multiplexed", false)
+                .put("protocolVersion", PROTOCOL_VERSION)
                 .apply { if (connectionType != null) put("connType", connectionType) }
                 .toString()
         }

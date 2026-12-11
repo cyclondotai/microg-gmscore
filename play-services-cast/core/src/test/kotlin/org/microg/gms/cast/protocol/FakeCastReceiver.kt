@@ -72,6 +72,7 @@ class FakeCastReceiver(port: Int = 0) : Closeable {
             } finally {
                 isOpen = false
                 close()
+                accepted.remove(this)
             }
         }
 
@@ -101,11 +102,15 @@ class FakeCastReceiver(port: Int = 0) : Closeable {
     internal val identity = CastClientCertificate.generate(System.currentTimeMillis(), "fake receiver")
     private val sslContext = SSLContext.getInstance("TLS").apply { init(arrayOf(ServerKeyManager(identity)), arrayOf(TrustAll), null) }
     private lateinit var server: ServerSocket
+    private lateinit var acceptor: Thread
     val port: Int
     private val delayed = Executors.newScheduledThreadPool(1, CastExecutors.daemonThreads("FakeReceiver"))
 
     /** All connections there ever were. */
     val connections = CopyOnWriteArrayList<Connection>()
+
+    /** Also those that are not established yet, even though the sender may consider them to be. */
+    private val accepted = CopyOnWriteArrayList<Connection>()
     val received = CopyOnWriteArrayList<Received>()
 
     // Behavior
@@ -151,11 +156,13 @@ class FakeCastReceiver(port: Int = 0) : Closeable {
     /** The only connection there is. */
     fun awaitConnection(): Connection = eventually("connection") { openConnections.singleOrNull() }
 
-    fun dropConnections() = openConnections.forEach { it.close() }
+    fun dropConnections() = accepted.forEach { it.close() }
 
     /** Refuses new connections, and drops those that exist. */
     fun stop() {
         server.close()
+        // Only then nobody can connect anymore
+        acceptor.join()
         dropConnections()
     }
 
@@ -177,7 +184,7 @@ class FakeCastReceiver(port: Int = 0) : Closeable {
             }
         }
         val server = server
-        Thread {
+        acceptor = Thread {
             var id = 0
             try {
                 while (true) {
@@ -192,12 +199,15 @@ class FakeCastReceiver(port: Int = 0) : Closeable {
                     tls.useClientMode = false
                     tls.wantClientAuth = true
                     val connection = Connection(++id, tls)
+                    accepted.add(connection)
+                    // Accepted while this was stopped
+                    if (server.isClosed) connection.close()
                     Thread { connection.run() }.apply { isDaemon = true }.start()
                 }
             } catch (e: Exception) {
                 // Stopped
             }
-        }.apply { isDaemon = true }.start()
+        }.apply { isDaemon = true; start() }
     }
 
     private fun handle(connection: Connection, message: CastMessage) {
@@ -207,7 +217,11 @@ class FakeCastReceiver(port: Int = 0) : Closeable {
         when (message.namespace) {
             CastNamespaces.CONNECTION -> when (received.type) {
                 "CONNECT" -> connection.virtualConnections.add(virtualConnection)
-                "CLOSE" -> connection.virtualConnections.remove(virtualConnection)
+                "CLOSE" -> {
+                    connection.virtualConnections.remove(virtualConnection)
+                    // There are receivers that consider this the end of the whole connection
+                    if (message.destinationId == "receiver-0") connection.close()
+                }
             }
 
             CastNamespaces.HEARTBEAT -> if (received.type == "PING" && answerPings) {

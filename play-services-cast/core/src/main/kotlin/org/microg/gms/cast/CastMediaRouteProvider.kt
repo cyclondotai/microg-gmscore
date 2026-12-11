@@ -214,6 +214,7 @@ class CastMediaRouteProvider internal constructor(
 
     internal fun onControllerDisconnected(controller: CastMediaRouteController) {
         connectedControllers.remove(controller)
+        publishRoutes()
     }
 
     /**
@@ -233,19 +234,20 @@ class CastMediaRouteProvider internal constructor(
     private fun route(device: CastDevice): Route {
         fun isSupported(category: CastControlCategory) = category.criteria.all { availability.isSupported(device, it) == true }
         val session = CastSessionRegistry.getSession(device.deviceId)
-        val isVolumeVariable = session != null && session.state != CastSession.State.CONNECTING && !session.isVolumeFixed
+        val state = session?.state ?: CastSession.State.CONNECTING.takeIf { connectedControllers.any { it.deviceId == device.deviceId } }
         return Route(
             device = device,
             categories = categories.filter { it.isAppSpecific && isSupported(it) }.map { it.name },
             // This does not necessarily have to be known, as long as nobody asked for it
             supportsRemotePlayback = availability.isSupported(device, CastControlCategory.REMOTE_PLAYBACK_APP_ID)
                 ?: categories.none { CastControlCategory.REMOTE_PLAYBACK_APP_ID in it.criteria },
-            connectionState = when (session?.state) {
+            connectionState = when (state) {
                 CastSession.State.CONNECTED -> MediaRouter.RouteInfo.CONNECTION_STATE_CONNECTED
                 CastSession.State.CONNECTING, CastSession.State.SUSPENDED -> MediaRouter.RouteInfo.CONNECTION_STATE_CONNECTING
                 null -> MediaRouter.RouteInfo.CONNECTION_STATE_DISCONNECTED
             },
-            volumeHandling = if (isVolumeVariable) MediaRouter.RouteInfo.PLAYBACK_VOLUME_VARIABLE else MediaRouter.RouteInfo.PLAYBACK_VOLUME_FIXED,
+            // Also while connecting, whoever selects a route would otherwise consider the volume to be fixed
+            volumeHandling = if (state != null && session?.isVolumeFixed != true) MediaRouter.RouteInfo.PLAYBACK_VOLUME_VARIABLE else MediaRouter.RouteInfo.PLAYBACK_VOLUME_FIXED,
             volume = getVolume(device.deviceId),
             description = session?.takeIf { it.isConnected }?.statusText?.takeIf { it.isNotBlank() } ?: device.modelName
         )
@@ -260,8 +262,11 @@ class CastMediaRouteProvider internal constructor(
         if (supportsRemotePlayback) {
             controlFilters.addAll(REMOTE_PLAYBACK_FILTERS)
             if (hasVideo) controlFilters.add(categoryFilter(CastControlCategory.FEATURE_REMOTE_VIDEO_PLAYBACK))
-            if (hasAudio) controlFilters.add(categoryFilter(CastControlCategory.FEATURE_REMOTE_AUDIO_PLAYBACK))
-            if (isGroup) controlFilters.add(categoryFilter(CastControlCategory.FEATURE_REMOTE_GROUP_PLAYBACK))
+            if (isGroup) {
+                controlFilters.add(categoryFilter(CastControlCategory.FEATURE_REMOTE_GROUP_PLAYBACK))
+            } else if (hasAudio) {
+                controlFilters.add(categoryFilter(CastControlCategory.FEATURE_REMOTE_AUDIO_PLAYBACK))
+            }
         }
         categories.mapTo(controlFilters) { categoryFilter(it) }
         return MediaRouteDescriptor.Builder(device.deviceId, device.friendlyName)

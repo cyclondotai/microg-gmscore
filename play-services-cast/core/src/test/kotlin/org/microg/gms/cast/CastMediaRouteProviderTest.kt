@@ -456,7 +456,7 @@ class CastMediaRouteProviderTest {
         val audio = MediaRoute2Info.FEATURE_REMOTE_AUDIO_PLAYBACK
         assertEquals(common + video + audio, route(TV_ID).categories)
         assertEquals(common + audio, route(SPEAKER_ID).categories)
-        assertEquals(common + audio + "android.media.route.feature.REMOTE_GROUP_PLAYBACK", route(GROUP_ID).categories)
+        assertEquals(common + "android.media.route.feature.REMOTE_GROUP_PLAYBACK", route(GROUP_ID).categories)
         for (id in listOf(TV_ID, SPEAKER_ID, GROUP_ID)) {
             assertEquals(setOf(id), route(id).deduplicationIds)
             assertTrue(route(id).isEnabled)

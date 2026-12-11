@@ -8,7 +8,6 @@ package org.microg.gms.cast.protocol
 import android.os.Build.VERSION.SDK_INT
 import android.util.Log
 import com.google.android.gms.cast.CastStatusCodes
-import org.json.JSONException
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.DataInputStream
@@ -49,13 +48,23 @@ class CastTransportConfig(
 
 internal object CastExecutors {
     /** Everything that keeps state about receivers happens on this thread, therefore nothing on it may block. */
-    val control: ScheduledExecutorService = ScheduledThreadPoolExecutor(1, daemonThreads("CastControl")).apply {
+    val control: ScheduledExecutorService = ScheduledThreadPoolExecutor(1) { ControlThread(it) }.apply {
         if (SDK_INT >= 21) removeOnCancelPolicy = true
+    }
+
+    private class ControlThread(target: Runnable) : Thread(target, "CastControl") {
+        init {
+            isDaemon = true
+        }
     }
 
     fun daemonThreads(name: String) = ThreadFactory { Thread(it, name).apply { isDaemon = true } }
 
+    /** Runs [block] after everything that was passed to this before, even if this is called on [control] already. */
     fun onControl(block: () -> Unit) = control.execute(guarded(block))
+
+    /** Runs [block] right away if this is called on [control] already. */
+    fun runOnControl(block: () -> Unit) = if (Thread.currentThread() is ControlThread) block() else onControl(block)
 
     fun onControlAfter(delayMs: Long, block: () -> Unit): ScheduledFuture<*> = control.schedule(guarded(block), delayMs, TimeUnit.MILLISECONDS)
 
@@ -150,7 +159,7 @@ class CastV2Transport(
         val connection: CastClientTls.Connection?
         synchronized(lock) {
             if (state == State.CLOSED) return
-            live?.let { live -> virtualConnections.keys.forEach { enqueue(live, closeMessage(it)) } }
+            live?.let { live -> virtualConnections.keys.forEach { sendClose(live, it) } }
             virtualConnections.clear()
             state = State.CLOSED
             live = null
@@ -186,13 +195,20 @@ class CastV2Transport(
         synchronized(lock) {
             val virtualConnection = VirtualConnection(sourceId, destinationId)
             if (virtualConnections.remove(virtualConnection) != null) {
-                live?.let { enqueue(it, closeMessage(virtualConnection)) }
+                live?.let { sendClose(it, virtualConnection) }
             }
         }
     }
 
-    private fun closeMessage(virtualConnection: VirtualConnection) =
-        CastMessage(virtualConnection.sourceId, virtualConnection.destinationId, CastNamespaces.CONNECTION, "{\"type\":\"CLOSE\"}")
+    /**
+     * Receivers are free to end the whole connection when they are told that the virtual connection to the receiver itself is
+     * closed, even though others still use it. Therefore they are only told about virtual connections to apps.
+     */
+    private fun sendClose(connection: CastClientTls.Connection, virtualConnection: VirtualConnection) {
+        val (sourceId, destinationId) = virtualConnection
+        if (destinationId == PLATFORM_RECEIVER) return
+        enqueue(connection, CastMessage(sourceId, destinationId, CastNamespaces.CONNECTION, "{\"type\":\"CLOSE\"}"))
+    }
 
     /** @param callback called with `CastStatusCodes.SUCCESS` once the message was sent, otherwise with the reason why it was not */
     fun send(message: CastMessage, callback: ((Int) -> Unit)? = null) {
@@ -455,11 +471,7 @@ class CastV2Transport(
         }
     }
 
-    private fun CastMessage.json(): JSONObject? = try {
-        payloadUtf8?.let { JSONObject(it) }
-    } catch (e: JSONException) {
-        null
-    }
+    private fun CastMessage.json(): JSONObject? = payloadUtf8?.let { parseJsonObject(it) }
 
     private fun millisSince(nanoTime: Long): Long = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - nanoTime)
 

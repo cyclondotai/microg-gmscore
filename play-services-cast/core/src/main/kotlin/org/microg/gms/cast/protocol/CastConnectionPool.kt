@@ -7,7 +7,6 @@ package org.microg.gms.cast.protocol
 
 import android.content.Context
 import com.google.android.gms.cast.CastStatusCodes
-import org.json.JSONException
 import org.json.JSONObject
 import org.microg.gms.cast.CastSessionRegistry
 import java.util.concurrent.ConcurrentHashMap
@@ -194,14 +193,16 @@ internal class CastDeviceConnection(private val pool: CastConnectionPool, val ke
     }
 
     private fun handleReceiverMessage(payload: String?) {
-        val json = try {
-            JSONObject(payload ?: return)
-        } catch (e: JSONException) {
-            return
-        }
-        if (json.string("type") != "RECEIVER_STATUS") return
+        if (!updateStatus(parseJsonObject(payload ?: return) ?: return)) return
+        effectiveStatus?.let { effective -> clients.toList().forEach { it.handleStatus(effective) } }
+        publish()
+    }
+
+    /** Takes note of the status, without letting others know about it. Returns `false` if this is not about the status. */
+    fun updateStatus(message: JSONObject): Boolean {
+        if (message.string("type") != "RECEIVER_STATUS") return false
         val previous = status
-        var status = CastReceiverStatus.parse(json.optJSONObject("status") ?: return)
+        var status = CastReceiverStatus.parse(message.optJSONObject("status") ?: return false)
         if (previous != null && status.volumeLevel == null && status.isMuted == null) {
             status = status.copy(
                 volumeLevel = previous.volumeLevel, isMuted = previous.isMuted,
@@ -209,9 +210,7 @@ internal class CastDeviceConnection(private val pool: CastConnectionPool, val ke
             )
         }
         this.status = status
-        val effective = volume.applyTo(status)
-        clients.toList().forEach { it.handleStatus(effective) }
-        publish()
+        return true
     }
 
     /** Events may still arrive after the connection was closed, and must not be reported then. */
@@ -288,6 +287,8 @@ internal class CastVolumeController(private val connection: CastDeviceConnection
                 busy = false
                 level = null
                 muted = null
+                // The response is reported as any other message only after this, but what is next builds on it
+                if (result is CastResult.Success) connection.updateStatus(result.value)
                 // The client that asked for what is pending may be another one, but that is not important to the receiver
                 val next = connection.anyClient
                 if (pendingLevel == null && pendingMuted == null) {

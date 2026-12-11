@@ -241,7 +241,8 @@ class CastDeviceControllerTest {
         controller.disconnect(null)
         eventually { !connection.isOpen }
         assertEquals(0, pool.connectionCount)
-        assertEquals(2, receiver.received(CastNamespaces.CONNECTION, "CLOSE").size)
+        val transportId = receiver.app!!.getString("transportId")
+        assertEquals(listOf(transportId), receiver.received(CastNamespaces.CONNECTION, "CLOSE").map { it.message.destinationId })
         assertEquals("App keeps running", DEFAULT_MEDIA_RECEIVER, receiver.app?.getString("appId"))
         settle()
         val events = listener.events.toList()
@@ -303,7 +304,7 @@ class CastDeviceControllerTest {
         listener.binder.die()
         eventually { !connection.isOpen }
         assertEquals(0, pool.connectionCount)
-        assertEquals("Says goodbye", 2, receiver.received(CastNamespaces.CONNECTION, "CLOSE").size)
+        assertEquals("Says goodbye to the app", 1, receiver.received(CastNamespaces.CONNECTION, "CLOSE").size)
         assertEquals(0, callbacks.recipients.size)
     }
 
@@ -327,13 +328,21 @@ class CastDeviceControllerTest {
     fun `connection is kept when another client dies`() {
         val other = RecordingListener()
         val otherCallbacks = MortalBinder()
-        connected()
+        val controller = connected()
         connected(other, otherCallbacks)
+        eventually { listener.statuses.isNotEmpty() && other.statuses.isNotEmpty() }
         assertEquals(1, pool.connectionCount)
         val connection = receiver.awaitConnection()
         eventually { connection.virtualConnections.size == 2 }
+        assertEquals(2, CastSessionRegistry.getSession("device")!!.packageNames.size)
         otherCallbacks.die()
-        eventually { connection.virtualConnections.size == 1 }
+        eventually { CastSessionRegistry.getSession("device")!!.packageNames.size == 1 }
+        settle()
+        // The receiver must not be told in a way that makes it end the connection for everyone
+        assertEquals(1, listener.statuses.size)
+        controller.requestStatus(null)
+        eventually { listener.statuses.size == 2 }
+        assertEquals(0, receiver.received(CastNamespaces.CONNECTION, "CLOSE").size)
         assertTrue(connection.isOpen)
         assertEquals(1, pool.connectionCount)
         listener.binder.die()
@@ -465,6 +474,33 @@ class CastDeviceControllerTest {
         assertNull(receiver.app)
         eventually { listener.statuses.last().applicationMetadata == null }
         assertEquals(1, listener.events.count { it.startsWith("app disconnected") })
+    }
+
+    @Test
+    fun `stops app and disconnects right after`() {
+        val controller = connected().launch()
+        val connection = receiver.awaitConnection()
+        // This is what happens when a session ends, and it may be faster than anything in background
+        val release = CountDownLatch(1)
+        CastExecutors.onControl { release.await() }
+        controller.stopApplication(receiver.app!!.getString("sessionId"), null)
+        controller.disconnect(null)
+        release.countDown()
+        eventually { !connection.isOpen }
+        receiver.awaitReceived(CastNamespaces.RECEIVER, "STOP")
+        assertNull(receiver.app)
+    }
+
+    @Test
+    fun `changes volume and disconnects right after`() {
+        val controller = connected()
+        eventually { listener.statuses.isNotEmpty() }
+        val release = CountDownLatch(1)
+        CastExecutors.onControl { release.await() }
+        controller.setVolume(0.25, 0.5, false, null)
+        controller.disconnect(null)
+        release.countDown()
+        eventually { receiver.level == 0.25 }
     }
 
     @Test

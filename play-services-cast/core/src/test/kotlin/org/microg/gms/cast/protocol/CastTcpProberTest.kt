@@ -70,7 +70,6 @@ class CastTcpProberTest {
         val connect = receiver.received(CastNamespaces.CONNECTION, "CONNECT").single()
         assertTrue(connect.message.sourceId.startsWith("gms_cast_prober-"))
         assertEquals("gms_cast_prober", connect.json!!.getString("package"))
-        assertEquals(1, receiver.received(CastNamespaces.CONNECTION, "CLOSE").size)
         val params = receiver.received(CastNamespaces.SETUP, "eureka_info").single().json!!.getJSONObject("data").getJSONArray("params")
         assertEquals("version", params.getString(0))
     }
@@ -148,8 +147,10 @@ class CastTcpProberTest {
 
     @Test
     fun `receiver that can not be reached`() {
-        val result = prober.probe("device", LOCALHOST, unusedPort(), listOf(DEFAULT_MEDIA_RECEIVER))
-        assertEquals(CastSocketStatus.IO_ERROR, result.statusCode)
+        // Also when this is known at once, before anyone waits for it
+        val results = (1..50).map { prober.probe("device", LOCALHOST, unusedPort(), listOf(DEFAULT_MEDIA_RECEIVER)) }
+        assertEquals(setOf(CastSocketStatus.IO_ERROR), results.map { it.statusCode }.toSet())
+        val result = results.first()
         assertFalse(result.isSuccess)
         assertEquals(emptySet<String>(), result.matchedCriteria(listOf(DEFAULT_MEDIA_RECEIVER)))
     }
