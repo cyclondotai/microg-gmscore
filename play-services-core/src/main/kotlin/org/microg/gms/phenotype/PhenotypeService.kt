@@ -25,6 +25,8 @@ import java.io.File
 private const val TAG = "PhenotypeService"
 internal const val GBOARD_PACKAGE = "com.google.android.inputmethod.latin"
 internal const val GBOARD_PHENOTYPE_PACKAGE = "$GBOARD_PACKAGE#$GBOARD_PACKAGE"
+internal const val GOOGLE_HOME_PACKAGE = "com.google.android.apps.chromecast.app"
+internal const val GOOGLE_HOME_PHENOTYPE_PACKAGE = "$GOOGLE_HOME_PACKAGE#$GOOGLE_HOME_PACKAGE"
 internal const val GEARHEAD_PACKAGE = "com.google.android.projection.gearhead"
 internal const val GSA_PACKAGE = "com.google.android.googlequicksearchbox"
 internal const val GSA_AUTO_LIBRARIES_DEVICE_PHENOTYPE_PACKAGE =
@@ -213,6 +215,15 @@ private val CONFIGURATION_OPTIONS = mapOf(
     ),
     "com.google.android.videos" to arrayOf(
         Flag("AppRefreshFeature__enable_entity_page_trailer_autoplay", true, 0),
+    ),
+    // Google Home — enable rich camera notification previews (snapshots and animated clips, CYC-4586).
+    // Flag 45355922 (bulh.b) gates all CameraCustomizedNotificationPayload media fetching in aqze/uyk;
+    // without it, camera alerts fall back to text-only BigTextStyle. Flag 45618344 (bulh.G) enables
+    // native animated WebP BigPictureStyle.bigPicture(Icon) with showBigPictureWhenCollapsed(true)
+    // on Android 14+ (API 34+), falling back cleanly to static snapshot BigPictureStyle.
+    GOOGLE_HOME_PHENOTYPE_PACKAGE to arrayOf(
+        Flag("45355922", true, 0),
+        Flag("45618344", true, 0),
     ),
 )
 
