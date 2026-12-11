@@ -126,6 +126,9 @@ class FakeCastReceiver(port: Int = 0) : Closeable {
 
     /** Answer the launch with the status before the launch. */
     @Volatile var answerLaunchEarly = false
+
+    /** Otherwise only the status that everyone gets tells about the app. */
+    @Volatile var answerLaunch = true
     @Volatile var volumeDelayMs = 0L
     @Volatile var eurekaVersion = 12
     @Volatile var tosAccepted = true
@@ -317,7 +320,7 @@ class FakeCastReceiver(port: Int = 0) : Closeable {
         if (answerLaunchEarly) request.answer(status())
         delay(launchDelayMs) {
             startApp(standIns[appId] ?: appId, universalAppId = appId.takeIf { it in standIns })
-            if (!answerLaunchEarly) request.answer(status())
+            if (!answerLaunchEarly && answerLaunch) request.answer(status())
             broadcastStatus()
         }
     }

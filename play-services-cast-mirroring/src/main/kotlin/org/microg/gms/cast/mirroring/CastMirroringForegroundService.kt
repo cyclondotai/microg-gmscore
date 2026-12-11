@@ -94,7 +94,7 @@ class CastMirroringForegroundService : Service() {
                 // The user stopped it, or the screen was locked.
                 override fun onStop() = controller.end(mirroring, MirroringEnd.STOPPED)
             }, Handler(Looper.getMainLooper()))
-            MirroringSession(mirroring.device, ScreenMedia(projection)).run { displayId ->
+            MirroringSession(mirroring.device, ScreenMedia(projection), PooledCastV2Channel.Factory(this)).run { displayId ->
                 withContext(Dispatchers.Main) { controller.connected(mirroring, displayId) }
             }
         } catch (e: CancellationException) {

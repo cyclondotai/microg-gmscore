@@ -50,6 +50,9 @@ class CastDeviceClient internal constructor(
 
         /** The app this client was connected to is gone, and not because [stopApp] or [leaveApp] was called. */
         fun onAppDisconnected(reason: Int) {}
+
+        /** The app closed the connection to this client. It may still run. */
+        fun onAppConnectionClosed() {}
         fun onTextMessage(namespace: String, message: String) {}
         fun onBinaryMessage(namespace: String, message: ByteArray) {}
     }
@@ -164,7 +167,11 @@ class CastDeviceClient internal constructor(
                     launch.acknowledged = true
                     findLaunchedApp(response, appId) != null
                 }
-                // E.g. LAUNCH_STATUS while the owner of the receiver is asked for permission
+                // The owner of the receiver is asked for permission. There may be no other response if the app is then launched.
+                LAUNCH_STATUS -> {
+                    launch.acknowledged = true
+                    false
+                }
                 else -> false
             }
         }) { result ->
@@ -409,7 +416,9 @@ class CastDeviceClient internal constructor(
 
     /** The app may still run when it closes the connection, a later message then opens it again. */
     internal fun handleVirtualConnectionClosed(destinationId: String) {
-        if (destinationId == app?.transportId) getStatus { }
+        if (destinationId != app?.transportId) return
+        listener.onAppConnectionClosed()
+        getStatus { }
     }
 
     internal fun handleMessage(message: CastMessage) {
@@ -430,6 +439,7 @@ class CastDeviceClient internal constructor(
 
         private const val RECEIVER_STATUS = "RECEIVER_STATUS"
         private const val LAUNCH_ERROR = "LAUNCH_ERROR"
+        private const val LAUNCH_STATUS = "LAUNCH_STATUS"
         private const val INVALID_REQUEST = "INVALID_REQUEST"
         private val ERROR_TYPES = setOf(LAUNCH_ERROR, INVALID_REQUEST)
 

@@ -38,7 +38,7 @@ internal interface MirroringMedia : Closeable {
 internal class MirroringSession(
     private val device: CastDevice,
     private val media: MirroringMedia,
-    private val channels: CastV2Channel.Factory = TlsCastV2Channel,
+    private val channels: CastV2Channel.Factory,
     private val transports: (String, Int) -> MirroringTransport = ::OpenScreenSession,
 ) {
     /**

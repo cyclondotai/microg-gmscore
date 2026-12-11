@@ -16,6 +16,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.microg.gms.cast.protocol.CastConnectionPool
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.ByteArrayOutputStream
@@ -121,7 +122,7 @@ class MirroringLoopbackTest {
         lateinit var session: Job
         val recording = Recording(accessUnits(File(media, "v.h264").readBytes()), aacFrames(File(media, "a.aac").readBytes())) { session.cancel() }
         withTimeout(60_000) {
-            session = launch { MirroringSession(testDevice(capabilities = capabilities, port = port), recording).run { hasStarted = true } }
+            session = launch { MirroringSession(testDevice(capabilities = capabilities, port = port), recording, PooledCastV2Channel.Factory(CastConnectionPool())).run { hasStarted = true } }
         }
         assertTrue(hasStarted)
         recording.sent.mapValues { (ssrc, sent) -> sent.toByteArray() to File(dump, "ssrc-$ssrc.bin").readBytes() }

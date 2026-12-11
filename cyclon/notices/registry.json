@@ -84,6 +84,27 @@
       "modules": [
         "play-services-core"
       ]
+    },
+    {
+      "title": "Chromium Open Screen (Cast mirroring)",
+      "license": "BSD-3-Clause",
+      "texts": [
+        "openscreen.txt"
+      ],
+      "modules": [
+        "play-services-core"
+      ]
+    },
+    {
+      "title": "BoringSSL (Cast mirroring)",
+      "license": "Apache-2.0",
+      "texts": [
+        "openscreen-boringssl.txt",
+        "Apache-2.0.txt"
+      ],
+      "modules": [
+        "play-services-core"
+      ]
     }
   ],
   "dependencies": {

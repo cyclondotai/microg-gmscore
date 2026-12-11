@@ -11,7 +11,8 @@ Mirrors the screen and the sound of apps to Cast devices, from the system's cast
 A mirroring starts in `MirroringController`. `CastMirroringConsentActivity` asks the user whether the screen may be
 captured, and `CastMirroringForegroundService` then runs a `MirroringSession`:
 
-1. `CastV2Channel` connects to the device and `MirroringReceiver` starts its mirroring app: `674A0243`, or `8E6C866D` if
+1. `PooledCastV2Channel` connects to the device, with the connection that `play-services-cast-core` shares between everyone who
+   uses the device (`CastConnectionPool`), and `MirroringReceiver` starts its mirroring app: `674A0243`, or `8E6C866D` if
    it only has a speaker.
 2. They agree on the streams and their key (`MirroringOffer`, `MirroringAnswer`).
 3. `ScreenMedia` captures and encodes: the screen to H.264 (`MirroringVideoEncoder`), what apps play to AAC

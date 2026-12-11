@@ -57,6 +57,13 @@ The libc++/libc++abi/libunwind texts come from the shipped compiler revision
 `d9f89f4d16663d5012e5c09495f3b30ece3d2362`, including the LLVM exceptions and
 legacy notices. Preserve producer notices when updating these inputs.
 
+`libcyclon_openscreen.so`, which mirrors the screen to Cast devices, is not from an
+AAR: the build of `play-services-cast-mirroring` compiles it from the Open Screen
+and BoringSSL commits in `src/main/cpp/openscreen.pin`. Change the URLs in
+`openscreen.txt` and `openscreen-boringssl.txt` together with them, and check their
+LICENSE files again. BoringSSL is Apache-2.0 there, unlike the older BoringSSL in
+Conscrypt and Cronet that also has the OpenSSL and SSLeay licenses.
+
 ## Bundled artwork and fonts
 
 SLF4J retains QOS.ch's full MIT notice; Jackson retains Tatu Saloranta's NOTICE.
