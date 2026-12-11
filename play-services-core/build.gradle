@@ -33,6 +33,9 @@ dependencies {
     testImplementation 'org.json:json:20240303'
     // Android framework classes (SQLite, Log, the platform's org.json) for host tests of GCM permissions and web bridges.
     testImplementation 'org.robolectric:robolectric:4.16.1'
+    // What apps pass to the Cast module and to the Cast services, for the tests that run all of Cast together.
+    testImplementation project(':play-services-cast')
+    testImplementation project(':play-services-cast-framework')
     implementation project(':people-sync')
     implementation project(':people-sync-android')
     implementation project(':calendar-sync')

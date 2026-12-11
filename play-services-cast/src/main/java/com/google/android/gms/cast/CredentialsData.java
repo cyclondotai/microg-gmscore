@@ -9,9 +9,13 @@
 package com.google.android.gms.cast;
 
 import android.os.Parcel;
+import android.text.TextUtils;
+
 import com.google.android.gms.common.internal.safeparcel.AbstractSafeParcelable;
 import com.google.android.gms.common.internal.safeparcel.SafeParcelable;
 import com.google.android.gms.common.internal.safeparcel.SafeParcelableCreatorAndWriter;
+
+import java.util.Arrays;
 
 /**
  * Credentials data used to identify the credentials of the sender.
@@ -65,6 +69,41 @@ public class CredentialsData extends AbstractSafeParcelable {
      */
     public String getCredentialsType() {
         return credentialsType;
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) return true;
+        if (!(o instanceof CredentialsData)) return false;
+        CredentialsData other = (CredentialsData) o;
+        return TextUtils.equals(credentials, other.credentials) && TextUtils.equals(credentialsType, other.credentialsType);
+    }
+
+    @Override
+    public int hashCode() {
+        return Arrays.hashCode(new Object[]{credentials, credentialsType});
+    }
+
+    /**
+     * Builder for {@link CredentialsData}.
+     */
+    public static class Builder {
+        private String credentials;
+        private String credentialsType = CREDENTIALS_TYPE_ANDROID;
+
+        public Builder setCredentials(String credentials) {
+            this.credentials = credentials;
+            return this;
+        }
+
+        public Builder setCredentialsType(String credentialsType) {
+            this.credentialsType = credentialsType;
+            return this;
+        }
+
+        public CredentialsData build() {
+            return new CredentialsData(credentials, credentialsType);
+        }
     }
 
     @Override

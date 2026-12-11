@@ -20,10 +20,34 @@ import org.microg.safeparcel.AutoSafeParcelable;
 import org.microg.safeparcel.SafeParceled;
 
 public class JoinOptions extends AutoSafeParcelable {
+    public static final int CONNECTION_TYPE_STRONG = 0;
+    public static final int CONNECTION_TYPE_INVISIBLE = 2;
+
     @SafeParceled(1)
     private int versionCode = 1;
     @SafeParceled(2)
-    private int connectionType = 0;
+    private int connectionType = CONNECTION_TYPE_STRONG;
 
-    public static Creator<JoinOptions> CREATOR = new AutoCreator<JoinOptions>(JoinOptions.class);
+    public JoinOptions() {
+    }
+
+    public JoinOptions(int connectionType) {
+        this.connectionType = connectionType;
+    }
+
+    public int getConnectionType() {
+        return connectionType;
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        return this == o || (o instanceof JoinOptions && connectionType == ((JoinOptions) o).connectionType);
+    }
+
+    @Override
+    public int hashCode() {
+        return connectionType;
+    }
+
+    public static final Creator<JoinOptions> CREATOR = new AutoCreator<JoinOptions>(JoinOptions.class);
 }

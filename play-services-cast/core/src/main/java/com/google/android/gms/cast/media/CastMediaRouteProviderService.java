@@ -18,16 +18,19 @@ package com.google.android.gms.cast.media;
 
 import org.microg.gms.cast.CastMediaRouteProvider;
 
-import android.util.Log;
-
 import androidx.mediarouter.media.MediaRouteProvider;
 import androidx.mediarouter.media.MediaRouteProviderService;
 
 public class CastMediaRouteProviderService extends MediaRouteProviderService {
-    private static final String TAG = CastMediaRouteProviderService.class.getSimpleName();
-
     @Override
     public MediaRouteProvider onCreateMediaRouteProvider() {
         return new CastMediaRouteProvider(this);
+    }
+
+    @Override
+    public void onDestroy() {
+        MediaRouteProvider provider = getMediaRouteProvider();
+        super.onDestroy();
+        if (provider instanceof CastMediaRouteProvider) ((CastMediaRouteProvider) provider).destroy();
     }
 }

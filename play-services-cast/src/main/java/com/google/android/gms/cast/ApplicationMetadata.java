@@ -20,10 +20,14 @@ import android.net.Uri;
 
 import com.google.android.gms.common.images.WebImage;
 
+import org.microg.gms.common.Hide;
 import org.microg.gms.common.PublicApi;
 import org.microg.safeparcel.AutoSafeParcelable;
 import org.microg.safeparcel.SafeParceled;
 
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 
 @PublicApi
@@ -38,16 +42,30 @@ public class ApplicationMetadata extends AutoSafeParcelable {
     @SafeParceled(value = 4, subClass = WebImage.class)
     public List<WebImage> images;
     @SafeParceled(value = 5, subClass = String.class)
-    public List<String> namespaces;
+    public List<String> namespaces = new ArrayList<String>();
     @SafeParceled(6)
     public String senderAppIdentifier;
     @SafeParceled(7)
     public Uri senderAppLaunchUri;
+    @SafeParceled(8)
+    public String iconUrl;
+    @SafeParceled(9)
+    public String applicationType;
+    @SafeParceled(10)
+    public Boolean senderConnected;
+    @SafeParceled(11)
+    public Boolean launchedFromCloud;
+    @SafeParceled(12)
+    public int receiverVersion = 1;
 
     public String getApplicationId() {
         return applicationId;
     }
 
+    /**
+     * @deprecated Use {@link #getIconUrl()} instead.
+     */
+    @Deprecated
     public List<WebImage> getImages() {
         return images;
     }
@@ -60,8 +78,44 @@ public class ApplicationMetadata extends AutoSafeParcelable {
         return senderAppIdentifier;
     }
 
+    @Hide
+    public Uri getSenderAppLaunchUri() {
+        return senderAppLaunchUri;
+    }
+
+    public List<String> getSupportedNamespaces() {
+        if (namespaces == null) return Collections.emptyList();
+        return Collections.unmodifiableList(namespaces);
+    }
+
     public boolean isNamespaceSupported(String namespace) {
-        return namespaces.contains(namespace);
+        return namespaces != null && namespaces.contains(namespace);
+    }
+
+    public boolean areNamespacesSupported(List<String> namespaces) {
+        return this.namespaces != null && this.namespaces.containsAll(namespaces);
+    }
+
+    public String getIconUrl() {
+        return iconUrl;
+    }
+
+    public void setIconUrl(String iconUrl) {
+        this.iconUrl = iconUrl;
+    }
+
+    private Object[] values() {
+        return new Object[]{applicationId, name, namespaces, senderAppIdentifier, senderAppLaunchUri, iconUrl, applicationType, receiverVersion};
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        return this == o || (o instanceof ApplicationMetadata && Arrays.equals(values(), ((ApplicationMetadata) o).values()));
+    }
+
+    @Override
+    public int hashCode() {
+        return Arrays.hashCode(values());
     }
 
     @Override
@@ -69,13 +123,21 @@ public class ApplicationMetadata extends AutoSafeParcelable {
         final StringBuilder sb = new StringBuilder("ApplicationMetadata{");
         sb.append("applicationId='").append(applicationId).append("'");
         sb.append(", name='").append(name).append("'");
-        sb.append(", images=").append(images.toString());
+        if (images != null) {
+            sb.append(", images=").append(images);
+        }
         if (namespaces != null) {
-            sb.append(", namespaces=").append(namespaces.toString());
+            sb.append(", namespaces=").append(namespaces);
         }
         sb.append(", senderAppIdentifier='").append(senderAppIdentifier).append("'");
         if (senderAppLaunchUri != null) {
-            sb.append(", senderAppLaunchUri='").append(senderAppLaunchUri.toString()).append("'");
+            sb.append(", senderAppLaunchUri='").append(senderAppLaunchUri).append("'");
+        }
+        if (iconUrl != null) {
+            sb.append(", iconUrl='").append(iconUrl).append("'");
+        }
+        if (applicationType != null) {
+            sb.append(", applicationType='").append(applicationType).append("'");
         }
         sb.append('}');
         return sb.toString();
