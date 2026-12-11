@@ -57,8 +57,15 @@ internal class CastMirroringServiceImpl(
     private val findDevice: (String, (CastDevice?) -> Unit) -> Unit,
     private val onMain: (() -> Unit) -> Unit,
 ) : ICastMirroringService.Stub() {
+    private var startGeneration = 0L
+    private var pendingStart = false
+
     override fun startMirroring(callbacks: ICastMirroringCallbacks?, sessionCallbacks: ICastMirroringSessionCallbacks?, deviceId: String?, contentIntent: PendingIntent?, metadata: ApiMetadata?) = onMain {
+        val generation = ++startGeneration
+        pendingStart = true
         findDevice(deviceId.orEmpty()) { device ->
+            if (generation != startGeneration) return@findDevice
+            pendingStart = false
             if (device == null) tell { callbacks?.onError(ERROR_NO_DEVICE, ApiMetadata.SKIP) }
             else controller().start(device, contentIntent) { mirroring ->
                 val end = mirroring.end
@@ -73,10 +80,13 @@ internal class CastMirroringServiceImpl(
     }
 
     override fun stopMirroring(callbacks: ICastMirroringCallbacks?, metadata: ApiMetadata?) = onMain {
-        if (controller().current == null) {
+        val hadPending = pendingStart
+        startGeneration++
+        pendingStart = false
+        if (controller().current == null && !hadPending) {
             tell { callbacks?.onError(ERROR_NOT_MIRRORING, ApiMetadata.SKIP) }
         } else {
-            controller().stop()
+            if (controller().current != null) controller().stop()
             tell { callbacks?.onStopped(ApiMetadata.SKIP) }
         }
     }

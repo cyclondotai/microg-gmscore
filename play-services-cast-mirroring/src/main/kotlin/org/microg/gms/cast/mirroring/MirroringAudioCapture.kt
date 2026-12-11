@@ -92,7 +92,8 @@ internal class MirroringAudioCapture(private val onFrame: (EncodedFrame) -> Unit
 
     override fun close() {
         isRunning = false
-        if (Thread.currentThread() != thread) thread.join(1000)
+        runCatching { record.stop() }
+        if (Thread.currentThread() != thread) thread.join(2000)
     }
 
     companion object {
