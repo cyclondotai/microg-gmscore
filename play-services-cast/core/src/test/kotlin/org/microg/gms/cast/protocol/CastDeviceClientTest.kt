@@ -31,6 +31,7 @@ class CastDeviceClientTest {
         override fun onSuspended(reason: Int) = add("suspended $reason")
         override fun onDisconnected(reason: Int) = add("disconnected $reason")
         override fun onAppDisconnected(reason: Int) = add("app disconnected $reason")
+        override fun onAppConnectionClosed() = add("app connection closed")
         override fun onTextMessage(namespace: String, message: String) = add("$namespace: $message")
         override fun onBinaryMessage(namespace: String, message: ByteArray) = add("$namespace: ${message.toList()}")
 
@@ -309,6 +310,16 @@ class CastDeviceClientTest {
     }
 
     @Test
+    fun `launch that the owner of the receiver has to allow`() {
+        receiver.sendLaunchStatus = true
+        receiver.launchDelayMs = 200
+        receiver.answerLaunch = false
+        val client = connected()
+        assertTrue(client.launch().wasLaunched)
+        assertEquals(receiver.app!!.getString("transportId"), client.currentApp?.transportId)
+    }
+
+    @Test
     fun `launch whose response comes before the app`() {
         receiver.answerLaunchEarly = true
         receiver.launchDelayMs = 200
@@ -461,7 +472,7 @@ class CastDeviceClientTest {
         connection.send(app.transportId, client.sourceId, CastNamespaces.CONNECTION, JSONObject().put("type", "CLOSE"))
         receiver.awaitReceived(CastNamespaces.RECEIVER, "GET_STATUS", 3)
         Thread.sleep(50)
-        assertEquals(listOf("connected"), recorder.events)
+        assertEquals(listOf("connected", "app connection closed"), recorder.events)
         value<Unit> { client.sendAppMessage(null, "urn:x-cast:test", "{\"type\":\"HELLO\"}", it) }
         receiver.awaitReceived("urn:x-cast:test", "HELLO")
         assertEquals(3, receiver.received(CastNamespaces.CONNECTION, "CONNECT").size)

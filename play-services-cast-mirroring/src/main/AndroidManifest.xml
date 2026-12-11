@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  ~ SPDX-FileCopyrightText: 2026 microG Project Team
+  ~ SPDX-License-Identifier: Apache-2.0
+  -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <!-- The system only lists the displays of providers that have it. -->
+    <uses-permission
+        android:name="android.permission.REMOTE_DISPLAY_PROVIDER"
+        tools:ignore="ProtectedPermissions" />
+    <!-- For the sound of apps. -->
+    <uses-permission
+        android:name="android.permission.CAPTURE_AUDIO_OUTPUT"
+        tools:ignore="ProtectedPermissions" />
+
+    <application>
+        <uses-library
+            android:name="com.android.media.remotedisplay"
+            android:required="false" />
+
+        <service
+            android:name="com.google.android.gms.cast.media.CastRemoteDisplayProviderService_Persistent"
+            android:directBootAware="true"
+            android:exported="true"
+            android:permission="android.permission.BIND_REMOTE_DISPLAY">
+            <intent-filter>
+                <action android:name="com.android.media.remotedisplay.RemoteDisplayProvider" />
+            </intent-filter>
+        </service>
+
+        <service
+            android:name="org.microg.gms.cast.mirroring.CastMirroringService"
+            android:exported="true"
+            tools:ignore="ExportedService">
+            <intent-filter>
+                <action android:name="com.google.android.gms.cast_mirroring.service.START" />
+
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </service>
+
+        <service
+            android:name="org.microg.gms.cast.mirroring.CastMirroringForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
+
+        <activity
+            android:name="org.microg.gms.cast.mirroring.CastMirroringConsentActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+    </application>
+</manifest>

@@ -1,0 +1,10 @@
+BoringSSL libcrypto with fiat-crypto, in libcyclon_openscreen.so:
+https://boringssl.googlesource.com/boringssl/+/26e8a8acb91a0cfbd2f95bf7245e2eb87d533a2f
+
+Copyright The OpenSSL Project Authors. All Rights Reserved.
+Copyright The BoringSSL Authors
+Copyright 2015-2020 the fiat-crypto authors: Andres Erbsen, Google Inc., Jade Philipoom,
+Massachusetts Institute of Technology, Zoe Paraskevopoulou
+
+Licensed under the Apache License, Version 2.0. At this commit BoringSSL has no code left under
+the former OpenSSL and SSLeay licenses. The complete Apache license follows in this entry.

@@ -58,6 +58,9 @@ jobs:
               echo "Matcher configured: ${NAME:?}"
             fi
           done
+      - name: "Install NDK and CMake for Open Screen"
+        # The versions in play-services-cast-mirroring/build.gradle
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;30.0.16248370" "cmake;3.22.1" > /dev/null
       - name: "Build Cyclon service artifacts"
         run: "./gradlew :play-services-core:assembleMapboxDefault${{ matrix.target }} :vending-app:assembleDefault${{ matrix.target }}"
       - name: "Test integrity cache and error handling"
@@ -80,6 +83,9 @@ jobs:
       - name: "Test Cast and Vision barcode decoding"
         if: matrix.target == 'Debug'
         run: "./gradlew :play-services-cast-core:testDebugUnitTest :play-services-cast-framework-core:testDebugUnitTest :play-services-vision-core:testDebugUnitTest"
+      - name: "Test Cast mirroring"
+        if: matrix.target == 'Debug'
+        run: "./gradlew :play-services-cast-mirroring:testDebugUnitTest"
       - name: "Test Cyclon release inputs and notices"
         run: "./gradlew -p cyclon/tests testVersionAllocation testNotices"
       - name: "Execute Gradle lint"
