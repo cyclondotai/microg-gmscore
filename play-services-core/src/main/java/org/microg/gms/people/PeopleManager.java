@@ -77,16 +77,59 @@ public class PeopleManager {
         return displayName;
     }
 
-    public static File getOwnerAvatarFile(Context context, String accountName, boolean network) {
+    public static final class OwnerProfile {
+        public final String gaiaId;
+        public final String displayName;
+        public final String givenName;
+        public final String familyName;
+        public final String avatarUrl;
+
+        public OwnerProfile(String gaiaId, String displayName, String givenName, String familyName, String avatarUrl) {
+            this.gaiaId = gaiaId;
+            this.displayName = displayName;
+            this.givenName = givenName;
+            this.familyName = familyName;
+            this.avatarUrl = avatarUrl;
+        }
+    }
+
+    public static OwnerProfile getOwnerProfile(Context context, String accountName) {
+        if (accountName == null) return null;
         DatabaseHelper databaseHelper = new DatabaseHelper(context);
         Cursor cursor = databaseHelper.getOwner(accountName);
-        String url = null;
-        if (cursor.moveToNext()) {
-            int idx = cursor.getColumnIndex("avatar");
-            if (idx >= 0 && !cursor.isNull(idx)) url = cursor.getString(idx);
+        try {
+            if (cursor.moveToNext()) {
+                return new OwnerProfile(
+                        getNullableString(cursor, "gaia_id"),
+                        getNullableString(cursor, "display_name"),
+                        getNullableString(cursor, "given_name"),
+                        getNullableString(cursor, "family_name"),
+                        getNullableString(cursor, "avatar")
+                );
+            }
+            return null;
+        } finally {
+            cursor.close();
+            databaseHelper.close();
         }
-        cursor.close();
-        databaseHelper.close();
+    }
+
+    private static String getNullableString(Cursor cursor, String column) {
+        int idx = cursor.getColumnIndex(column);
+        return (idx >= 0 && !cursor.isNull(idx)) ? cursor.getString(idx) : null;
+    }
+
+    public static File getOwnerAvatarFile(Context context, String accountName, boolean network) {
+        OwnerProfile profile = getOwnerProfile(context, accountName);
+        String url = profile != null ? profile.avatarUrl : null;
+        if (url == null && network && accountName != null) {
+            Account account = new Account(accountName, org.microg.gms.auth.AuthConstants.DEFAULT_ACCOUNT_TYPE);
+            if (org.microg.gms.cyclon.DeviceAccount.INSTANCE.mayShow(context, account)) {
+                loadUserInfo(context, account);
+                profile = getOwnerProfile(context, accountName);
+                url = profile != null ? profile.avatarUrl : null;
+            }
+        }
         if (url == null) return null;
         String urlLastPart = url.replaceFirst(REGEX_SEARCH_USER_PHOTO, "");
         File file = new File(context.getCacheDir(), urlLastPart);
@@ -124,14 +167,13 @@ public class PeopleManager {
         } catch (Exception e) {
             Log.e(TAG, "Error updating avatar: " + e.getMessage());
         }
+        org.microg.gms.mdisync.MdiProfileSyncManager.syncAccountByNameAsync(context, accountName);
     }
 
     public static String loadUserInfo(Context context, Account account) {
         try {
-            URLConnection conn = new URL(USERINFO_URL).openConnection();
-            conn.addRequestProperty("Authorization", "Bearer " + getUserInfoAuthKey(context, account));
-            conn.setDoInput(true);
-            byte[] bytes = Utils.readStreamToEnd(conn.getInputStream());
+            byte[] bytes = fetchUserInfoBytes(context, account, false);
+            if (bytes == null) return null;
             JSONObject info = new JSONObject(new String(bytes));
             ContentValues contentValues = new ContentValues();
             contentValues.put("account_name", account.name);
@@ -154,10 +196,38 @@ public class PeopleManager {
         }
     }
 
+    private static byte[] fetchUserInfoBytes(Context context, Account account, boolean forceRefresh) throws IOException {
+        String token = getUserInfoAuthKey(context, account, forceRefresh);
+        if (token == null || token.isEmpty()) return null;
+        java.net.HttpURLConnection conn = (java.net.HttpURLConnection) new URL(USERINFO_URL).openConnection();
+        conn.setConnectTimeout(15000);
+        conn.setReadTimeout(15000);
+        conn.addRequestProperty("Authorization", "Bearer " + token);
+        conn.setDoInput(true);
+        try {
+            int code = conn.getResponseCode();
+            if (code == 401 && !forceRefresh) {
+                AuthManager authManager = new AuthManager(context, account.name, Constants.GMS_PACKAGE_NAME, USERINFO_SCOPE);
+                authManager.invalidateAuthToken();
+                return fetchUserInfoBytes(context, account, true);
+            }
+            if (code < 200 || code >= 300) {
+                throw new IOException("HTTP " + code + " loading userinfo");
+            }
+            return Utils.readStreamToEnd(conn.getInputStream());
+        } finally {
+            conn.disconnect();
+        }
+    }
+
     public static String getUserInfoAuthKey(Context context, Account account) {
+        return getUserInfoAuthKey(context, account, false);
+    }
+
+    private static String getUserInfoAuthKey(Context context, Account account, boolean forceRefresh) {
         AuthManager authManager = new AuthManager(context, account.name, Constants.GMS_PACKAGE_NAME, USERINFO_SCOPE);
         authManager.setPermitted(true);
-        String result = authManager.getAuthToken();
+        String result = forceRefresh ? null : authManager.getAuthToken();
         if (result == null) {
             try {
                 AuthResponse response = authManager.requestAuthWithBackgroundResolution(false);

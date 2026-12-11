@@ -1,0 +1,90 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Cyclon
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+syntax = "proto2";
+
+package org.microg.gms.mdisync.proto;
+
+option java_package = "org.microg.gms.mdisync.proto";
+option java_multiple_files = true;
+
+// Wire-compatible with stock GMS 26.11.36 profilesync/public/profile_info.pb (gbsf / OneGoogle bmec).
+message MdiProfileInfo {
+  optional MdiGetPeopleResponse get_people_response = 1;
+  optional MdiProfilePhotoUris photo_uris = 2;
+  optional MdiTimestamp last_sync_time = 3;
+}
+
+// Wire-compatible with stock GMS gbse / OneGoogle bmeb.
+// Fields 1..6 correspond to size indices 0..5:
+//   0 = tiny (32dp), 1 = small (48dp), 2 = medium (64dp),
+//   3 = large (120dp), 4 = thumbnail (96px), 5 = x_large (240dp).
+message MdiProfilePhotoUris {
+  optional string tiny_photo_uri = 1;
+  optional string small_photo_uri = 2;
+  optional string medium_photo_uri = 3;
+  optional string large_photo_uri = 4;
+  optional string thumbnail_photo_uri = 5;
+  optional string x_large_photo_uri = 6;
+}
+
+// Wire-compatible with google.protobuf.Timestamp (iqgl).
+message MdiTimestamp {
+  optional int64 seconds = 1;
+  optional int32 nanos = 2;
+}
+
+// Wire-compatible with stock GMS iboj / OneGoogle bxip.
+// Also returned verbatim as SyncResult.data for PROFILE_FORCE_SYNC (op 1).
+message MdiGetPeopleResponse {
+  repeated MdiPersonResponse person_response = 1;
+}
+
+// Wire-compatible with stock GMS ibpm / OneGoogle bxiq.
+// Note: person is field 3, status is field 5.
+message MdiPersonResponse {
+  optional MdiPerson person = 3;
+  optional MdiRpcStatus status = 5;
+}
+
+message MdiRpcStatus {
+  optional int32 code = 1;
+  optional string message = 2;
+}
+
+// Wire-compatible with stock GMS gxgy / OneGoogle bujy.
+message MdiPerson {
+  optional string person_id = 1;
+  repeated MdiPersonName name = 3;
+  repeated MdiPersonPhoto photo = 4;
+  repeated MdiReadOnlyProfileInfo read_only_profile_info = 48;
+}
+
+// Wire-compatible with stock GMS gxhb / OneGoogle bujz.
+message MdiFieldMetadata {
+  optional bool primary = 3;
+}
+
+// Wire-compatible with stock GMS gxgo / OneGoogle bujx.
+message MdiPersonName {
+  optional MdiFieldMetadata metadata = 1;
+  optional string display_name = 2;
+  optional string given_name = 4;
+  optional string family_name = 5;
+}
+
+// Wire-compatible with stock GMS gxhh / OneGoogle bukb.
+message MdiPersonPhoto {
+  optional MdiFieldMetadata metadata = 1;
+  optional string url = 2;
+  optional bool is_default = 3;
+  optional string photo_token = 4;
+}
+
+// Wire-compatible with stock GMS gxhn / OneGoogle bukc.
+message MdiReadOnlyProfileInfo {
+  optional string owner_id = 2;
+  repeated int32 owner_user_type = 3;
+}

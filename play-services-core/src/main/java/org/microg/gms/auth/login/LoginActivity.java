@@ -571,6 +571,7 @@ public class LoginActivity extends AssistantActivity {
                         String accountId = PeopleManager.loadUserInfo(LoginActivity.this, account);
                         if (!TextUtils.isEmpty(accountId))
                             accountManager.setUserData(account, KEY_GOOGLE_USER_ID, accountId);
+                        org.microg.gms.mdisync.MdiProfileSyncManager.syncAccountAsync(LoginActivity.this, account);
                         if (isAuthVisible(LoginActivity.this) && SDK_INT >= 26 && DeviceAccount.INSTANCE.mayShow(LoginActivity.this, account)) {
                             // Never Cyclon's device account (CYC-927): it stays hidden from every app.
                             accountManager.setAccountVisibility(account, PACKAGE_NAME_KEY_LEGACY_NOT_VISIBLE, VISIBILITY_USER_MANAGED_VISIBLE);
