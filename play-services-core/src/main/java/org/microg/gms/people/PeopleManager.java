@@ -226,15 +226,17 @@ public class PeopleManager {
             String effectiveDisplay = (displayName != null && !displayName.isEmpty()) ? displayName : (existing != null ? existing.displayName : null);
             String effectiveGiven = (givenName != null && !givenName.isEmpty()) ? givenName : (existing != null ? existing.givenName : null);
             String effectiveFamily = (familyName != null && !familyName.isEmpty()) ? familyName : (existing != null ? existing.familyName : null);
-            String effectiveAvatar = (avatarUrl != null && !avatarUrl.isEmpty()) ? avatarUrl : (existing != null ? existing.avatarUrl : null);
-            boolean effectiveDasher = isDasher || (existing != null && existing.isDasher);
             String effectiveDomain = (dasherDomain != null && !dasherDomain.isEmpty()) ? dasherDomain : (existing != null ? existing.dasherDomain : null);
             if (effectiveGaia != null) contentValues.put("gaia_id", effectiveGaia);
             if (effectiveDisplay != null) contentValues.put("display_name", effectiveDisplay);
             if (effectiveGiven != null) contentValues.put("given_name", effectiveGiven);
             if (effectiveFamily != null) contentValues.put("family_name", effectiveFamily);
-            if (effectiveAvatar != null) contentValues.put("avatar", effectiveAvatar);
-            if (effectiveDasher) contentValues.put("is_dasher", 1);
+            if (avatarUrl != null && !avatarUrl.isEmpty()) {
+                contentValues.put("avatar", avatarUrl);
+            } else {
+                contentValues.putNull("avatar");
+            }
+            contentValues.put("is_dasher", isDasher ? 1 : 0);
             if (effectiveDomain != null) contentValues.put("dasher_domain", effectiveDomain);
             long now = System.currentTimeMillis();
             contentValues.put("last_sync_start_time", now);

@@ -27,12 +27,14 @@ import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.BitmapFactory;
 import android.os.Bundle;
+import android.os.DeadObjectException;
 import android.os.IBinder;
 import android.os.Parcel;
 import android.os.ParcelFileDescriptor;
 import android.os.RemoteException;
 import android.util.Log;
 
+import com.google.android.gms.common.api.CommonStatusCodes;
 import com.google.android.gms.common.data.DataHolder;
 import com.google.android.gms.common.internal.ICancelToken;
 import com.google.android.gms.people.internal.IPeopleCallbacks;
@@ -95,8 +97,12 @@ public class PeopleServiceImpl extends IPeopleService.Stub {
             content.putInt("scope", matchedScopes != 0 ? matchedScopes : scopes);
             try {
                 listener.callbacks.onBundle(0, null, content);
+            } catch (DeadObjectException e) {
+                if (!entry.getKey().isBinderAlive()) {
+                    unregisterListener(entry.getKey());
+                }
             } catch (RemoteException e) {
-                unregisterListener(entry.getKey());
+                Log.d(TAG, "Transient error notifying data-changed listener: " + e.getMessage());
             }
         }
     }
@@ -219,7 +225,7 @@ public class PeopleServiceImpl extends IPeopleService.Stub {
     public Bundle requestSync(String account, String var2, long var3, boolean var5, boolean var6) throws RemoteException {
         Log.d(TAG, "requestSync: " + account + ", " + var2 + ", " + var3 + ", " + var5 + ", " + var6);
         if (account != null && !hiddenOwner(account)) {
-            MdiProfileSyncManager.syncAccountByNameAsync(context, account);
+            MdiProfileSyncManager.syncAccountWithFreshnessAsync(context, account, 60_000L);
         }
         return null;
     }
@@ -253,13 +259,21 @@ public class PeopleServiceImpl extends IPeopleService.Stub {
                     }
                 }
                 ParcelFileDescriptor fileDescriptor = null;
+                boolean delivered = false;
                 try {
                     if (avatarFile != null && avatarFile.isFile()) {
                         fileDescriptor = ParcelFileDescriptor.open(avatarFile, ParcelFileDescriptor.MODE_READ_ONLY);
                     }
                     callbacks.onParcelFileDescriptor(0, extras, fileDescriptor, extras);
+                    delivered = true;
                 } catch (Exception e) {
                     Log.w(TAG, e);
+                    if (!delivered) {
+                        try {
+                            callbacks.onParcelFileDescriptor(CommonStatusCodes.INTERNAL_ERROR, extras, null, extras);
+                        } catch (Exception ignored) {
+                        }
+                    }
                 } finally {
                     if (fileDescriptor != null) {
                         try {

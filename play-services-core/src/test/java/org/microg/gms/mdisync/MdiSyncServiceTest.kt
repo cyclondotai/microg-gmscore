@@ -1025,7 +1025,7 @@ class MdiSyncServiceTest {
             }.readByteString()
         ).encode()
         val enrichedOp2 = InternalPeopleGrpcClient.enrichUpdatePersonRequest(rawOp2Req)
-        assertEquals(false, enrichedOp2.skip_get_people)
+        assertNull("skip_get_people must be omitted (implicit false) on wire", enrichedOp2.skip_get_people)
         assertEquals("profile-sync-client", enrichedOp2.get_people_request?.merged_person_source_options?.client_version?.client_type)
         assertEquals(listOf(5, 7, 1), enrichedOp2.get_people_request?.request_mask?.include_container)
         assertTrue(enrichedOp2.unknownFields.size > 0)
@@ -1036,9 +1036,17 @@ class MdiSyncServiceTest {
             skip_get_people = true
         ).encode()
         val enrichedOp3 = InternalPeopleGrpcClient.enrichUpdatePersonPhotoRequest(rawOp3Req)
-        assertEquals(false, enrichedOp3.skip_get_people)
+        assertNull("skip_get_people must be omitted (implicit false) on wire", enrichedOp3.skip_get_people)
         assertEquals(2, enrichedOp3.get_people_request?.extension_set?.photo_options?.private_photo_url_format)
         assertEquals(okio.ByteString.of(*updatedPng), enrichedOp3.photo_bytes)
+
+        // Verify stock dcik gRPC -> GMS status code mapping
+        assertEquals(MDI_STATUS_AUTH_ERROR, InternalPeopleGrpcClient.mapRpcFailure(com.squareup.wire.GrpcException(com.squareup.wire.GrpcStatus.UNAUTHENTICATED, "")).statusCode)
+        assertEquals(MDI_STATUS_PRECONDITION_FAILED, InternalPeopleGrpcClient.mapRpcFailure(com.squareup.wire.GrpcException(com.squareup.wire.GrpcStatus.FAILED_PRECONDITION, "")).statusCode)
+        assertEquals(CommonStatusCodes.NETWORK_ERROR, InternalPeopleGrpcClient.mapRpcFailure(com.squareup.wire.GrpcException(com.squareup.wire.GrpcStatus.CANCELLED, "")).statusCode)
+        assertEquals(CommonStatusCodes.NETWORK_ERROR, InternalPeopleGrpcClient.mapRpcFailure(com.squareup.wire.GrpcException(com.squareup.wire.GrpcStatus.ABORTED, "")).statusCode)
+        assertEquals(CommonStatusCodes.INTERNAL_ERROR, InternalPeopleGrpcClient.mapRpcFailure(com.squareup.wire.GrpcException(com.squareup.wire.GrpcStatus.PERMISSION_DENIED, "")).statusCode)
+        assertEquals(CommonStatusCodes.INTERNAL_ERROR, InternalPeopleGrpcClient.mapRpcFailure(com.squareup.wire.GrpcException(com.squareup.wire.GrpcStatus.INVALID_ARGUMENT, "")).statusCode)
 
         // 2. Register a legacy PeopleServiceImpl data-changed listener
         val legacyNotifs = mutableListOf<Bundle>()
@@ -1228,6 +1236,56 @@ class MdiSyncServiceTest {
         val stored = MdiProfileSyncManager.readStoredProfileInfo(context, alice)!!
         assertEquals(true, stored.get_people_response!!.person_response[0].person!!.photo[0].is_default)
         assertEquals(3, stored.get_people_response!!.person_response[0].person!!.age_range[0].age_range)
+
+        // 5. Cache-only sync (refreshRemote=false) preserves prior GetPeople is_default & age_range
+        val cacheOnlyBroadcasts = mutableListOf<Intent>()
+        val cacheOnlyDs = fakeDataSource(
+            profile = OwnerProfileSnapshot("111", "Alice", "Alice", null, monogramUrl),
+            photosByUrl = mapOf(monogramHighRes to monogramPng)
+        )
+        MdiProfileSyncManager.syncAccount(
+            context = context,
+            account = alice,
+            refreshRemote = false,
+            dataSource = cacheOnlyDs,
+            visibleAccountsProvider = { arrayOf(alice) },
+            broadcastSender = { _, intent -> cacheOnlyBroadcasts.add(intent) }
+        )
+        val afterCacheOnly = MdiProfileSyncManager.readStoredProfileInfo(context, alice)!!
+        assertEquals(true, afterCacheOnly.get_people_response!!.person_response[0].person!!.photo[0].is_default)
+        assertEquals(3, afterCacheOnly.get_people_response!!.person_response[0].person!!.age_range[0].age_range)
+
+        // 6. Photo-only change emits PROFILE_PHOTO_UPDATED without spurious PROFILE_INFO_UPDATED
+        val newPhotoUrl = "https://lh3.googleusercontent.com/a/ACg8ocNewPhotoOnly=s96-c"
+        val newPhotoHighRes = MdiProfileSyncManager.buildSizedPhotoUrl(newPhotoUrl, 512)
+        val newPhotoPng = createTestPngBytes(Color.MAGENTA)
+        val photoOnlyBroadcasts = mutableListOf<Intent>()
+        val basePersonAfterCache = afterCacheOnly.get_people_response!!.person_response[0].person!!
+        val photoOnlyDs = object : MdiProfileDataSource {
+            override fun fetchGetPeopleResponse(context: Context, account: Account): MdiGetPeopleResponse =
+                MdiGetPeopleResponse(
+                    person_response = listOf(
+                        org.microg.gms.mdisync.proto.MdiPersonResponse(
+                            person = basePersonAfterCache.copy(
+                                photo = listOf(org.microg.gms.mdisync.proto.MdiPersonPhoto(url = newPhotoUrl, is_default = false, photo_token = "new-tok"))
+                            )
+                        )
+                    )
+                )
+            override fun fetchProfile(context: Context, account: Account): OwnerProfileSnapshot? = null
+            override fun readCachedProfile(context: Context, account: Account): OwnerProfileSnapshot? = null
+            override fun downloadPhoto(url: String): ByteArray =
+                if (url == newPhotoHighRes) newPhotoPng else throw IOException("404")
+            override fun readCachedPhoto(context: Context, account: Account): ByteArray? = null
+        }
+        MdiProfileSyncManager.syncAccount(
+            context = context,
+            account = alice,
+            dataSource = photoOnlyDs,
+            visibleAccountsProvider = { arrayOf(alice) },
+            broadcastSender = { _, intent -> photoOnlyBroadcasts.add(intent) }
+        )
+        assertEquals(listOf(ACTION_PROFILE_PHOTO_UPDATED), photoOnlyBroadcasts.map { it.action })
     }
 
     /**

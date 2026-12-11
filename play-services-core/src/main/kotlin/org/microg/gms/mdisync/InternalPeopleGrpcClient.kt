@@ -104,9 +104,9 @@ internal object InternalPeopleGrpcClient : MdiPeopleRpcClient {
         } catch (e: IOException) {
             throw MdiSyncException(MDI_STATUS_MALFORMED_REQUEST, "Given request is malformed!", e)
         }
-        // Wire preserves unknownFields on copy(), matching stock GMS gbtz.f (skip_get_people=false, base get_people_request).
+        // Wire preserves unknownFields on copy(), matching stock GMS gbtz.f (omit implicit false skip_get_people, base get_people_request).
         return parsed.copy(
-            skip_get_people = false,
+            skip_get_people = null,
             get_people_request = baseGetPeopleRequest()
         )
     }
@@ -117,9 +117,9 @@ internal object InternalPeopleGrpcClient : MdiPeopleRpcClient {
         } catch (e: IOException) {
             throw MdiSyncException(MDI_STATUS_MALFORMED_REQUEST, "Given request is malformed!", e)
         }
-        // Wire preserves unknownFields on copy(), matching stock GMS gbtz.g (skip_get_people=false, base get_people_request).
+        // Wire preserves unknownFields on copy(), matching stock GMS gbtz.g (omit implicit false skip_get_people, base get_people_request).
         return parsed.copy(
-            skip_get_people = false,
+            skip_get_people = null,
             get_people_request = baseGetPeopleRequest()
         )
     }
@@ -223,17 +223,18 @@ internal object InternalPeopleGrpcClient : MdiPeopleRpcClient {
     internal fun mapRpcFailure(t: Throwable): MdiSyncException {
         if (t is MdiSyncException) return t
         if (t is GrpcException) {
+            // Matches stock GMS 26.11.36 dcik gRPC -> GMS status mapping.
             return when (t.grpcStatus) {
-                GrpcStatus.UNAUTHENTICATED, GrpcStatus.PERMISSION_DENIED ->
+                GrpcStatus.UNAUTHENTICATED ->
                     MdiSyncException(MDI_STATUS_AUTH_ERROR, "Sync failed with an authentication error!", t)
-                GrpcStatus.INVALID_ARGUMENT ->
-                    MdiSyncException(MDI_STATUS_MALFORMED_REQUEST, "Given request is malformed!", t)
                 GrpcStatus.FAILED_PRECONDITION ->
                     MdiSyncException(MDI_STATUS_PRECONDITION_FAILED, "Sync was rejected by the server due to a failing precondition!", t)
-                GrpcStatus.UNAVAILABLE, GrpcStatus.DEADLINE_EXCEEDED, GrpcStatus.RESOURCE_EXHAUSTED ->
+                GrpcStatus.CANCELLED,
+                GrpcStatus.ABORTED,
+                GrpcStatus.DEADLINE_EXCEEDED,
+                GrpcStatus.UNAVAILABLE,
+                GrpcStatus.RESOURCE_EXHAUSTED ->
                     MdiSyncException(CommonStatusCodes.NETWORK_ERROR, "Sync failed with a network error!", t)
-                GrpcStatus.CANCELLED ->
-                    MdiSyncException(CommonStatusCodes.INTERRUPTED, "Sync was interrupted!", t)
                 else ->
                     MdiSyncException(CommonStatusCodes.INTERNAL_ERROR, "Sync failed with an internal error!", t)
             }

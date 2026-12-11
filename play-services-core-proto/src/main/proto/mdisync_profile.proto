@@ -55,7 +55,7 @@ message MdiFieldMask {
 message MdiRequestMask {
   optional MdiFieldMask include_field = 1;
   // Container enum values (ibps): 1 = PROFILE, 5 = ACCOUNT, 7 = DOMAIN_PROFILE.
-  repeated int32 include_container = 3;
+  repeated int32 include_container = 3 [packed = true];
 }
 
 // Wire-compatible with stock GMS ibnj (ClientVersion).

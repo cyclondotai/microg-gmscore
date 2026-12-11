@@ -18,6 +18,7 @@ import androidx.work.WorkerParameters
 import org.microg.gms.auth.AuthConstants
 import org.microg.gms.cyclon.DeviceAccount
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val TAG = "MdiPeriodicSync"
 
@@ -56,9 +57,11 @@ class MdiProfilePeriodicSyncWorker(
     companion object {
         internal const val UNIQUE_WORK_NAME = "microg-mdi-profile-periodic-sync"
         private const val REFRESH_INTERVAL_HOURS = 24L
+        private val scheduledOnce = AtomicBoolean(false)
 
         @JvmStatic
         fun schedule(context: Context) {
+            if (!scheduledOnce.compareAndSet(false, true)) return
             val appContext = context.applicationContext ?: context
             runCatching {
                 val constraints = Constraints.Builder()
@@ -76,6 +79,7 @@ class MdiProfilePeriodicSyncWorker(
                     request
                 )
             }.onFailure {
+                scheduledOnce.set(false)
                 // Host unit tests may not initialize WorkManager; keep non-fatal.
                 Log.d(TAG, "Unable to schedule periodic MDI profile sync: ${it.message}")
             }

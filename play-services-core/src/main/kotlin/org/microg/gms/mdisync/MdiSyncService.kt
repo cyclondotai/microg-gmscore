@@ -161,7 +161,16 @@ internal class MdiSyncServiceImpl(
         if (op == SyncRequest.OPERATION_PROFILE_UPDATE_PERSON_ME ||
             op == SyncRequest.OPERATION_PROFILE_UPDATE_PHOTO_ME
         ) {
-            val payload = request.data ?: ByteArray(0)
+            val payload = request.data
+            if (payload == null) {
+                deliver(
+                    callbacks,
+                    Status(CommonStatusCodes.INTERNAL_ERROR, "Sync failed with an internal error!"),
+                    null,
+                    ApiMetadata.SKIP
+                )
+                return
+            }
             executor.execute {
                 try {
                     val responseBytes = if (op == SyncRequest.OPERATION_PROFILE_UPDATE_PERSON_ME) {

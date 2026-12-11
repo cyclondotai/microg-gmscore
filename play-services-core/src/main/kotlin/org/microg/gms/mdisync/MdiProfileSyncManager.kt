@@ -17,6 +17,7 @@ import android.os.Build
 import android.util.Log
 import android.util.TypedValue
 import com.google.android.gms.common.api.CommonStatusCodes
+import okio.ByteString
 import org.microg.gms.auth.AuthConstants
 import org.microg.gms.common.NotOkayException
 import org.microg.gms.cyclon.DeviceAccount
@@ -330,27 +331,43 @@ object MdiProfileSyncManager {
 
     @JvmStatic
     fun syncAccountAsync(context: Context, account: Account?) {
-        dispatchBackgroundSync(context, account, refreshRemote = true)
+        dispatchBackgroundSync(context, account, refreshRemote = true, maxAgeMillis = 0L)
     }
 
     @JvmStatic
     fun syncAccountByNameAsync(context: Context, accountName: String?) {
         if (accountName.isNullOrBlank()) return
-        dispatchBackgroundSync(context, Account(accountName, AuthConstants.DEFAULT_ACCOUNT_TYPE), refreshRemote = true)
+        dispatchBackgroundSync(context, Account(accountName, AuthConstants.DEFAULT_ACCOUNT_TYPE), refreshRemote = true, maxAgeMillis = 0L)
+    }
+
+    @JvmStatic
+    fun syncAccountWithFreshnessAsync(context: Context, accountName: String?, maxAgeMillis: Long) {
+        if (accountName.isNullOrBlank()) return
+        dispatchBackgroundSync(
+            context,
+            Account(accountName, AuthConstants.DEFAULT_ACCOUNT_TYPE),
+            refreshRemote = true,
+            maxAgeMillis = maxAgeMillis.coerceAtLeast(0L)
+        )
     }
 
     @JvmStatic
     fun syncAccountFromCacheAsync(context: Context, account: Account?) {
-        dispatchBackgroundSync(context, account, refreshRemote = false)
+        dispatchBackgroundSync(context, account, refreshRemote = false, maxAgeMillis = 0L)
     }
 
     @JvmStatic
     fun syncAccountFromCacheByNameAsync(context: Context, accountName: String?) {
         if (accountName.isNullOrBlank()) return
-        dispatchBackgroundSync(context, Account(accountName, AuthConstants.DEFAULT_ACCOUNT_TYPE), refreshRemote = false)
+        dispatchBackgroundSync(context, Account(accountName, AuthConstants.DEFAULT_ACCOUNT_TYPE), refreshRemote = false, maxAgeMillis = 0L)
     }
 
-    private fun dispatchBackgroundSync(context: Context, account: Account?, refreshRemote: Boolean) {
+    private fun dispatchBackgroundSync(
+        context: Context,
+        account: Account?,
+        refreshRemote: Boolean,
+        maxAgeMillis: Long
+    ) {
         if (account == null || account.type != AuthConstants.DEFAULT_ACCOUNT_TYPE) return
         val appContext = context.applicationContext ?: context
         if (!DeviceAccount.mayShow(appContext, account)) return
@@ -360,24 +377,45 @@ object MdiProfileSyncManager {
                 putExtra(MdiProfileInternalSyncReceiver.EXTRA_ACCOUNT_NAME, account.name)
                 putExtra(MdiProfileInternalSyncReceiver.EXTRA_ACCOUNT_TYPE, account.type)
                 putExtra(MdiProfileInternalSyncReceiver.EXTRA_REFRESH_REMOTE, refreshRemote)
+                putExtra(MdiProfileInternalSyncReceiver.EXTRA_MAX_AGE_MILLIS, maxAgeMillis)
             }
             appContext.sendBroadcast(intent)
             return
         }
-        executeBackgroundSyncInCurrentProcess(appContext, account, refreshRemote, onComplete = null)
+        executeBackgroundSyncInCurrentProcess(appContext, account, refreshRemote, maxAgeMillis, onComplete = null)
     }
 
     internal fun executeBackgroundSyncInCurrentProcess(
         context: Context,
         account: Account,
         refreshRemote: Boolean,
+        maxAgeMillis: Long = 0L,
         onComplete: (() -> Unit)? = null
     ) {
         val appContext = context.applicationContext ?: context
+        if (refreshRemote) {
+            // Coalesce burst background triggers (e.g. multiple sgbe_update_profile pushes on reconnect
+            // or repeated legacy requestSync calls) through the per-account in-flight future.
+            val now = System.currentTimeMillis()
+            val minFreshness = if (maxAgeMillis > 0L) (now - maxAgeMillis).coerceAtLeast(1L) else now
+            syncAccountFuture(
+                context = appContext,
+                account = account,
+                executor = backgroundExecutor,
+                minFreshnessMillis = minFreshness,
+                refreshRemote = true
+            ).whenComplete { _, err ->
+                if (err != null) {
+                    Log.w(TAG, "Background MDI profile sync failed", err)
+                }
+                onComplete?.invoke()
+            }
+            return
+        }
         backgroundExecutor.execute {
             try {
                 if (DeviceAccount.mayShow(appContext, account)) {
-                    syncAccount(appContext, account, refreshRemote = refreshRemote)
+                    syncAccount(appContext, account, refreshRemote = false)
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "Background MDI profile sync failed", t)
@@ -438,25 +476,35 @@ object MdiProfileSyncManager {
         validateAndLoadVisibleAccounts(context, account, visibleAccountsProvider)
         val lockKey = MobStoreUriResolver.accountDirName(account)
         val lock = accountLocks.computeIfAbsent(lockKey) { ReentrantLock() }
-        return lock.withLock {
+        var legacyScopes = 0
+        val encoded = lock.withLock {
             val visibleAccounts = validateAndLoadVisibleAccounts(context, account, visibleAccountsProvider)
             val updateResponse = rpcClient.updatePerson(context, account, requestBytes)
             val personResp = updateResponse.person_response
             if (personResp != null) {
                 val getPeople = MdiGetPeopleResponse(person_response = listOf(personResp))
-                persistGetPeopleResponseLocked(
-                    context = context,
-                    account = account,
-                    remoteResponse = getPeople,
-                    clock = clock,
-                    dataSource = dataSource,
-                    visibleAccounts = visibleAccounts,
-                    broadcastSender = broadcastSender,
-                    syncPeopleDb = syncPeopleDb
-                )
+                try {
+                    legacyScopes = persistGetPeopleResponseLocked(
+                        context = context,
+                        account = account,
+                        remoteResponse = getPeople,
+                        clock = clock,
+                        dataSource = dataSource,
+                        visibleAccounts = visibleAccounts,
+                        broadcastSender = broadcastSender,
+                        syncPeopleDb = syncPeopleDb
+                    ).legacyScopes
+                } catch (t: Throwable) {
+                    // Server mutation already succeeded; return the response rather than prompting a duplicate retry.
+                    Log.w(TAG, "Local profile persist failed after UpdatePerson succeeded", t)
+                }
             }
             updateResponse.encode()
         }
+        if (legacyScopes != 0) {
+            PeopleServiceImpl.notifyDataChanged(account.name, legacyScopes)
+        }
+        return encoded
     }
 
     /**
@@ -482,25 +530,35 @@ object MdiProfileSyncManager {
         validateAndLoadVisibleAccounts(context, account, visibleAccountsProvider)
         val lockKey = MobStoreUriResolver.accountDirName(account)
         val lock = accountLocks.computeIfAbsent(lockKey) { ReentrantLock() }
-        return lock.withLock {
+        var legacyScopes = 0
+        val encoded = lock.withLock {
             val visibleAccounts = validateAndLoadVisibleAccounts(context, account, visibleAccountsProvider)
             val updateResponse = rpcClient.updatePersonPhoto(context, account, requestBytes)
             val personResp = updateResponse.person_response
             if (personResp != null) {
                 val getPeople = MdiGetPeopleResponse(person_response = listOf(personResp))
-                persistGetPeopleResponseLocked(
-                    context = context,
-                    account = account,
-                    remoteResponse = getPeople,
-                    clock = clock,
-                    dataSource = dataSource,
-                    visibleAccounts = visibleAccounts,
-                    broadcastSender = broadcastSender,
-                    syncPeopleDb = syncPeopleDb
-                )
+                try {
+                    legacyScopes = persistGetPeopleResponseLocked(
+                        context = context,
+                        account = account,
+                        remoteResponse = getPeople,
+                        clock = clock,
+                        dataSource = dataSource,
+                        visibleAccounts = visibleAccounts,
+                        broadcastSender = broadcastSender,
+                        syncPeopleDb = syncPeopleDb
+                    ).legacyScopes
+                } catch (t: Throwable) {
+                    // Server mutation already succeeded; return the response rather than prompting a duplicate upload.
+                    Log.w(TAG, "Local profile persist failed after UpdatePersonPhoto succeeded", t)
+                }
             }
             updateResponse.encode()
         }
+        if (legacyScopes != 0) {
+            PeopleServiceImpl.notifyDataChanged(account.name, legacyScopes)
+        }
+        return encoded
     }
 
     /**
@@ -631,6 +689,11 @@ object MdiProfileSyncManager {
         return visibleAccounts
     }
 
+    private data class PersistResult(
+        val response: MdiGetPeopleResponse,
+        val legacyScopes: Int
+    )
+
     private fun syncAccountWithLock(
         context: Context,
         account: Account,
@@ -643,7 +706,7 @@ object MdiProfileSyncManager {
         broadcastSender: (Context, Intent) -> Unit
     ): MdiGetPeopleResponse {
         val lock = accountLocks.computeIfAbsent(lockKey) { ReentrantLock() }
-        return lock.withLock {
+        val result = lock.withLock {
             // Re-validate inside the per-account lock so a concurrent account removal cannot
             // be undone by a queued sync recreating the directory.
             val visibleAccounts = validateAndLoadVisibleAccounts(context, account, visibleAccountsProvider)
@@ -658,6 +721,10 @@ object MdiProfileSyncManager {
                 broadcastSender = broadcastSender
             )
         }
+        if (result.legacyScopes != 0) {
+            PeopleServiceImpl.notifyDataChanged(account.name, result.legacyScopes)
+        }
+        return result.response
     }
 
     private fun syncAccountLocked(
@@ -669,12 +736,12 @@ object MdiProfileSyncManager {
         dataSource: MdiProfileDataSource,
         visibleAccounts: Array<Account>,
         broadcastSender: (Context, Intent) -> Unit
-    ): MdiGetPeopleResponse {
+    ): PersistResult {
         val oldProfile = readStoredProfileInfo(context, account)
         if (minFreshnessMillis > 0L) {
             val fresh = freshStoredResponseIfValid(context, account, minFreshnessMillis, oldProfile)
             if (fresh != null) {
-                return fresh
+                return PersistResult(fresh, legacyScopes = 0)
             }
         }
 
@@ -717,7 +784,10 @@ object MdiProfileSyncManager {
             throw MdiSyncException(CommonStatusCodes.NETWORK_ERROR, "Sync failed with a network error!", e)
         } ?: throw MdiSyncException(CommonStatusCodes.NETWORK_ERROR, "Profile metadata unavailable")
 
-        val baseResponse = buildGetPeopleResponse(snapshot, snapshot.avatarUrl, photoToken = null)
+        val baseResponse = mergeWithPriorRichFields(
+            buildGetPeopleResponse(snapshot, snapshot.avatarUrl, photoToken = null),
+            oldProfile?.get_people_response
+        )
         return persistGetPeopleResponseLocked(
             context = context,
             account = account,
@@ -739,7 +809,7 @@ object MdiProfileSyncManager {
         visibleAccounts: Array<Account>,
         broadcastSender: (Context, Intent) -> Unit,
         syncPeopleDb: Boolean
-    ): MdiGetPeopleResponse {
+    ): PersistResult {
         val oldProfile = readStoredProfileInfo(context, account)
         val sizes = photoPixelSizes(context)
         val oldPhoto = extractPrimaryPhoto(oldProfile?.get_people_response)
@@ -842,7 +912,8 @@ object MdiProfileSyncManager {
         writeProfileInfoWithLock(profileFile, lockFile, newProfile.encode())
         cleanupSupersededPhotos(MobStoreUriResolver.profilePublicDir(context, account), keptPhotoFiles)
 
-        val infoChanged = oldProfile == null || oldProfile.get_people_response != newProfile.get_people_response
+        val infoChanged = oldProfile == null ||
+            profileInfoComparisonKey(oldProfile.get_people_response) != profileInfoComparisonKey(newProfile.get_people_response)
         val photoChanged = oldProfile == null || oldProfile.photo_uris != newProfile.photo_uris
         val accountIndex = visibleAccounts.indexOf(account)
         if (accountIndex >= 0) {
@@ -862,10 +933,96 @@ object MdiProfileSyncManager {
         var legacyScopes = 0
         if (infoChanged) legacyScopes = legacyScopes or PeopleServiceImpl.DATA_CHANGED_SCOPE_OWNERS
         if (photoChanged) legacyScopes = legacyScopes or PeopleServiceImpl.DATA_CHANGED_SCOPE_AVATARS
-        if (legacyScopes != 0) {
-            PeopleServiceImpl.notifyDataChanged(account.name, legacyScopes)
+        return PersistResult(finalResponse, legacyScopes)
+    }
+
+    /**
+     * Compares only modeled non-photo profile fields (matches stock GMS `gbtz.i`/`l` stripping photos
+     * and volatile metadata) so photo-only or server-metadata updates do not emit spurious
+     * `PROFILE_INFO_UPDATED` broadcasts.
+     */
+    private fun profileInfoComparisonKey(response: MdiGetPeopleResponse?): MdiPerson? {
+        val person = response?.person_response?.firstOrNull()?.person ?: return null
+        return MdiPerson(
+            person_id = person.person_id,
+            name = person.name.map {
+                MdiPersonName(
+                    metadata = it.metadata?.let { m -> MdiFieldMetadata(primary = m.primary) },
+                    display_name = it.display_name,
+                    given_name = it.given_name,
+                    family_name = it.family_name,
+                    unknownFields = ByteString.EMPTY
+                )
+            },
+            photo = emptyList(),
+            read_only_profile_info = person.read_only_profile_info.map {
+                MdiReadOnlyProfileInfo(
+                    owner_id = it.owner_id,
+                    owner_user_type = it.owner_user_type,
+                    unknownFields = ByteString.EMPTY
+                )
+            },
+            age_range = person.age_range.map {
+                it.copy(
+                    metadata = it.metadata?.let { m -> MdiFieldMetadata(primary = m.primary) },
+                    unknownFields = ByteString.EMPTY
+                )
+            },
+            unknownFields = ByteString.EMPTY
+        )
+    }
+
+    /**
+     * When building a fallback or cache-only profile from `userinfo` (e.g. `updateOwnerAvatar`),
+     * preserve rich `GetPeople` fields (`age_range`, `owner_user_type`, `is_default` when URL
+     * matches, and server-provided unknown fields) so cache-only refreshes never downgrade a
+     * previously synced `GetPeople` record.
+     */
+    private fun mergeWithPriorRichFields(
+        candidate: MdiGetPeopleResponse,
+        prior: MdiGetPeopleResponse?
+    ): MdiGetPeopleResponse {
+        val priorPerson = prior?.person_response?.firstOrNull()?.person ?: return candidate
+        val candResp = candidate.person_response.firstOrNull() ?: return candidate
+        val candPerson = candResp.person ?: return candidate
+        val mergedProfileInfo = if (candPerson.read_only_profile_info.firstOrNull()?.owner_user_type.isNullOrEmpty() &&
+            priorPerson.read_only_profile_info.isNotEmpty()
+        ) {
+            priorPerson.read_only_profile_info
+        } else {
+            candPerson.read_only_profile_info
         }
-        return finalResponse
+        val mergedAgeRange = candPerson.age_range.ifEmpty { priorPerson.age_range }
+        val candPhoto = candPerson.photo.firstOrNull()
+        val priorPhoto = extractPrimaryPhoto(prior)
+        val mergedPhotos = if (candPhoto != null && priorPhoto != null &&
+            sameBasePhotoUrl(candPhoto.url, priorPhoto.url)
+        ) {
+            listOf(
+                candPhoto.copy(
+                    is_default = priorPhoto.is_default,
+                    photo_token = candPhoto.photo_token ?: priorPhoto.photo_token
+                )
+            )
+        } else {
+            candPerson.photo
+        }
+        val mergedPerson = candPerson.copy(
+            photo = mergedPhotos,
+            read_only_profile_info = mergedProfileInfo,
+            age_range = mergedAgeRange,
+            unknownFields = priorPerson.unknownFields
+        )
+        return candidate.copy(
+            person_response = listOf(candResp.copy(person = mergedPerson))
+        )
+    }
+
+    private fun sameBasePhotoUrl(a: String?, b: String?): Boolean {
+        if (a.isNullOrBlank() || b.isNullOrBlank()) return false
+        if (a == b) return true
+        val stripSuffix = { u: String -> u.substringBefore('?').substringBefore('=') }
+        return stripSuffix(a) == stripSuffix(b)
     }
 
     private fun extractPrimaryPhoto(response: MdiGetPeopleResponse?): MdiPersonPhoto? {

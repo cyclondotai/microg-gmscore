@@ -44,11 +44,13 @@ class MdiProfileInternalSyncReceiver : BroadcastReceiver() {
         if (accountName.isNullOrBlank()) return
         val accountType = intent.getStringExtra(EXTRA_ACCOUNT_TYPE) ?: AuthConstants.DEFAULT_ACCOUNT_TYPE
         val refreshRemote = intent.getBooleanExtra(EXTRA_REFRESH_REMOTE, true)
+        val maxAgeMillis = intent.getLongExtra(EXTRA_MAX_AGE_MILLIS, 0L)
         // Dispatch without holding goAsync() across network I/O so slow HTTP timeouts cannot trigger a broadcast ANR.
         MdiProfileSyncManager.executeBackgroundSyncInCurrentProcess(
             context = context,
             account = Account(accountName, accountType),
-            refreshRemote = refreshRemote
+            refreshRemote = refreshRemote,
+            maxAgeMillis = maxAgeMillis
         )
     }
 
@@ -57,6 +59,7 @@ class MdiProfileInternalSyncReceiver : BroadcastReceiver() {
         internal const val EXTRA_ACCOUNT_NAME = "account_name"
         internal const val EXTRA_ACCOUNT_TYPE = "account_type"
         internal const val EXTRA_REFRESH_REMOTE = "refresh_remote"
+        internal const val EXTRA_MAX_AGE_MILLIS = "max_age_millis"
     }
 }
 
