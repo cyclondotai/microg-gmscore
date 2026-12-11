@@ -70,7 +70,10 @@ public class ReconnectionServiceImpl extends IReconnectionService.Stub {
 
     @Override
     public void onCreate() {
-        if (!hasSession()) sessionManager.resumeSavedSession(SessionManagerImpl.RESUME_TIMEOUT_MS);
+        if (!hasSession()) {
+            discoveryManager.startDiscovery();
+            sessionManager.resumeSavedSession(SessionManagerImpl.RESUME_TIMEOUT_MS);
+        }
         registerReceiver(screenReceiver, Intent.ACTION_SCREEN_ON);
         registerReceiver(wifiReceiver, WifiManager.NETWORK_STATE_CHANGED_ACTION);
         receiversRegistered = true;

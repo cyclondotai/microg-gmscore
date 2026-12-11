@@ -65,6 +65,7 @@ class CastDeviceClient internal constructor(
 
     // All below is only used on CastExecutors.control
     private var connection: CastDeviceConnection? = null
+    private var connectionGeneration = 0L
     private var app: CastReceiverApp? = null
     private var pendingLaunch: PendingLaunch? = null
     private var stoppingSessionId: String? = null
@@ -137,16 +138,21 @@ class CastDeviceClient internal constructor(
             val credentials = JSONObject().putOpt("credentials", options.credentials).putOpt("credentialsType", options.credentialsType)
             request.put("appParams", JSONObject().put("launchCheckerParams", JSONObject().put("credentialsData", credentials)))
         }
+        val generation = connectionGeneration
         var pending: PendingLaunch? = null
         // The first of the response, or the app showing up in a status that follows the response
         val finish = { result: CastResult<CastReceiverApp> ->
             if (pending != null) {
                 if (pendingLaunch === pending) pendingLaunch = null
                 pending = null
-                callback(result.map { app ->
-                    enterApp(app, CONNECTION_TYPE_STRONG)
-                    CastAppConnection(app, wasLaunched = true)
-                })
+                if (generation != connectionGeneration) {
+                    callback(CastResult.Failure(CastStatusCodes.CANCELED))
+                } else {
+                    callback(result.map { app ->
+                        enterApp(app, CONNECTION_TYPE_STRONG)
+                        CastAppConnection(app, wasLaunched = true)
+                    })
+                }
             }
         }
         val launch = PendingLaunch(appId) { finish(CastResult.Success(it)) }
@@ -306,11 +312,16 @@ class CastDeviceClient internal constructor(
             CastExecutors.onControl { callback(CastResult.Failure(CastStatusCodes.NETWORK_ERROR)) }
             return@runOnControl
         }
+        val generation = connectionGeneration
         connection.connectVirtual(this, CastV2Transport.PLATFORM_RECEIVER)
         connection.transport.request(
             sourceId, CastV2Transport.PLATFORM_RECEIVER, namespace, payload, timeoutMs = timeoutMs, accept = accept
         ) { result ->
             CastExecutors.onControl {
+                if (generation != connectionGeneration) {
+                    callback(CastResult.Failure(CastStatusCodes.CANCELED))
+                    return@onControl
+                }
                 val error = (result as? CastResult.Success)?.let { errorOf(namespace, it.value) }
                 callback(if (error != null) CastResult.Failure(error) else result)
             }
@@ -342,6 +353,7 @@ class CastDeviceClient internal constructor(
 
     private fun reset() {
         connection = null
+        connectionGeneration++
         isConnected = false
         wasConnected = false
         stoppingSessionId = null

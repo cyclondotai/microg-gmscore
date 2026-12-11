@@ -90,7 +90,7 @@ public class FetchBitmapTaskImpl extends IFetchBitmapTask.Stub {
         long delay = retryDelayMs;
         for (int attempt = 0; !task.isCancelled(); attempt++) {
             try {
-                return downloadOnce(url);
+                return downloadOnce(url, deadline);
             } catch (PermanentException e) {
                 throw e;
             } catch (IOException e) {
@@ -110,20 +110,22 @@ public class FetchBitmapTaskImpl extends IFetchBitmapTask.Stub {
     }
 
     @Nullable
-    private byte[] downloadOnce(URL url) throws IOException {
+    private byte[] downloadOnce(URL url, long deadline) throws IOException {
         for (int redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
+            if (SystemClock.elapsedRealtime() > deadline) throw new IOException("Timed out");
             if (!"http".equals(url.getProtocol()) && !"https".equals(url.getProtocol())) {
                 throw new PermanentException("Unsupported protocol " + url.getProtocol());
             }
             HttpURLConnection connection = (HttpURLConnection) url.openConnection();
             try {
-                connection.setConnectTimeout(CONNECT_TIMEOUT_MS);
-                connection.setReadTimeout(READ_TIMEOUT_MS);
+                long remainingMs = Math.max(1L, deadline - SystemClock.elapsedRealtime());
+                connection.setConnectTimeout((int) Math.min(CONNECT_TIMEOUT_MS, remainingMs));
+                connection.setReadTimeout((int) Math.min(READ_TIMEOUT_MS, remainingMs));
                 // Redirects from http to https are not followed otherwise
                 connection.setInstanceFollowRedirects(false);
                 int responseCode = connection.getResponseCode();
                 if (responseCode == HttpURLConnection.HTTP_OK) {
-                    return readBody(connection);
+                    return readBody(connection, deadline);
                 } else if (responseCode / 100 == 3 && connection.getHeaderField("Location") != null) {
                     url = new URL(url, connection.getHeaderField("Location"));
                 } else if (responseCode / 100 == 5) {
@@ -139,7 +141,7 @@ public class FetchBitmapTaskImpl extends IFetchBitmapTask.Stub {
     }
 
     @Nullable
-    private byte[] readBody(HttpURLConnection connection) throws IOException {
+    private byte[] readBody(HttpURLConnection connection, long deadline) throws IOException {
         int contentLength = connection.getContentLength();
         if (contentLength > maxBytes) throw new PermanentException("Image has " + contentLength + " bytes");
         ByteArrayOutputStream body = new ByteArrayOutputStream();
@@ -148,6 +150,7 @@ public class FetchBitmapTaskImpl extends IFetchBitmapTask.Stub {
             int count;
             while ((count = stream.read(buffer)) != -1) {
                 if (task.isCancelled()) return null;
+                if (SystemClock.elapsedRealtime() > deadline) throw new IOException("Timed out");
                 body.write(buffer, 0, count);
                 if (body.size() > maxBytes) throw new PermanentException("Image has more than " + maxBytes + " bytes");
                 publishProgress(body.size(), contentLength);
