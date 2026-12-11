@@ -93,6 +93,7 @@ class UpstreamCatchupRegressionTest {
         var receivedStatus = -1
         var receivedMetadata: Bundle? = null
         val callbacks = object : IPeopleCallbacks.Stub() {
+            override fun onBundle(statusCode: Int, resolution: Bundle?, content: Bundle?) = Unit
             override fun onDataHolder(statusCode: Int, resolution: Bundle?, dataHolder: DataHolder?) {
                 receivedStatus = statusCode
                 receivedMetadata = resolution?.getBundle("account_metadata")

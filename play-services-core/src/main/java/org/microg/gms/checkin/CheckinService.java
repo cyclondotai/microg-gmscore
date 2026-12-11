@@ -84,8 +84,13 @@ public class CheckinService extends IntentService {
                     Log.d(TAG, "Checked in as " + Long.toHexString(info.getAndroidId()));
                     String accountType = AuthConstants.DEFAULT_ACCOUNT_TYPE;
                     for (Account account : AccountManager.get(this).getAccountsByType(accountType)) {
-                        PeopleManager.loadUserInfo(this, account);
+                        if (org.microg.gms.cyclon.DeviceAccount.INSTANCE.mayShow(this, account)) {
+                            org.microg.gms.mdisync.MdiProfileSyncManager.syncAccountAsync(this, account);
+                        } else {
+                            PeopleManager.loadUserInfo(this, account);
+                        }
                     }
+                    org.microg.gms.mdisync.MdiProfilePeriodicSyncWorker.schedule(this);
                     McsService.scheduleReconnect(this);
                     if (intent.hasExtra(EXTRA_RESULT_RECEIVER)) {
                         ResultReceiver receiver = intent.getParcelableExtra(EXTRA_RESULT_RECEIVER);

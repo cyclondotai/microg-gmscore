@@ -1997,13 +1997,44 @@
                 <action android:name="com.google.android.mdd.service.START" />
                 <action android:name="com.google.android.mdh.service.START" />
                 <action android:name="com.google.android.mdh.service.listener.START" />
-                <action android:name="com.google.android.mobstore.service.START" />
 
                 <action
                     android:name="com.google.android.gms.wearable.BIND_LISTENER"
                     tools:ignore="WearableBindListener" />
             </intent-filter>
         </service>
+        <!-- CYC-4584: OneGoogle profile sync (MDI_SYNC + MOBSTORE_FILE). -->
+        <service
+            android:name="org.microg.gms.mdisync.MdiSyncService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.gms.mdisync.service.START" />
+            </intent-filter>
+        </service>
+        <service
+            android:name="org.microg.gms.mobstore.MobStoreFileService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.mobstore.service.START" />
+            </intent-filter>
+        </service>
+        <receiver
+            android:name="org.microg.gms.mdisync.MdiProfileAccountsReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.accounts.LOGIN_ACCOUNTS_CHANGED" />
+            </intent-filter>
+        </receiver>
+        <receiver
+            android:name="org.microg.gms.mdisync.MdiProfileInternalSyncReceiver"
+            android:exported="false" />
+        <receiver
+            android:name="org.microg.gms.mdisync.MdiProfilePushReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.android.c2dm.intent.RECEIVE" />
+            </intent-filter>
+        </receiver>
         <service android:name="org.microg.gms.migration.TargetQuickStartService" android:exported="false" />
         <service android:name="org.microg.gms.migration.nearby.NearbyDctService" android:exported="true">
             <intent-filter><action android:name="com.google.android.gms.nearby.connection.service.START" /></intent-filter>
