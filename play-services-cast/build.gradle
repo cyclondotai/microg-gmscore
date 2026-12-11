@@ -15,6 +15,7 @@ android {
 
     aidlPackagedList "com/google/android/gms/cast/ApplicationMetadata.aidl"
     aidlPackagedList "com/google/android/gms/cast/LaunchOptions.aidl"
+    aidlPackagedList "com/google/android/gms/cast/MediaMetadata.aidl"
 
     buildFeatures {
         aidl = true

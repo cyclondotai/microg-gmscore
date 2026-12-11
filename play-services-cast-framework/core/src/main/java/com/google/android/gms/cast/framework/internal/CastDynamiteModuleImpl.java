@@ -74,4 +74,18 @@ public class CastDynamiteModuleImpl extends ICastDynamiteModule.Stub {
         Log.d(TAG, "unimplemented Method: newFetchBitmapTaskImpl");
         return null;
     }
+
+    // Stage 2
+    @Override
+    public IFetchBitmapTask newFetchBitmapTaskImplV2(IObjectWrapper context, IObjectWrapper asyncTask, IFetchBitmapTaskProgressPublisher progressPublisher, int i1, int i2, boolean b1, long l1, int i3, int i4, int i5) throws RemoteException {
+        Log.d(TAG, "unimplemented Method: newFetchBitmapTaskImplV2");
+        return null;
+    }
+
+    // Stage 2
+    @Override
+    public int getVersion() {
+        Log.d(TAG, "unimplemented Method: getVersion");
+        return 0;
+    }
 }

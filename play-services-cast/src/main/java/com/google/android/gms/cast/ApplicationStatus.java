@@ -16,6 +16,8 @@
 
 package com.google.android.gms.cast;
 
+import android.text.TextUtils;
+
 import org.microg.safeparcel.AutoSafeParcelable;
 import org.microg.safeparcel.SafeParceled;
 
@@ -31,6 +33,20 @@ public class ApplicationStatus extends AutoSafeParcelable {
     private int versionCode = 1;
     @SafeParceled(2)
     private String applicationStatus;
+
+    public String getApplicationStatus() {
+        return applicationStatus;
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        return this == o || (o instanceof ApplicationStatus && TextUtils.equals(applicationStatus, ((ApplicationStatus) o).applicationStatus));
+    }
+
+    @Override
+    public int hashCode() {
+        return applicationStatus == null ? 0 : applicationStatus.hashCode();
+    }
 
     public static final Creator<ApplicationStatus> CREATOR = new AutoCreator<ApplicationStatus>(ApplicationStatus.class);
 }

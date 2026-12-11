@@ -25,7 +25,7 @@ import android.util.Log;
 import com.google.android.gms.cast.ApplicationMetadata;
 import com.google.android.gms.cast.framework.CastOptions;
 import com.google.android.gms.cast.framework.ICastConnectionController;
-import com.google.android.gms.common.api.Status;
+import com.google.android.gms.common.ConnectionResult;
 import com.google.android.gms.dynamic.IObjectWrapper;
 import com.google.android.gms.dynamic.ObjectWrapper;
 
@@ -58,7 +58,7 @@ public class CastSessionImpl extends ICastSession.Stub {
     }
 
     @Override
-    public void onConnectionFailed(Status status) {
+    public void onConnectionFailed(ConnectionResult connectionResult) {
         Log.d(TAG, "unimplemented Method: onConnectionFailed");
     }
 
@@ -73,7 +73,13 @@ public class CastSessionImpl extends ICastSession.Stub {
     }
 
     @Override
-    public void disconnectFromDevice(boolean boolean1, int int1) {
+    public void disconnectFromDevice(boolean stopApplication, int reason) {
         Log.d(TAG, "unimplemented Method: disconnectFromDevice");
+    }
+
+    // Stage 2
+    @Override
+    public void setStopReceiverApplicationWhenEndingSession(boolean stopReceiverApplicationWhenEndingSession) {
+        Log.d(TAG, "unimplemented Method: setStopReceiverApplicationWhenEndingSession");
     }
 }

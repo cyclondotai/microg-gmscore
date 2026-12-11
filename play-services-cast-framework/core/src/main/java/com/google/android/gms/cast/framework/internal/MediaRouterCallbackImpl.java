@@ -58,11 +58,36 @@ public class MediaRouterCallbackImpl extends IMediaRouterCallback.Stub {
         }
     }
     @Override
-    public void unknown(String routeId, Bundle extras) {
-        Log.d(TAG, "unimplemented Method: unknown");
+    public void onRouteUnselectedLegacy(String routeId, Bundle extras) {
+        Log.d(TAG, "unimplemented Method: onRouteUnselectedLegacy");
     }
     @Override
     public void onRouteUnselected(String routeId, Bundle extras, int reason) {
         Log.d(TAG, "unimplemented Method: onRouteUnselected");
+    }
+
+    // Stage 2
+    @Override
+    public int getSupportedVersion() {
+        // Without support for the callbacks below, clients have to use onRouteSelected()
+        return 0;
+    }
+
+    // Stage 2
+    @Override
+    public void onRouteSelectedWithRequestedRoute(String requestedRouteId, String routeId, Bundle extras) {
+        Log.d(TAG, "unimplemented Method: onRouteSelectedWithRequestedRoute");
+    }
+
+    // Stage 2
+    @Override
+    public void onRouteConnected(String requestedRouteId, String routeId, Bundle extras) {
+        Log.d(TAG, "unimplemented Method: onRouteConnected");
+    }
+
+    // Stage 2
+    @Override
+    public void onRouteDisconnected(String requestedRouteId, String routeId, Bundle extras, int reason) {
+        Log.d(TAG, "unimplemented Method: onRouteDisconnected");
     }
 }

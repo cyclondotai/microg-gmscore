@@ -13,6 +13,7 @@ import com.google.android.gms.common.api.GoogleApiClient;
 import org.microg.gms.utils.ToStringHelper;
 import org.microg.safeparcel.AutoSafeParcelable;
 
+import java.util.Arrays;
 import java.util.Locale;
 
 /**
@@ -35,15 +36,7 @@ public class LaunchOptions extends AutoSafeParcelable {
      * The constructor of {@link LaunchOptions}.
      */
     public LaunchOptions() {
-        Locale locale = Locale.getDefault();
-        StringBuilder sb = new StringBuilder(locale.getLanguage());
-        if (!locale.getCountry().isEmpty()) {
-            sb.append("-").append(locale.getCountry());
-        }
-        if (!locale.getVariant().isEmpty()) {
-            sb.append("-").append(locale.getVariant());
-        }
-        language = sb.toString();
+        language = CastMediaControlIntent.languageTagForLocale(Locale.getDefault());
     }
 
     /**
@@ -75,6 +68,20 @@ public class LaunchOptions extends AutoSafeParcelable {
     }
 
     /**
+     * Sets whether the sender app supports casting to an Android TV app.
+     */
+    public void setAndroidReceiverCompatible(boolean androidReceiverCompatible) {
+        this.androidReceiverCompatible = androidReceiverCompatible;
+    }
+
+    /**
+     * Sets the {@link CredentialsData} that identifies the user of the sender app.
+     */
+    public void setCredentialsData(CredentialsData credentialsData) {
+        this.credentialsData = credentialsData;
+    }
+
+    /**
      * Sets the language to be used by the receiver application. If not specified, the sender device's default language is used.
      *
      * @param language The language
@@ -90,6 +97,20 @@ public class LaunchOptions extends AutoSafeParcelable {
         this.relaunchIfRunning = relaunchIfRunning;
     }
 
+    private Object[] values() {
+        return new Object[]{relaunchIfRunning, language, androidReceiverCompatible, credentialsData};
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        return this == o || (o instanceof LaunchOptions && Arrays.equals(values(), ((LaunchOptions) o).values()));
+    }
+
+    @Override
+    public int hashCode() {
+        return Arrays.hashCode(values());
+    }
+
     @NonNull
     @Override
     public String toString() {
@@ -100,5 +121,53 @@ public class LaunchOptions extends AutoSafeParcelable {
                 .end();
     }
 
-    public static Creator<LaunchOptions> CREATOR = new AutoCreator<LaunchOptions>(LaunchOptions.class);
+    /**
+     * Builder for {@link LaunchOptions}.
+     */
+    public static final class Builder {
+        private final LaunchOptions options;
+
+        public Builder() {
+            this.options = new LaunchOptions();
+        }
+
+        public Builder(LaunchOptions options) {
+            this.options = copy(options);
+        }
+
+        public Builder setAndroidReceiverCompatible(boolean androidReceiverCompatible) {
+            options.setAndroidReceiverCompatible(androidReceiverCompatible);
+            return this;
+        }
+
+        public Builder setCredentialsData(CredentialsData credentialsData) {
+            options.setCredentialsData(credentialsData);
+            return this;
+        }
+
+        public Builder setLocale(Locale locale) {
+            options.setLanguage(CastMediaControlIntent.languageTagForLocale(locale));
+            return this;
+        }
+
+        public Builder setRelaunchIfRunning(boolean relaunchIfRunning) {
+            options.setRelaunchIfRunning(relaunchIfRunning);
+            return this;
+        }
+
+        public LaunchOptions build() {
+            return copy(options);
+        }
+
+        private static LaunchOptions copy(LaunchOptions options) {
+            LaunchOptions copy = new LaunchOptions();
+            copy.relaunchIfRunning = options.relaunchIfRunning;
+            copy.language = options.language;
+            copy.androidReceiverCompatible = options.androidReceiverCompatible;
+            copy.credentialsData = options.credentialsData;
+            return copy;
+        }
+    }
+
+    public static final Creator<LaunchOptions> CREATOR = new AutoCreator<LaunchOptions>(LaunchOptions.class);
 }

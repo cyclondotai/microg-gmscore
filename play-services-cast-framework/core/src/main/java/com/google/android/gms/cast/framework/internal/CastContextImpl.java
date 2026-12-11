@@ -20,6 +20,7 @@ import android.content.Context;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.os.RemoteException;
+import android.text.TextUtils;
 import android.util.Log;
 
 import androidx.mediarouter.media.MediaControlIntent;
@@ -61,16 +62,18 @@ public class CastContextImpl extends ICastContext.Stub {
         }
 
         String receiverApplicationId = options.getReceiverApplicationId();
-        String defaultCategory = CastMediaControlIntent.categoryForCast(receiverApplicationId);
-
-        this.defaultSessionProvider = this.sessionProviders.get(defaultCategory);
 
         // TODO: This should incorporate passed options
-        this.mergedSelector = new MediaRouteSelector.Builder()
+        MediaRouteSelector.Builder selector = new MediaRouteSelector.Builder()
             .addControlCategory(MediaControlIntent.CATEGORY_LIVE_VIDEO)
-            .addControlCategory(MediaControlIntent.CATEGORY_REMOTE_PLAYBACK)
-            .addControlCategory(defaultCategory)
-            .build();
+            .addControlCategory(MediaControlIntent.CATEGORY_REMOTE_PLAYBACK);
+        // Apps may set the receiver application id later on
+        if (!TextUtils.isEmpty(receiverApplicationId)) {
+            String defaultCategory = CastMediaControlIntent.categoryForCast(receiverApplicationId);
+            this.defaultSessionProvider = this.sessionProviders.get(defaultCategory);
+            selector.addControlCategory(defaultCategory);
+        }
+        this.mergedSelector = selector.build();
     }
 
     @Override
@@ -150,5 +153,25 @@ public class CastContextImpl extends ICastContext.Stub {
     @Override
     public IObjectWrapper getWrappedThis() throws RemoteException {
         return ObjectWrapper.wrap(this);
+    }
+
+    // Stage 2
+    @Override
+    public boolean hasActivityInRecents() {
+        Log.d(TAG, "unimplemented Method: hasActivityInRecents");
+        return false;
+    }
+
+    // Stage 2
+    @Override
+    public int getSupportedVersion() {
+        Log.d(TAG, "unimplemented Method: getSupportedVersion");
+        return 0;
+    }
+
+    // Stage 2
+    @Override
+    public void setCustomMediaRouteDialogFactorySetUp(boolean setUp) {
+        Log.d(TAG, "unimplemented Method: setCustomMediaRouteDialogFactorySetUp");
     }
 }

@@ -32,10 +32,13 @@ import com.google.android.gms.cast.ApplicationMetadata;
 import com.google.android.gms.cast.ApplicationStatus;
 import com.google.android.gms.cast.CastDevice;
 import com.google.android.gms.cast.CastDeviceStatus;
+import com.google.android.gms.cast.EqualizerSettings;
 import com.google.android.gms.cast.JoinOptions;
 import com.google.android.gms.cast.LaunchOptions;
+import com.google.android.gms.cast.internal.IBundleCallback;
 import com.google.android.gms.cast.internal.ICastDeviceController;
 import com.google.android.gms.cast.internal.ICastDeviceControllerListener;
+import com.google.android.gms.common.api.ApiMetadata;
 import com.google.android.gms.common.api.CommonStatusCodes;
 import com.google.android.gms.common.api.Status;
 import com.google.android.gms.common.images.WebImage;
@@ -162,7 +165,7 @@ public class CastDeviceControllerImpl extends ICastDeviceController.Stub impleme
     }
 
     @Override
-    public void disconnect() {
+    public void disconnect(ApiMetadata apiMetadata) {
         try {
             this.chromecast.disconnect();
         } catch (IOException e) {
@@ -172,7 +175,7 @@ public class CastDeviceControllerImpl extends ICastDeviceController.Stub impleme
     }
 
     @Override
-    public void sendMessage(String namespace, String message, long requestId) {
+    public void sendMessage(String namespace, String message, long requestId, ApiMetadata apiMetadata) {
         try {
             this.chromecast.sendRawRequest(namespace, message, requestId);
         } catch (IOException e) {
@@ -183,7 +186,7 @@ public class CastDeviceControllerImpl extends ICastDeviceController.Stub impleme
     }
 
     @Override
-    public void stopApplication(String sessionId) {
+    public void stopApplication(String sessionId, ApiMetadata apiMetadata) {
         try {
             this.chromecast.stopSession(sessionId);
         } catch (IOException e) {
@@ -194,17 +197,17 @@ public class CastDeviceControllerImpl extends ICastDeviceController.Stub impleme
     }
 
     @Override
-    public void registerNamespace(String namespace) {
+    public void registerNamespace(String namespace, ApiMetadata apiMetadata) {
         Log.d(TAG, "unimplemented Method: registerNamespace");
     }
 
     @Override
-    public void unregisterNamespace(String namespace) {
+    public void unregisterNamespace(String namespace, ApiMetadata apiMetadata) {
         Log.d(TAG, "unimplemented Method: unregisterNamespace");
     }
 
     @Override
-    public void launchApplication(String applicationId, LaunchOptions launchOptions) {
+    public void launchApplication(String applicationId, LaunchOptions launchOptions, ApiMetadata apiMetadata) {
         Application app = null;
         try {
             app = this.chromecast.launchApp(applicationId);
@@ -220,9 +223,117 @@ public class CastDeviceControllerImpl extends ICastDeviceController.Stub impleme
     }
 
     @Override
-    public void joinApplication(String applicationId, String sessionId, JoinOptions joinOptions) {
+    public void joinApplication(String applicationId, String sessionId, JoinOptions joinOptions, ApiMetadata apiMetadata) {
         Log.d(TAG, "unimplemented Method: joinApplication");
-        this.launchApplication(applicationId, new LaunchOptions());
+        this.launchApplication(applicationId, new LaunchOptions(), apiMetadata);
+    }
+
+    // Stage 2
+    @Override
+    public void launchApplicationLegacy(String applicationId, boolean relaunchIfRunning, ApiMetadata apiMetadata) {
+        Log.d(TAG, "unimplemented Method: launchApplicationLegacy");
+    }
+
+    // Stage 2
+    @Override
+    public void joinApplicationLegacy(String applicationId, String sessionId, ApiMetadata apiMetadata) {
+        Log.d(TAG, "unimplemented Method: joinApplicationLegacy");
+    }
+
+    // Stage 2
+    @Override
+    public void leaveApplication(ApiMetadata apiMetadata) {
+        Log.d(TAG, "unimplemented Method: leaveApplication");
+    }
+
+    // Stage 2
+    @Override
+    public void requestStatus(ApiMetadata apiMetadata) {
+        Log.d(TAG, "unimplemented Method: requestStatus");
+    }
+
+    // Stage 2
+    @Override
+    public void setVolume(double volume, double originalVolume, boolean originalMute, ApiMetadata apiMetadata) {
+        Log.d(TAG, "unimplemented Method: setVolume");
+    }
+
+    // Stage 2
+    @Override
+    public void setMute(boolean mute, double originalVolume, boolean originalMute, ApiMetadata apiMetadata) {
+        Log.d(TAG, "unimplemented Method: setMute");
+    }
+
+    // Stage 2
+    @Override
+    public void sendBinaryMessage(String namespace, byte[] message, long requestId, ApiMetadata apiMetadata) {
+        Log.d(TAG, "unimplemented Method: sendBinaryMessage");
+    }
+
+    // Stage 2
+    @Override
+    public void sendMessageToTransport(String namespace, String message, long requestId, String transportId, ApiMetadata apiMetadata) {
+        Log.d(TAG, "unimplemented Method: sendMessageToTransport");
+    }
+
+    // Stage 2
+    @Override
+    public void setEqualizerSettings(EqualizerSettings equalizerSettings, ApiMetadata apiMetadata) {
+        Log.d(TAG, "unimplemented Method: setEqualizerSettings");
+    }
+
+    // Stage 2
+    @Override
+    public void connect(ApiMetadata apiMetadata) {
+        Log.d(TAG, "unimplemented Method: connect");
+    }
+
+    // Stage 2
+    @Override
+    public void registerListener(ICastDeviceControllerListener listener, ApiMetadata apiMetadata) {
+        Log.d(TAG, "unimplemented Method: registerListener");
+    }
+
+    // Stage 2
+    @Override
+    public void unregisterListener(ApiMetadata apiMetadata) {
+        Log.d(TAG, "unimplemented Method: unregisterListener");
+    }
+
+    // Stage 2
+    @Override
+    public void getBundle(IBundleCallback callback, String[] keys, ApiMetadata apiMetadata) {
+        Log.d(TAG, "unimplemented Method: getBundle");
+    }
+
+    // Stage 2
+    @Override
+    public void onStatusReceived(String applicationStatus, double volume, boolean mute) {
+        Log.d(TAG, "unimplemented Method: onStatusReceived");
+    }
+
+    // Stage 2
+    @Override
+    public void onApplicationDisconnectFailed(int statusCode) {
+        Log.d(TAG, "unimplemented Method: onApplicationDisconnectFailed");
+    }
+
+    // Stage 2
+    @Override
+    public void onStopApplicationFailed(int statusCode) {
+        Log.d(TAG, "unimplemented Method: onStopApplicationFailed");
+    }
+
+    // Stage 2
+    @Override
+    public void onConnectedWithResult(int statusCode) {
+        Log.d(TAG, "unimplemented Method: onConnectedWithResult");
+    }
+
+    // Stage 2
+    @Override
+    public void onConnectionSuspended(int reason) {
+        Log.d(TAG, "unimplemented Method: onConnectionSuspended");
     }
 
     public void onDisconnected(int reason) {

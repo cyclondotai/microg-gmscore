@@ -11,4 +11,6 @@ interface ISessionProxy {
     int getSupportedVersion() = 5;
     void onStarting(in Bundle routeInfoExtra) = 6;
     void onResuming(in Bundle routeInfoExtra) = 7;
+    // Only if getSupportedVersion() is at least 210400000
+    void onRouteInfoUpdated(in Bundle routeInfoExtra) = 8;
 }

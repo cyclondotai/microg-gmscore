@@ -194,4 +194,18 @@ public class SessionImpl extends ISession.Stub {
     public IObjectWrapper getWrappedObject() {
         return ObjectWrapper.wrap(this);
     }
+
+    // Stage 2
+    @Override
+    public int getSupportedVersion() {
+        Log.d(TAG, "unimplemented Method: getSupportedVersion");
+        return 0;
+    }
+
+    // Stage 2
+    @Override
+    public int getSessionStartType() {
+        Log.d(TAG, "unimplemented Method: getSessionStartType");
+        return 0;
+    }
 }

@@ -8,9 +8,11 @@
 
 package com.google.android.gms.cast.framework.media;
 
+import java.util.Arrays;
 import java.util.List;
 
 import android.app.Activity;
+import org.microg.gms.common.Hide;
 import org.microg.safeparcel.AutoSafeParcelable;
 
 /**
@@ -38,37 +40,37 @@ public class NotificationOptions extends AutoSafeParcelable {
     @Field(5)
     private String targetActivityClassName;
     @Field(6)
-    private int getSmallIconDrawableResId;
+    private int smallIconDrawableResId;
     @Field(7)
-    private int getStopLiveStreamDrawableResId;
+    private int stopLiveStreamDrawableResId;
     @Field(8)
-    private int getPauseDrawableResId;
+    private int pauseDrawableResId;
     @Field(9)
-    private int getPlayDrawableResId;
+    private int playDrawableResId;
     @Field(10)
-    private int getSkipNextDrawableResId;
+    private int skipNextDrawableResId;
     @Field(11)
-    private int getSkipPrevDrawableResId;
+    private int skipPrevDrawableResId;
     @Field(12)
-    private int getForwardDrawableResId;
+    private int forwardDrawableResId;
     @Field(13)
-    private int getForward10DrawableResId;
+    private int forward10DrawableResId;
     @Field(14)
-    private int getForward30DrawableResId;
+    private int forward30DrawableResId;
     @Field(15)
-    private int getRewindDrawableResId;
+    private int rewindDrawableResId;
     @Field(16)
-    private int getRewind10DrawableResId;
+    private int rewind10DrawableResId;
     @Field(17)
-    private int getRewind30DrawableResId;
+    private int rewind30DrawableResId;
     @Field(18)
-    private int getDisconnectDrawableResId;
+    private int disconnectDrawableResId;
     @Field(19)
     private int imageSizeDimenResId;
     @Field(20)
-    private int getCastingToDeviceStringResId;
+    private int castingToDeviceStringResId;
     @Field(21)
-    private int getStopLiveStreamTitleResId;
+    private int stopLiveStreamTitleResId;
     @Field(22)
     private int pauseTitleResId;
     @Field(23)
@@ -121,5 +123,147 @@ public class NotificationOptions extends AutoSafeParcelable {
         return targetActivityClassName;
     }
 
-    public static Creator<NotificationOptions> CREATOR = new AutoCreator<NotificationOptions>(NotificationOptions.class);
+    /**
+     * Returns the indices of the actions to show in the compact view of the notification.
+     */
+    public int[] getCompatActionIndices() {
+        return compatActionIndices == null ? null : Arrays.copyOf(compatActionIndices, compatActionIndices.length);
+    }
+
+    public int getSmallIconDrawableResId() {
+        return smallIconDrawableResId;
+    }
+
+    public int getStopLiveStreamDrawableResId() {
+        return stopLiveStreamDrawableResId;
+    }
+
+    public int getPauseDrawableResId() {
+        return pauseDrawableResId;
+    }
+
+    public int getPlayDrawableResId() {
+        return playDrawableResId;
+    }
+
+    public int getSkipNextDrawableResId() {
+        return skipNextDrawableResId;
+    }
+
+    public int getSkipPrevDrawableResId() {
+        return skipPrevDrawableResId;
+    }
+
+    public int getForwardDrawableResId() {
+        return forwardDrawableResId;
+    }
+
+    public int getForward10DrawableResId() {
+        return forward10DrawableResId;
+    }
+
+    public int getForward30DrawableResId() {
+        return forward30DrawableResId;
+    }
+
+    public int getRewindDrawableResId() {
+        return rewindDrawableResId;
+    }
+
+    public int getRewind10DrawableResId() {
+        return rewind10DrawableResId;
+    }
+
+    public int getRewind30DrawableResId() {
+        return rewind30DrawableResId;
+    }
+
+    public int getDisconnectDrawableResId() {
+        return disconnectDrawableResId;
+    }
+
+    @Hide
+    public int getImageSizeDimenResId() {
+        return imageSizeDimenResId;
+    }
+
+    public int getCastingToDeviceStringResId() {
+        return castingToDeviceStringResId;
+    }
+
+    public int getStopLiveStreamTitleResId() {
+        return stopLiveStreamTitleResId;
+    }
+
+    @Hide
+    public int getPauseTitleResId() {
+        return pauseTitleResId;
+    }
+
+    @Hide
+    public int getPlayTitleResId() {
+        return playTitleResId;
+    }
+
+    @Hide
+    public int getSkipNextTitleResId() {
+        return skipNextTitleResId;
+    }
+
+    @Hide
+    public int getSkipPrevTitleResId() {
+        return skipPrevTitleResId;
+    }
+
+    @Hide
+    public int getForwardTitleResId() {
+        return forwardTitleResId;
+    }
+
+    @Hide
+    public int getForward10TitleResId() {
+        return forward10TitleResId;
+    }
+
+    @Hide
+    public int getForward30TitleResId() {
+        return forward30TitleResId;
+    }
+
+    @Hide
+    public int getRewindTitleResId() {
+        return rewindTitleResId;
+    }
+
+    @Hide
+    public int getRewind10TitleResId() {
+        return rewind10TitleResId;
+    }
+
+    @Hide
+    public int getRewind30TitleResId() {
+        return rewind30TitleResId;
+    }
+
+    @Hide
+    public int getDisconnectTitleResId() {
+        return disconnectTitleResId;
+    }
+
+    @Hide
+    public INotificationActionsProvider getNotificationActionsProvider() {
+        return notificationActionsProvider;
+    }
+
+    @Hide
+    public boolean isSkipToPrevSlotReserved() {
+        return skipToPrevSlotReserved;
+    }
+
+    @Hide
+    public boolean isSkipToNextSlotReserved() {
+        return skipToNextSlotReserved;
+    }
+
+    public static final Creator<NotificationOptions> CREATOR = new AutoCreator<NotificationOptions>(NotificationOptions.class);
 }

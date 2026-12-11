@@ -9,13 +9,14 @@
 package com.google.android.gms.cast.framework;
 
 import androidx.annotation.NonNull;
+import org.microg.gms.common.Hide;
 import org.microg.safeparcel.AutoSafeParcelable;
-import org.microg.safeparcel.SafeParceled;
 
 import com.google.android.gms.cast.framework.media.CastMediaOptions;
 import com.google.android.gms.cast.LaunchOptions;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 /**
@@ -55,6 +56,19 @@ public class CastOptions extends AutoSafeParcelable {
     private int persistCastButtonEnabled;
     @Field(16)
     private boolean resumeSessionAfterTransferEnabled;
+    @Field(17)
+    private CastExperimentOptions experimentOptions;
+    @Field(18)
+    private CastFeatureVersions featureVersions;
+    @Field(19)
+    private boolean remoteToRemoteTransferEnabled;
+    @Field(20)
+    private boolean mediaTransferRestrictedToSelfProviders;
+    /**
+     * Whether session transfer is enabled according to the configuration of the app, {@code null} if it is not configured.
+     */
+    @Field(21)
+    private Boolean configuredSessionTransferEnabled;
 
     /**
      * Returns the {@link CastMediaOptions} that is used to configure a media session.
@@ -106,7 +120,8 @@ public class CastOptions extends AutoSafeParcelable {
      */
     @NonNull
     public List<String> getSupportedNamespaces() {
-        return supportedNamespaces;
+        if (supportedNamespaces == null) return Collections.emptyList();
+        return Collections.unmodifiableList(supportedNamespaces);
     }
 
     /**
@@ -120,5 +135,63 @@ public class CastOptions extends AutoSafeParcelable {
         return volumeDeltaBeforeIceCreamSandwich;
     }
 
-    public static Creator<CastOptions> CREATOR = new AutoCreator<CastOptions>(CastOptions.class);
+    @Hide
+    public boolean isIpv6SupportEnabled() {
+        return enableIpv6Support;
+    }
+
+    /**
+     * Returns {@code true} if the system output switcher should be shown when the user taps the Cast icon.
+     */
+    public boolean getShowSystemOutputSwitcherOnCastIconClick() {
+        return outputSwitcherEnabled;
+    }
+
+    @Hide
+    public boolean isRemoteToLocalEnabled() {
+        return isRemoteToLocalEnabled;
+    }
+
+    @Hide
+    public List<String> getRouteDiscoveryReceiverApplicationIds() {
+        if (routeDiscoveryReceiverApplicationIds == null) return Collections.emptyList();
+        return Collections.unmodifiableList(routeDiscoveryReceiverApplicationIds);
+    }
+
+    @Hide
+    public boolean isSessionTransferEnabled() {
+        return sessionTransferEnabled;
+    }
+
+    @Hide
+    public boolean isResumeSessionAfterTransferEnabled() {
+        return resumeSessionAfterTransferEnabled;
+    }
+
+    @Hide
+    public CastExperimentOptions getExperimentOptions() {
+        return experimentOptions;
+    }
+
+    @Hide
+    public CastFeatureVersions getFeatureVersions() {
+        return featureVersions;
+    }
+
+    @Hide
+    public boolean isRemoteToRemoteTransferEnabled() {
+        return remoteToRemoteTransferEnabled;
+    }
+
+    @Hide
+    public boolean isMediaTransferRestrictedToSelfProviders() {
+        return mediaTransferRestrictedToSelfProviders;
+    }
+
+    @Hide
+    public Boolean getConfiguredSessionTransferEnabled() {
+        return configuredSessionTransferEnabled;
+    }
+
+    public static final Creator<CastOptions> CREATOR = new AutoCreator<CastOptions>(CastOptions.class);
 }
