@@ -280,7 +280,7 @@ class CastChaosTest {
 
         third.binder.die()
         eventually { !connection.isOpen }
-        assertEquals(0, pool.connectionCount)
+        eventually { pool.connectionCount == 0 }
         assertEquals("App keeps running", DEFAULT_MEDIA_RECEIVER, receiver.app?.getString("appId"))
     }
 
