@@ -16,78 +16,84 @@
 
 package com.google.android.gms.cast.framework.internal;
 
-import android.content.Intent;
 import android.os.Bundle;
-import android.os.RemoteException;
 import android.util.Log;
 
-import com.google.android.gms.cast.CastDevice;
-import com.google.android.gms.cast.framework.ISession;
-import com.google.android.gms.dynamic.IObjectWrapper;
-import com.google.android.gms.dynamic.ObjectWrapper;
+import androidx.mediarouter.media.MediaRouter;
 
+import com.google.android.gms.cast.framework.ISessionProvider;
+
+/**
+ * Is told about the routes that a session provider can start a session on. Depending on their version, clients use
+ * <ul>
+ * <li>{@link #onRouteSelected} (19.0.0) or {@link #onRouteSelectedWithRequestedRoute} for a route that got selected</li>
+ * <li>{@link #onRouteUnselected} for a route that got unselected</li>
+ * <li>{@link #onRouteConnected} and {@link #onRouteDisconnected} for a route that is used without being selected</li>
+ * </ul>
+ * depending on {@link #getSupportedVersion}.
+ */
 public class MediaRouterCallbackImpl extends IMediaRouterCallback.Stub {
     private static final String TAG = MediaRouterCallbackImpl.class.getSimpleName();
 
-    private CastContextImpl castContext;
+    private final SessionManagerImpl sessionManager;
+    private final ISessionProvider sessionProvider;
 
-    public MediaRouterCallbackImpl(CastContextImpl castContext) {
-        this.castContext = castContext;
+    MediaRouterCallbackImpl(SessionManagerImpl sessionManager, ISessionProvider sessionProvider) {
+        this.sessionManager = sessionManager;
+        this.sessionProvider = sessionProvider;
+    }
+
+    @Override
+    public int getSupportedVersion() {
+        return CastDynamiteModuleImpl.VERSION;
     }
 
     @Override
     public void onRouteAdded(String routeId, Bundle extras) {
-        Log.d(TAG, "unimplemented Method: onRouteAdded");
+        sessionManager.onRouteAvailable(routeId, extras);
     }
+
     @Override
     public void onRouteChanged(String routeId, Bundle extras) {
-        Log.d(TAG, "unimplemented Method: onRouteChanged");
+        sessionManager.onRouteAvailable(routeId, extras);
     }
+
     @Override
     public void onRouteRemoved(String routeId, Bundle extras) {
-        Log.d(TAG, "unimplemented Method: onRouteRemoved");
-    }
-    @Override
-    public void onRouteSelected(String routeId, Bundle extras) throws RemoteException {
-        CastDevice castDevice = CastDevice.getFromBundle(extras);
-
-        SessionImpl session = (SessionImpl) ObjectWrapper.unwrap(this.castContext.defaultSessionProvider.getSession(null));
-        Bundle routeInfoExtras = this.castContext.getRouter().getRouteInfoExtrasById(routeId);
-        if (routeInfoExtras != null) {
-            session.start(this.castContext, castDevice, routeId, routeInfoExtras);
-        }
-    }
-    @Override
-    public void onRouteUnselectedLegacy(String routeId, Bundle extras) {
-        Log.d(TAG, "unimplemented Method: onRouteUnselectedLegacy");
-    }
-    @Override
-    public void onRouteUnselected(String routeId, Bundle extras, int reason) {
-        Log.d(TAG, "unimplemented Method: onRouteUnselected");
+        // MediaRouter unselects the route if it is selected
     }
 
-    // Stage 2
     @Override
-    public int getSupportedVersion() {
-        // Without support for the callbacks below, clients have to use onRouteSelected()
-        return 0;
+    public void onRouteSelected(String routeId, Bundle extras) {
+        onRouteSelectedWithRequestedRoute(routeId, routeId, extras);
     }
 
-    // Stage 2
     @Override
     public void onRouteSelectedWithRequestedRoute(String requestedRouteId, String routeId, Bundle extras) {
-        Log.d(TAG, "unimplemented Method: onRouteSelectedWithRequestedRoute");
+        Log.d(TAG, "Route " + routeId + " selected, requested route " + requestedRouteId);
+        sessionManager.onRouteSelected(sessionProvider, requestedRouteId, routeId, extras);
     }
 
-    // Stage 2
+    @Override
+    public void onRouteUnselectedLegacy(String routeId, Bundle extras) {
+        onRouteUnselected(routeId, extras, MediaRouter.UNSELECT_REASON_UNKNOWN);
+    }
+
+    @Override
+    public void onRouteUnselected(String routeId, Bundle extras, int reason) {
+        Log.d(TAG, "Route " + routeId + " unselected, reason " + reason);
+        sessionManager.onRouteUnselected(routeId, reason);
+    }
+
     @Override
     public void onRouteConnected(String requestedRouteId, String routeId, Bundle extras) {
-        Log.d(TAG, "unimplemented Method: onRouteConnected");
+        Log.d(TAG, "Route " + routeId + " connected, requested route " + requestedRouteId);
+        sessionManager.onRouteConnected(sessionProvider, requestedRouteId, routeId, extras);
     }
 
-    // Stage 2
     @Override
     public void onRouteDisconnected(String requestedRouteId, String routeId, Bundle extras, int reason) {
-        Log.d(TAG, "unimplemented Method: onRouteDisconnected");
+        Log.d(TAG, "Route " + routeId + " disconnected, requested route " + requestedRouteId + ", reason " + reason);
+        sessionManager.onRouteDisconnected(routeId, reason);
     }
 }
