@@ -87,6 +87,7 @@ public class CheckinService extends IntentService {
                         PeopleManager.loadUserInfo(this, account);
                         org.microg.gms.mdisync.MdiProfileSyncManager.syncAccountFromCacheAsync(this, account);
                     }
+                    org.microg.gms.mdisync.MdiProfilePeriodicSyncWorker.schedule(this);
                     McsService.scheduleReconnect(this);
                     if (intent.hasExtra(EXTRA_RESULT_RECEIVER)) {
                         ResultReceiver receiver = intent.getParcelableExtra(EXTRA_RESULT_RECEIVER);

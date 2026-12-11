@@ -49,9 +49,10 @@ internal val MDI_SYNC_FEATURES: Array<Feature>
 /**
  * GMS MDI Sync service (`com.google.android.gms.mdisync.service.START`, service ID 215).
  *
- * Implements OneGoogle's profile sync backend (`mdisync_profile_backend@1`) so Google apps
- * (Gmail, Maps, Photos, Messages, Keep, etc.) sync and render Google account profile info
- * and avatars via MobStore (`profilesync/public/profile_info.pb`).
+ * Implements OneGoogle's profile sync backend (`mdisync_profile_backend@1`) — operations 1
+ * (`PROFILE_FORCE_SYNC`), 2 (`PROFILE_UPDATE_PERSON_ME`), and 3 (`PROFILE_UPDATE_PHOTO_ME`) —
+ * so Google apps (Gmail, Maps, Photos, Messages, Keep, Contacts, etc.) sync, edit, and render
+ * Google account profile info and avatars via MobStore (`profilesync/public/profile_info.pb`).
  */
 class MdiSyncService : BaseService(TAG, GmsService.MDI_SYNC) {
     override fun handleServiceRequest(callback: IGmsCallbacks, request: GetServiceRequest, service: GmsService) {
@@ -69,6 +70,7 @@ class MdiSyncService : BaseService(TAG, GmsService.MDI_SYNC) {
             callback.onPostInitComplete(ConnectionResult.API_UNAVAILABLE, null, null)
             return
         }
+        MdiProfilePeriodicSyncWorker.schedule(appContext)
         val resolvedAccount = request.account ?: request.accountAccessor?.let { accessorBinder ->
             runCatching { IAccountAccessor.Stub.asInterface(accessorBinder)?.account }.getOrNull()
         }
@@ -100,6 +102,12 @@ internal class MdiSyncServiceImpl(
             executor = exec,
             minFreshnessMillis = minFreshnessMillis
         ).thenApply { it.encode() }
+    },
+    private val updatePersonHandler: (Context, Account, ByteArray) -> ByteArray = { ctx, acct, data ->
+        MdiProfileSyncManager.updatePersonMe(ctx, acct, data)
+    },
+    private val updatePhotoHandler: (Context, Account, ByteArray) -> ByteArray = { ctx, acct, data ->
+        MdiProfileSyncManager.updatePhotoMe(ctx, acct, data)
     }
 ) : IMdiSyncService.Stub() {
 
@@ -127,7 +135,10 @@ internal class MdiSyncServiceImpl(
             return
         }
         val op = request.operation
-        if (op != SyncRequest.OPERATION_PROFILE_FORCE_SYNC) {
+        if (op != SyncRequest.OPERATION_PROFILE_FORCE_SYNC &&
+            op != SyncRequest.OPERATION_PROFILE_UPDATE_PERSON_ME &&
+            op != SyncRequest.OPERATION_PROFILE_UPDATE_PHOTO_ME
+        ) {
             deliver(
                 callbacks,
                 Status(MDI_STATUS_UNSUPPORTED_OPERATION, "Unknown or unsupported sync operation requested!"),
@@ -146,6 +157,26 @@ internal class MdiSyncServiceImpl(
             )
             return
         }
+
+        if (op == SyncRequest.OPERATION_PROFILE_UPDATE_PERSON_ME ||
+            op == SyncRequest.OPERATION_PROFILE_UPDATE_PHOTO_ME
+        ) {
+            val payload = request.data ?: ByteArray(0)
+            executor.execute {
+                try {
+                    val responseBytes = if (op == SyncRequest.OPERATION_PROFILE_UPDATE_PERSON_ME) {
+                        updatePersonHandler(context, targetAccount, payload)
+                    } else {
+                        updatePhotoHandler(context, targetAccount, payload)
+                    }
+                    deliver(callbacks, Status.SUCCESS, SyncResult(responseBytes), replyMeta)
+                } catch (t: Throwable) {
+                    deliverFailure(callbacks, op, t)
+                }
+            }
+            return
+        }
+
         val minFreshnessMillis = request.syncTimeMillis.coerceAtLeast(0L)
         val customSync = syncHandler
         if (customSync != null) {
@@ -154,7 +185,7 @@ internal class MdiSyncServiceImpl(
                     val responseBytes = customSync(context, targetAccount, minFreshnessMillis)
                     deliver(callbacks, Status.SUCCESS, SyncResult(responseBytes), replyMeta)
                 } catch (t: Throwable) {
-                    deliverFailure(callbacks, op, t, replyMeta)
+                    deliverFailure(callbacks, op, t)
                 }
             }
             return
@@ -162,14 +193,14 @@ internal class MdiSyncServiceImpl(
         val future = try {
             syncFutureHandler(context, targetAccount, minFreshnessMillis, executor)
         } catch (t: Throwable) {
-            deliverFailure(callbacks, op, t, replyMeta)
+            deliverFailure(callbacks, op, t)
             return
         }
         future.whenComplete { responseBytes, throwable ->
             if (throwable == null && responseBytes != null) {
                 deliver(callbacks, Status.SUCCESS, SyncResult(responseBytes), replyMeta)
             } else {
-                deliverFailure(callbacks, op, unwrapFailure(throwable), replyMeta)
+                deliverFailure(callbacks, op, unwrapFailure(throwable))
             }
         }
     }
@@ -194,8 +225,7 @@ internal class MdiSyncServiceImpl(
     private fun deliverFailure(
         callbacks: IMdiSyncCallbacks,
         op: Int,
-        t: Throwable,
-        replyMeta: ApiMetadata
+        t: Throwable
     ) {
         when (t) {
             is MdiSyncException -> deliver(callbacks, Status(t.statusCode, t.message), null, ApiMetadata.SKIP)

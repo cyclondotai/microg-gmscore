@@ -411,13 +411,37 @@ class MdiSyncServiceTest {
         val remainingPhotos = MobStoreUriResolver.profilePublicDir(context, alice)
             .listFiles { f -> f.name.startsWith("photo_") && f.name.endsWith(".img") }
             .orEmpty()
-        assertEquals("Old photo files must be cleaned up after rotation", 6, remainingPhotos.size)
+        assertEquals("Previous photo generation must remain alongside V2 to avoid mid-rotation 33500", 12, remainingPhotos.size)
+        val (v1StillOpenStatus, _) = openMobStoreBytes(mobStore, Uri.parse(uris.large_photo_uri!!))
+        assertEquals("Old V1 URI must remain readable immediately after rotation to V2", CommonStatusCodes.SUCCESS, v1StillOpenStatus.statusCode)
         val (v2Status, v2Bytes) = openMobStoreBytes(mobStore, Uri.parse(updatedProfile.photo_uris!!.large_photo_uri!!))
         assertEquals(CommonStatusCodes.SUCCESS, v2Status.statusCode)
         assertNotNull(v2Bytes)
         val v2Decoded = BitmapFactory.decodeByteArray(v2Bytes!!, 0, v2Bytes.size)
         assertNotNull(v2Decoded)
         v2Decoded.recycle()
+
+        // Step 8: Rotating a second time (V2 -> V3) cleans up V1 while keeping V2 + V3 (12 files total)
+        val avatarUrlV3 = "https://lh3.googleusercontent.com/a/ACg8ocNewPhotoV3=s96-c"
+        val highResUrlV3 = MdiProfileSyncManager.buildSizedPhotoUrl(avatarUrlV3, 512)
+        val photoPayloadV3 = createTestPngBytes(Color.MAGENTA)
+        MdiProfileSyncManager.syncAccount(
+            context = context,
+            account = alice,
+            nowMillis = 1_700_000_003_000L,
+            dataSource = fakeDataSource(
+                profile = OwnerProfileSnapshot("108456789012345678901", "Alice Example", "Alice", "Example", avatarUrlV3),
+                photosByUrl = mapOf(highResUrlV3 to photoPayloadV3)
+            ),
+            visibleAccountsProvider = { visibleAccounts },
+            broadcastSender = { _, _ -> }
+        )
+        val afterV3Photos = MobStoreUriResolver.profilePublicDir(context, alice)
+            .listFiles { f -> f.name.startsWith("photo_") && f.name.endsWith(".img") }
+            .orEmpty()
+        assertEquals("V1 must be cleaned up on V2->V3 rotation leaving V2+V3", 12, afterV3Photos.size)
+        assertEquals(MOBSTORE_STATUS_FILE_NOT_FOUND, openMobStoreBytes(mobStore, Uri.parse(uris.large_photo_uri!!)).first.statusCode)
+        assertEquals(CommonStatusCodes.SUCCESS, openMobStoreBytes(mobStore, Uri.parse(updatedProfile.photo_uris!!.large_photo_uri!!)).first.statusCode)
     }
 
     @Test
@@ -504,12 +528,9 @@ class MdiSyncServiceTest {
             return requireNotNull(got)
         }
 
-        // Ops 2/3 (write mutations) are not yet implemented and return 38001 alongside unknown/GIS ops.
         assertEquals(MDI_STATUS_MALFORMED_REQUEST, callSync(null).statusCode)
         for (unsupportedOp in listOf(
             SyncRequest.OPERATION_UNKNOWN,
-            SyncRequest.OPERATION_PROFILE_UPDATE_PERSON_ME,
-            SyncRequest.OPERATION_PROFILE_UPDATE_PHOTO_ME,
             SyncRequest.OPERATION_GIS_SYNC,
             99
         )) {
@@ -965,6 +986,9 @@ class MdiSyncServiceTest {
         assertTrue(
             manifest.contains("""android:name="org.microg.gms.mdisync.MdiProfileAccountsReceiver"""")
         )
+        assertTrue(
+            manifest.contains("""android:name="org.microg.gms.mdisync.MdiProfilePushReceiver"""")
+        )
 
         val component = ComponentName(context.packageName, MdiSyncService::class.java.name)
         shadowOf(context.packageManager).addServiceIfNotPresent(component)
@@ -981,6 +1005,229 @@ class MdiSyncServiceTest {
         val resolved = response?.getParcelable<Intent>("serviceResponseIntentKey")
         assertNotNull(resolved)
         assertEquals(MdiSyncService::class.java.name, resolved!!.component?.className)
+    }
+
+    @Test
+    fun ops2And3ForwardRequestsPreserveUnknownFieldsUpdateProfileAndNotifyLegacyListeners() {
+        val alice = Account("alice@gmail.com", "com.google")
+        val updatedUrl = "https://lh3.googleusercontent.com/a/ACg8ocUpdatedPhoto=s96-c"
+        val updatedHighResUrl = MdiProfileSyncManager.buildSizedPhotoUrl(updatedUrl, 512)
+        val updatedPng = createTestPngBytes(Color.GREEN)
+
+        // 1. Verify request enrichment preserves unknown client fields and injects stock base GetPeopleRequest
+        val rawOp2Req = org.microg.gms.mdisync.proto.MdiUpdatePersonRequest(
+            person_id = "me",
+            skip_get_people = true,
+            unknownFields = okio.Buffer().apply {
+                val writer = com.squareup.wire.ProtoWriter(this)
+                writer.writeTag(8, com.squareup.wire.FieldEncoding.VARINT)
+                writer.writeVarint32(1)
+            }.readByteString()
+        ).encode()
+        val enrichedOp2 = InternalPeopleGrpcClient.enrichUpdatePersonRequest(rawOp2Req)
+        assertEquals(false, enrichedOp2.skip_get_people)
+        assertEquals("profile-sync-client", enrichedOp2.get_people_request?.merged_person_source_options?.client_version?.client_type)
+        assertEquals(listOf(5, 7, 1), enrichedOp2.get_people_request?.request_mask?.include_container)
+        assertTrue(enrichedOp2.unknownFields.size > 0)
+
+        val rawOp3Req = org.microg.gms.mdisync.proto.MdiUpdatePersonPhotoRequest(
+            type = 1,
+            photo_bytes = okio.ByteString.of(*updatedPng),
+            skip_get_people = true
+        ).encode()
+        val enrichedOp3 = InternalPeopleGrpcClient.enrichUpdatePersonPhotoRequest(rawOp3Req)
+        assertEquals(false, enrichedOp3.skip_get_people)
+        assertEquals(2, enrichedOp3.get_people_request?.extension_set?.photo_options?.private_photo_url_format)
+        assertEquals(okio.ByteString.of(*updatedPng), enrichedOp3.photo_bytes)
+
+        // 2. Register a legacy PeopleServiceImpl data-changed listener
+        val legacyNotifs = mutableListOf<Bundle>()
+        val peopleSvc = org.microg.gms.people.PeopleServiceImpl(context)
+        val legacyCb = object : com.google.android.gms.people.internal.IPeopleCallbacks.Stub() {
+            override fun onBundle(code: Int, resolution: Bundle?, content: Bundle?) {
+                if (content != null) legacyNotifs.add(content)
+            }
+            override fun onDataHolder(code: Int, resolution: Bundle?, holder: com.google.android.gms.common.data.DataHolder?) = Unit
+            override fun onDataHolders(code: Int, resolution: Bundle?, holders: Array<out com.google.android.gms.common.data.DataHolder>?) = Unit
+            override fun onParcelFileDescriptor(code: Int, resolution: Bundle?, fd: ParcelFileDescriptor?, extras: Bundle?) = Unit
+        }
+        peopleSvc.registerDataChangedListener(legacyCb, true, alice.name, null, org.microg.gms.people.PeopleServiceImpl.DATA_CHANGED_SCOPE_ALL)
+
+        try {
+            val broadcasts = mutableListOf<Intent>()
+            val personRespV2 = org.microg.gms.mdisync.proto.MdiPersonResponse(
+                person = org.microg.gms.mdisync.proto.MdiPerson(
+                    person_id = "108456789",
+                    name = listOf(org.microg.gms.mdisync.proto.MdiPersonName(display_name = "Alice Renamed", given_name = "Alice", family_name = "Renamed")),
+                    photo = listOf(org.microg.gms.mdisync.proto.MdiPersonPhoto(url = updatedUrl, is_default = false, photo_token = "tok-v2")),
+                    read_only_profile_info = listOf(org.microg.gms.mdisync.proto.MdiReadOnlyProfileInfo(owner_id = "108456789", owner_user_type = listOf(OWNER_USER_TYPE_WORKSPACE))),
+                    age_range = listOf(org.microg.gms.mdisync.proto.MdiAgeRangeType(age_range = 3))
+                )
+            )
+            val fakeRpc = object : MdiPeopleRpcClient {
+                override fun getPeopleMe(context: Context, account: Account): MdiGetPeopleResponse =
+                    MdiGetPeopleResponse(person_response = listOf(personRespV2))
+                override fun updatePerson(context: Context, account: Account, requestBytes: ByteArray): org.microg.gms.mdisync.proto.MdiUpdatePersonResponse =
+                    org.microg.gms.mdisync.proto.MdiUpdatePersonResponse(person_response = personRespV2)
+                override fun updatePersonPhoto(context: Context, account: Account, requestBytes: ByteArray): org.microg.gms.mdisync.proto.MdiUpdatePersonPhotoResponse =
+                    org.microg.gms.mdisync.proto.MdiUpdatePersonPhotoResponse(photo_url = updatedUrl, photo_token = "tok-v2", person_response = personRespV2)
+            }
+            val photoDs = fakeDataSource(
+                profile = OwnerProfileSnapshot("108456789", "Alice", "Alice", "Old", updatedUrl),
+                photosByUrl = mapOf(updatedHighResUrl to updatedPng)
+            )
+
+            // 3. Execute op 2 and op 3 through MdiSyncServiceImpl
+            val mdiImpl = MdiSyncServiceImpl(
+                context = context,
+                packageName = googlePackage,
+                account = alice,
+                callerUid = Binder.getCallingUid(),
+                executor = directExecutor,
+                updatePersonHandler = { ctx, acct, bytes ->
+                    MdiProfileSyncManager.updatePersonMe(
+                        context = ctx,
+                        account = acct,
+                        requestBytes = bytes,
+                        rpcClient = fakeRpc,
+                        dataSource = photoDs,
+                        visibleAccountsProvider = { arrayOf(alice) },
+                        broadcastSender = { _, intent -> broadcasts.add(intent) },
+                        syncPeopleDb = false
+                    )
+                },
+                updatePhotoHandler = { ctx, acct, bytes ->
+                    MdiProfileSyncManager.updatePhotoMe(
+                        context = ctx,
+                        account = acct,
+                        requestBytes = bytes,
+                        rpcClient = fakeRpc,
+                        dataSource = photoDs,
+                        visibleAccountsProvider = { arrayOf(alice) },
+                        broadcastSender = { _, intent -> broadcasts.add(intent) },
+                        syncPeopleDb = false
+                    )
+                }
+            )
+
+            var op2Status: Status? = null
+            var op2ResultBytes: ByteArray? = null
+            val op2Cb = object : IMdiSyncCallbacks.Stub() {
+                override fun onSyncComplete(status: Status?, result: SyncResult?, meta: ApiMetadata?) {
+                    op2Status = status
+                    op2ResultBytes = result?.data
+                }
+            }
+            mdiImpl.sync(op2Cb, SyncRequest(SyncRequest.OPERATION_PROFILE_UPDATE_PERSON_ME, rawOp2Req, SyncOptions(), 0L), CallerInfo("profile-Contacts", 1L), ApiMetadata.DEFAULT)
+            assertEquals(CommonStatusCodes.SUCCESS, op2Status?.statusCode)
+            val decodedOp2 = org.microg.gms.mdisync.proto.MdiUpdatePersonResponse.ADAPTER.decode(op2ResultBytes!!)
+            assertEquals("Alice Renamed", decodedOp2.person_response?.person?.name?.firstOrNull()?.display_name)
+            assertEquals(3, decodedOp2.person_response?.person?.age_range?.firstOrNull()?.age_range)
+
+            var op3Status: Status? = null
+            var op3ResultBytes: ByteArray? = null
+            val op3Cb = object : IMdiSyncCallbacks.Stub() {
+                override fun onSyncComplete(status: Status?, result: SyncResult?, meta: ApiMetadata?) {
+                    op3Status = status
+                    op3ResultBytes = result?.data
+                }
+            }
+            mdiImpl.syncWithTeleport(op3Cb, TeleportingSyncRequest(SyncRequest(SyncRequest.OPERATION_PROFILE_UPDATE_PHOTO_ME, rawOp3Req, SyncOptions(), 0L)), CallerInfo("profile-Messages", 1L), ApiMetadata.DEFAULT)
+            assertEquals(CommonStatusCodes.SUCCESS, op3Status?.statusCode)
+            val decodedOp3 = org.microg.gms.mdisync.proto.MdiUpdatePersonPhotoResponse.ADAPTER.decode(op3ResultBytes!!)
+            assertEquals(updatedUrl, decodedOp3.photo_url)
+            assertEquals("tok-v2", decodedOp3.photo_token)
+            assertNotNull(decodedOp3.person_response?.person)
+
+            // Verify legacy PeopleServiceImpl listener received onBundle notification and size-aware photo lookup works
+            assertTrue("Legacy PeopleService listener must receive data-changed notification", legacyNotifs.isNotEmpty())
+            assertEquals(alice.name, legacyNotifs[0].getString("account"))
+            val storedSmall = MdiProfileSyncManager.getStoredPhotoFileForSize(context, alice.name, 1)
+            val storedLarge = MdiProfileSyncManager.getStoredPhotoFileForSize(context, alice.name, 3)
+            assertNotNull(storedSmall)
+            assertNotNull(storedLarge)
+            assertNotEquals(storedSmall!!.name, storedLarge!!.name)
+        } finally {
+            peopleSvc.registerDataChangedListener(legacyCb, false, alice.name, null, 0)
+        }
+    }
+
+    @Test
+    fun pushReceiverHandlesSgbeUpdateProfileAndGetPeoplePreservesIsDefaultAndAgeRange() {
+        val alice = Account("alice@gmail.com", "com.google")
+        val bob = Account("bob@gmail.com", "com.google")
+        val synced = mutableListOf<Account>()
+
+        // 1. Unrelated push notification is ignored
+        MdiProfilePushReceiver.handlePushIntent(
+            context = context,
+            intent = Intent("com.google.android.c2dm.intent.RECEIVE").putExtra("notification_type", "other"),
+            visibleAccountsProvider = { arrayOf(alice, bob) },
+            gaiaIdLookup = { _, _ -> "111" },
+            syncTrigger = { _, a -> synced.add(a) }
+        )
+        assertTrue(synced.isEmpty())
+
+        // 2. sgbe_update_profile with matching user_id syncs only that account
+        MdiProfilePushReceiver.handlePushIntent(
+            context = context,
+            intent = Intent("com.google.android.c2dm.intent.RECEIVE")
+                .putExtra("notification_type", "sgbe_update_profile")
+                .putExtra("user_id", "222"),
+            visibleAccountsProvider = { arrayOf(alice, bob) },
+            gaiaIdLookup = { _, a -> if (a == alice) "111" else "222" },
+            syncTrigger = { _, a -> synced.add(a) }
+        )
+        assertEquals(listOf(bob), synced)
+
+        // 3. sgbe_update_profile without user_id syncs all visible accounts
+        synced.clear()
+        MdiProfilePushReceiver.handlePushIntent(
+            context = context,
+            intent = Intent("com.google.android.c2dm.intent.RECEIVE")
+                .putExtra("notification_type", "sgbe_update_profile"),
+            visibleAccountsProvider = { arrayOf(alice, bob) },
+            gaiaIdLookup = { _, _ -> null },
+            syncTrigger = { _, a -> synced.add(a) }
+        )
+        assertEquals(listOf(alice, bob), synced)
+
+        // 4. GetPeople gRPC response with is_default=true and AgeRangeType (field 50) flows verbatim into profile_info.pb
+        val monogramUrl = "https://lh3.googleusercontent.com/a/ACg8ocMonogram=s96-c"
+        val monogramHighRes = MdiProfileSyncManager.buildSizedPhotoUrl(monogramUrl, 512)
+        val monogramPng = createTestPngBytes(Color.DKGRAY)
+        val richDs = object : MdiProfileDataSource {
+            override fun fetchGetPeopleResponse(context: Context, account: Account): MdiGetPeopleResponse =
+                MdiGetPeopleResponse(
+                    person_response = listOf(
+                        org.microg.gms.mdisync.proto.MdiPersonResponse(
+                            person = org.microg.gms.mdisync.proto.MdiPerson(
+                                person_id = "111",
+                                name = listOf(org.microg.gms.mdisync.proto.MdiPersonName(display_name = "Alice")),
+                                photo = listOf(org.microg.gms.mdisync.proto.MdiPersonPhoto(url = monogramUrl, is_default = true, photo_token = "mono-tok")),
+                                age_range = listOf(org.microg.gms.mdisync.proto.MdiAgeRangeType(age_range = 3))
+                            )
+                        )
+                    )
+                )
+            override fun fetchProfile(context: Context, account: Account): OwnerProfileSnapshot? = null
+            override fun readCachedProfile(context: Context, account: Account): OwnerProfileSnapshot? = null
+            override fun downloadPhoto(url: String): ByteArray =
+                if (url == monogramHighRes) monogramPng else throw IOException("404")
+            override fun readCachedPhoto(context: Context, account: Account): ByteArray? = null
+        }
+        val resp = MdiProfileSyncManager.syncAccount(
+            context = context,
+            account = alice,
+            dataSource = richDs,
+            visibleAccountsProvider = { arrayOf(alice) },
+            broadcastSender = { _, _ -> }
+        )
+        assertEquals(true, resp.person_response[0].person!!.photo[0].is_default)
+        assertEquals(3, resp.person_response[0].person!!.age_range[0].age_range)
+        val stored = MdiProfileSyncManager.readStoredProfileInfo(context, alice)!!
+        assertEquals(true, stored.get_people_response!!.person_response[0].person!!.photo[0].is_default)
+        assertEquals(3, stored.get_people_response!!.person_response[0].person!!.age_range[0].age_range)
     }
 
     /**

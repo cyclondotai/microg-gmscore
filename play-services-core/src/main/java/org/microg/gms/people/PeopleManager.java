@@ -202,7 +202,49 @@ public class PeopleManager {
         } catch (Exception e) {
             Log.e(TAG, "Error updating avatar: " + e.getMessage());
         }
+        PeopleServiceImpl.notifyDataChanged(accountName, PeopleServiceImpl.DATA_CHANGED_SCOPE_ALL);
         org.microg.gms.mdisync.MdiProfileSyncManager.syncAccountFromCacheByNameAsync(context, accountName);
+    }
+
+    public static void upsertOwnerProfile(
+            Context context,
+            String accountName,
+            String gaiaId,
+            String displayName,
+            String givenName,
+            String familyName,
+            String avatarUrl,
+            boolean isDasher,
+            String dasherDomain
+    ) {
+        if (accountName == null || accountName.isEmpty()) return;
+        try (DatabaseHelper databaseHelper = new DatabaseHelper(context)) {
+            OwnerProfile existing = getOwnerProfile(context, accountName);
+            ContentValues contentValues = new ContentValues();
+            contentValues.put("account_name", accountName);
+            String effectiveGaia = (gaiaId != null && !gaiaId.isEmpty()) ? gaiaId : (existing != null ? existing.gaiaId : null);
+            String effectiveDisplay = (displayName != null && !displayName.isEmpty()) ? displayName : (existing != null ? existing.displayName : null);
+            String effectiveGiven = (givenName != null && !givenName.isEmpty()) ? givenName : (existing != null ? existing.givenName : null);
+            String effectiveFamily = (familyName != null && !familyName.isEmpty()) ? familyName : (existing != null ? existing.familyName : null);
+            String effectiveAvatar = (avatarUrl != null && !avatarUrl.isEmpty()) ? avatarUrl : (existing != null ? existing.avatarUrl : null);
+            boolean effectiveDasher = isDasher || (existing != null && existing.isDasher);
+            String effectiveDomain = (dasherDomain != null && !dasherDomain.isEmpty()) ? dasherDomain : (existing != null ? existing.dasherDomain : null);
+            if (effectiveGaia != null) contentValues.put("gaia_id", effectiveGaia);
+            if (effectiveDisplay != null) contentValues.put("display_name", effectiveDisplay);
+            if (effectiveGiven != null) contentValues.put("given_name", effectiveGiven);
+            if (effectiveFamily != null) contentValues.put("family_name", effectiveFamily);
+            if (effectiveAvatar != null) contentValues.put("avatar", effectiveAvatar);
+            if (effectiveDasher) contentValues.put("is_dasher", 1);
+            if (effectiveDomain != null) contentValues.put("dasher_domain", effectiveDomain);
+            long now = System.currentTimeMillis();
+            contentValues.put("last_sync_start_time", now);
+            contentValues.put("last_sync_finish_time", now);
+            contentValues.put("last_successful_sync_time", now);
+            contentValues.put("last_full_people_sync_time", now);
+            databaseHelper.putOwner(contentValues);
+        } catch (Exception e) {
+            Log.w(TAG, "Error upserting owner profile", e);
+        }
     }
 
     public static String loadUserInfo(Context context, Account account) {

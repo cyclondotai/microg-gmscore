@@ -2030,6 +2030,13 @@
         <receiver
             android:name="org.microg.gms.mdisync.MdiProfileInternalSyncReceiver"
             android:exported="false" />
+        <receiver
+            android:name="org.microg.gms.mdisync.MdiProfilePushReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.android.c2dm.intent.RECEIVE" />
+            </intent-filter>
+        </receiver>
         <service android:name="org.microg.gms.migration.TargetQuickStartService" android:exported="false" />
         <service android:name="org.microg.gms.migration.nearby.NearbyDctService" android:exported="true">
             <intent-filter><action android:name="com.google.android.gms.nearby.connection.service.START" /></intent-filter>

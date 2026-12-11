@@ -5,10 +5,20 @@
 
 syntax = "proto2";
 
-package org.microg.gms.mdisync.proto;
+// Matches stock GMS 26.11.36 gRPC package so Wire generates exact paths:
+//   /google.internal.people.v2.InternalPeopleService/GetPeople
+//   /google.internal.people.v2.InternalPeopleService/UpdatePerson
+//   /google.internal.people.v2.InternalPeopleService/UpdatePersonPhoto
+package google.internal.people.v2;
 
 option java_package = "org.microg.gms.mdisync.proto";
 option java_multiple_files = true;
+
+service InternalPeopleService {
+  rpc GetPeople(MdiGetPeopleRequest) returns (MdiGetPeopleResponse);
+  rpc UpdatePerson(MdiUpdatePersonRequest) returns (MdiUpdatePersonResponse);
+  rpc UpdatePersonPhoto(MdiUpdatePersonPhotoRequest) returns (MdiUpdatePersonPhotoResponse);
+}
 
 // Wire-compatible with stock GMS 26.11.36 profilesync/public/profile_info.pb (gbsf / OneGoogle bmec).
 message MdiProfileInfo {
@@ -36,6 +46,83 @@ message MdiTimestamp {
   optional int32 nanos = 2;
 }
 
+// Wire-compatible with google.protobuf.FieldMask (iqdc).
+message MdiFieldMask {
+  repeated string paths = 1;
+}
+
+// Wire-compatible with stock GMS ibpr (RequestMask).
+message MdiRequestMask {
+  optional MdiFieldMask include_field = 1;
+  // Container enum values (ibps): 1 = PROFILE, 5 = ACCOUNT, 7 = DOMAIN_PROFILE.
+  repeated int32 include_container = 3;
+}
+
+// Wire-compatible with stock GMS ibnj (ClientVersion).
+message MdiClientVersion {
+  optional string client_type = 1;
+  optional string client_agent = 2;
+}
+
+// Wire-compatible with stock GMS ibpi (MergedPersonSourceOptions).
+message MdiMergedPersonSourceOptions {
+  optional MdiClientVersion client_version = 4;
+}
+
+// Wire-compatible with stock GMS iszt (PhotoOptions).
+message MdiPhotoOptions {
+  // iszs: 2 = EMBEDDED_CREDENTIAL.
+  optional int32 private_photo_url_format = 1;
+}
+
+// Wire-compatible with stock GMS itau (ExtensionSet).
+message MdiExtensionSet {
+  optional MdiPhotoOptions photo_options = 2;
+}
+
+// Wire-compatible with stock GMS ibog (GetPeopleRequest).
+message MdiGetPeopleRequest {
+  repeated string person_id = 1;
+  optional MdiRequestMask request_mask = 2;
+  optional MdiMergedPersonSourceOptions merged_person_source_options = 4;
+  optional MdiExtensionSet extension_set = 10;
+}
+
+// Wire-compatible with stock GMS ibqf (UpdatePersonRequest).
+// Wire preserves all additional unknown fields sent by Contacts/Messages verbatim.
+message MdiUpdatePersonRequest {
+  optional string person_id = 1;
+  optional MdiPerson person = 2;
+  optional MdiFieldMask update_mask = 3;
+  optional int32 container = 4;
+  optional MdiGetPeopleRequest get_people_request = 13;
+  optional bool skip_get_people = 14;
+}
+
+// Wire-compatible with stock GMS ibqg (UpdatePersonResponse).
+message MdiUpdatePersonResponse {
+  optional MdiPersonResponse person_response = 1;
+}
+
+// Wire-compatible with stock GMS ibqd (UpdatePersonPhotoRequest).
+// Wire preserves all additional unknown fields (e.g. crop box at field 8) verbatim.
+message MdiUpdatePersonPhotoRequest {
+  optional int32 type = 1;
+  optional string container_id = 2;
+  optional int32 format = 3;
+  optional bytes photo_bytes = 5;
+  optional MdiMergedPersonSourceOptions merged_person_source_options = 6;
+  optional bool skip_get_people = 9;
+  optional MdiGetPeopleRequest get_people_request = 10;
+}
+
+// Wire-compatible with stock GMS ibqe (UpdatePersonPhotoResponse).
+message MdiUpdatePersonPhotoResponse {
+  optional string photo_url = 1;
+  optional string photo_token = 2;
+  optional MdiPersonResponse person_response = 3;
+}
+
 // Wire-compatible with stock GMS iboj / OneGoogle bxip.
 // Also returned verbatim as SyncResult.data for PROFILE_FORCE_SYNC (op 1).
 message MdiGetPeopleResponse {
@@ -60,6 +147,7 @@ message MdiPerson {
   repeated MdiPersonName name = 3;
   repeated MdiPersonPhoto photo = 4;
   repeated MdiReadOnlyProfileInfo read_only_profile_info = 48;
+  repeated MdiAgeRangeType age_range = 50;
 }
 
 // Wire-compatible with stock GMS gxhb / OneGoogle bujz.
@@ -87,4 +175,10 @@ message MdiPersonPhoto {
 message MdiReadOnlyProfileInfo {
   optional string owner_id = 2;
   repeated int32 owner_user_type = 3;
+}
+
+// Wire-compatible with stock GMS gxff (AgeRangeType, Person field 50).
+message MdiAgeRangeType {
+  optional MdiFieldMetadata metadata = 1;
+  optional int32 age_range = 2;
 }

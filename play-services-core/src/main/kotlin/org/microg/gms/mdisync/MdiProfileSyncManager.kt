@@ -32,6 +32,7 @@ import org.microg.gms.mdisync.proto.MdiReadOnlyProfileInfo
 import org.microg.gms.mdisync.proto.MdiTimestamp
 import org.microg.gms.mobstore.MobStoreUriResolver
 import org.microg.gms.people.PeopleManager
+import org.microg.gms.people.PeopleServiceImpl
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -65,6 +66,10 @@ internal const val ACTION_PROFILE_INFO_UPDATED = "com.google.android.mdi.sync.pr
 internal const val ACTION_PROFILE_PHOTO_UPDATED = "com.google.android.mdi.sync.profile.PROFILE_PHOTO_UPDATED"
 internal const val EXTRA_ACCOUNT_INDEX = "account_index"
 
+internal const val OWNER_USER_TYPE_WORKSPACE = 4
+internal const val OWNER_USER_TYPE_CHILD = 7
+internal const val OWNER_USER_TYPE_GOOGLE_ONE = 10
+
 private const val MAX_PHOTO_BYTES = 8 * 1024 * 1024
 private const val MAX_DECODED_DIMENSION_PX = 1024
 private const val HTTP_CONNECT_TIMEOUT_MS = 15_000
@@ -75,10 +80,6 @@ internal class MdiSyncException(
     override val message: String,
     cause: Throwable? = null
 ) : Exception(message, cause)
-
-internal const val OWNER_USER_TYPE_WORKSPACE = 4
-internal const val OWNER_USER_TYPE_CHILD = 7
-internal const val OWNER_USER_TYPE_GOOGLE_ONE = 10
 
 internal data class OwnerProfileSnapshot(
     val gaiaId: String?,
@@ -92,6 +93,14 @@ internal data class OwnerProfileSnapshot(
 )
 
 internal interface MdiProfileDataSource {
+    /**
+     * Fetches the full stock [MdiGetPeopleResponse] via `InternalPeopleService/GetPeople` when
+     * available (providing authoritative `is_default`, `photo_token`, `owner_user_type`, and
+     * `age_range`), returning null to fall back to [fetchProfile].
+     */
+    @Throws(IOException::class, MdiSyncException::class)
+    fun fetchGetPeopleResponse(context: Context, account: Account): MdiGetPeopleResponse? = null
+
     /**
      * Refreshes remote userinfo and returns the latest owner snapshot.
      * Throws [MdiSyncException] or [IOException] on auth/network failure instead of returning null.
@@ -111,6 +120,21 @@ internal interface MdiProfileDataSource {
 }
 
 internal object DefaultMdiProfileDataSource : MdiProfileDataSource {
+    @Throws(IOException::class, MdiSyncException::class)
+    override fun fetchGetPeopleResponse(context: Context, account: Account): MdiGetPeopleResponse? {
+        return try {
+            val response = InternalPeopleGrpcClient.getPeopleMe(context, account)
+            if (response.person_response.any { it.person != null }) {
+                response
+            } else {
+                null
+            }
+        } catch (e: MdiSyncException) {
+            Log.d(TAG, "People gRPC GetPeople unavailable (status=${e.statusCode}), falling back to userinfo")
+            null
+        }
+    }
+
     @Throws(IOException::class, MdiSyncException::class)
     override fun fetchProfile(context: Context, account: Account): OwnerProfileSnapshot? {
         try {
@@ -194,7 +218,8 @@ internal object DefaultMdiProfileDataSource : MdiProfileDataSource {
 /**
  * Synchronizes Google account profile metadata and multi-resolution avatars into GMS MobStore
  * (`/managed/mdisync/<account>/profilesync/public/profile_info.pb` and sized photo files)
- * matching stock GMS 26.11.36 (`gbtz` / `gbsx` / `gbsf`).
+ * matching stock GMS 26.11.36 (`gbtz` / `gbsx` / `gbsf`), including People gRPC reads and
+ * write mutations (`UpdatePerson`, `UpdatePersonPhoto`).
  */
 object MdiProfileSyncManager {
     private data class InFlightSync(
@@ -276,6 +301,31 @@ object MdiProfileSyncManager {
         }
         val sep = if (rawUrl.contains('?')) '&' else '?'
         return "$rawUrl${sep}sz=$pixelSize"
+    }
+
+    /**
+     * Returns the pre-scaled MobStore avatar file matching legacy `People.AvatarSize` (`0..5`),
+     * or null if not yet cached.
+     */
+    @JvmStatic
+    fun getStoredPhotoFileForSize(context: Context, accountName: String?, size: Int): File? {
+        if (accountName.isNullOrBlank()) return null
+        val account = Account(accountName, AuthConstants.DEFAULT_ACCOUNT_TYPE)
+        if (!DeviceAccount.mayShow(context, account)) return null
+        val uris = readStoredProfileInfo(context, account)?.photo_uris ?: return null
+        val uriStr = when (size) {
+            0 -> uris.tiny_photo_uri
+            1 -> uris.small_photo_uri
+            2 -> uris.medium_photo_uri
+            3 -> uris.large_photo_uri
+            4 -> uris.thumbnail_photo_uri
+            5 -> uris.x_large_photo_uri
+            else -> uris.medium_photo_uri ?: uris.large_photo_uri
+        } ?: return null
+        val fileName = runCatching { Uri.parse(uriStr).lastPathSegment }.getOrNull() ?: return null
+        if (!fileName.startsWith("photo_") || !fileName.endsWith(".img")) return null
+        val file = MobStoreUriResolver.profilePhotoFile(context, account, fileName)
+        return file.takeIf { it.isFile && it.length() > 0L }
     }
 
     @JvmStatic
@@ -362,6 +412,94 @@ object MdiProfileSyncManager {
             } finally {
                 onComplete?.invoke()
             }
+        }
+    }
+
+    /**
+     * Executes `OPERATION_PROFILE_UPDATE_PERSON_ME` (op 2): forwards the client's
+     * `UpdatePersonRequest` bytes to `InternalPeopleService/UpdatePerson`, updates `profile_info.pb`,
+     * photos, legacy People DB, broadcasts and legacy listeners, and returns the exact raw
+     * `UpdatePersonResponse` bytes (`{1: PersonResponse}`).
+     */
+    @Throws(MdiSyncException::class)
+    internal fun updatePersonMe(
+        context: Context,
+        account: Account,
+        requestBytes: ByteArray,
+        clock: () -> Long = { System.currentTimeMillis() },
+        rpcClient: MdiPeopleRpcClient = InternalPeopleGrpcClient,
+        dataSource: MdiProfileDataSource = DefaultMdiProfileDataSource,
+        visibleAccountsProvider: (Context) -> Array<Account> = { ctx ->
+            DeviceAccount.visible(ctx, AccountManager.get(ctx).accounts)
+        },
+        broadcastSender: (Context, Intent) -> Unit = { ctx, intent -> ctx.sendBroadcast(intent) },
+        syncPeopleDb: Boolean = true
+    ): ByteArray {
+        validateAndLoadVisibleAccounts(context, account, visibleAccountsProvider)
+        val lockKey = MobStoreUriResolver.accountDirName(account)
+        val lock = accountLocks.computeIfAbsent(lockKey) { ReentrantLock() }
+        return lock.withLock {
+            val visibleAccounts = validateAndLoadVisibleAccounts(context, account, visibleAccountsProvider)
+            val updateResponse = rpcClient.updatePerson(context, account, requestBytes)
+            val personResp = updateResponse.person_response
+            if (personResp != null) {
+                val getPeople = MdiGetPeopleResponse(person_response = listOf(personResp))
+                persistGetPeopleResponseLocked(
+                    context = context,
+                    account = account,
+                    remoteResponse = getPeople,
+                    clock = clock,
+                    dataSource = dataSource,
+                    visibleAccounts = visibleAccounts,
+                    broadcastSender = broadcastSender,
+                    syncPeopleDb = syncPeopleDb
+                )
+            }
+            updateResponse.encode()
+        }
+    }
+
+    /**
+     * Executes `OPERATION_PROFILE_UPDATE_PHOTO_ME` (op 3): forwards the client's
+     * `UpdatePersonPhotoRequest` bytes to `InternalPeopleService/UpdatePersonPhoto`, updates
+     * `profile_info.pb`, all 6 photo files, legacy People DB, broadcasts and legacy listeners,
+     * and returns the exact raw `UpdatePersonPhotoResponse` bytes (`{1: url, 2: token, 3: PersonResponse}`).
+     */
+    @Throws(MdiSyncException::class)
+    internal fun updatePhotoMe(
+        context: Context,
+        account: Account,
+        requestBytes: ByteArray,
+        clock: () -> Long = { System.currentTimeMillis() },
+        rpcClient: MdiPeopleRpcClient = InternalPeopleGrpcClient,
+        dataSource: MdiProfileDataSource = DefaultMdiProfileDataSource,
+        visibleAccountsProvider: (Context) -> Array<Account> = { ctx ->
+            DeviceAccount.visible(ctx, AccountManager.get(ctx).accounts)
+        },
+        broadcastSender: (Context, Intent) -> Unit = { ctx, intent -> ctx.sendBroadcast(intent) },
+        syncPeopleDb: Boolean = true
+    ): ByteArray {
+        validateAndLoadVisibleAccounts(context, account, visibleAccountsProvider)
+        val lockKey = MobStoreUriResolver.accountDirName(account)
+        val lock = accountLocks.computeIfAbsent(lockKey) { ReentrantLock() }
+        return lock.withLock {
+            val visibleAccounts = validateAndLoadVisibleAccounts(context, account, visibleAccountsProvider)
+            val updateResponse = rpcClient.updatePersonPhoto(context, account, requestBytes)
+            val personResp = updateResponse.person_response
+            if (personResp != null) {
+                val getPeople = MdiGetPeopleResponse(person_response = listOf(personResp))
+                persistGetPeopleResponseLocked(
+                    context = context,
+                    account = account,
+                    remoteResponse = getPeople,
+                    clock = clock,
+                    dataSource = dataSource,
+                    visibleAccounts = visibleAccounts,
+                    broadcastSender = broadcastSender,
+                    syncPeopleDb = syncPeopleDb
+                )
+            }
+            updateResponse.encode()
         }
     }
 
@@ -540,6 +678,32 @@ object MdiProfileSyncManager {
             }
         }
 
+        // Prefer stock InternalPeopleService/GetPeople when doing a remote refresh (gives exact
+        // is_default, photo_token, owner_user_type, and age_range); fall back cleanly to userinfo.
+        if (refreshRemote) {
+            val grpcResponse = try {
+                dataSource.fetchGetPeopleResponse(context, account)
+            } catch (e: MdiSyncException) {
+                Log.d(TAG, "GetPeople gRPC failed (${e.statusCode}), falling back to userinfo")
+                null
+            } catch (e: IOException) {
+                Log.d(TAG, "GetPeople gRPC IO error, falling back to userinfo: ${e.message}")
+                null
+            }
+            if (grpcResponse != null) {
+                return persistGetPeopleResponseLocked(
+                    context = context,
+                    account = account,
+                    remoteResponse = grpcResponse,
+                    clock = clock,
+                    dataSource = dataSource,
+                    visibleAccounts = visibleAccounts,
+                    broadcastSender = broadcastSender,
+                    syncPeopleDb = dataSource === DefaultMdiProfileDataSource
+                )
+            }
+        }
+
         val snapshot = try {
             if (refreshRemote) {
                 dataSource.fetchProfile(context, account)
@@ -553,25 +717,58 @@ object MdiProfileSyncManager {
             throw MdiSyncException(CommonStatusCodes.NETWORK_ERROR, "Sync failed with a network error!", e)
         } ?: throw MdiSyncException(CommonStatusCodes.NETWORK_ERROR, "Profile metadata unavailable")
 
+        val baseResponse = buildGetPeopleResponse(snapshot, snapshot.avatarUrl, photoToken = null)
+        return persistGetPeopleResponseLocked(
+            context = context,
+            account = account,
+            remoteResponse = baseResponse,
+            clock = clock,
+            dataSource = dataSource,
+            visibleAccounts = visibleAccounts,
+            broadcastSender = broadcastSender,
+            syncPeopleDb = false
+        )
+    }
+
+    private fun persistGetPeopleResponseLocked(
+        context: Context,
+        account: Account,
+        remoteResponse: MdiGetPeopleResponse,
+        clock: () -> Long,
+        dataSource: MdiProfileDataSource,
+        visibleAccounts: Array<Account>,
+        broadcastSender: (Context, Intent) -> Unit,
+        syncPeopleDb: Boolean
+    ): MdiGetPeopleResponse {
+        val oldProfile = readStoredProfileInfo(context, account)
         val sizes = photoPixelSizes(context)
-        val oldPhoto = oldProfile?.get_people_response?.person_response?.firstOrNull()?.person?.photo?.firstOrNull()
+        val oldPhoto = extractPrimaryPhoto(oldProfile?.get_people_response)
         val oldPhotoUris = oldProfile?.photo_uris
         val oldPhotoFileNames = if (oldPhotoUris != null) validStoredPhotoFileNames(context, account, oldPhotoUris) else null
         val oldPhotosIntact = oldPhotoUris != null && oldPhotoFileNames != null
         val oldPhotosAreFullRes = oldPhotosIntact && oldPhotoFileNames!!.none { it.startsWith("photo_lowres_") }
 
-        val avatarUrl = snapshot.avatarUrl
+        val incomingPhoto = extractPrimaryPhoto(remoteResponse)
+        val avatarUrl = incomingPhoto?.url?.takeIf { it.isNotBlank() }
+        val incomingToken = incomingPhoto?.photo_token?.takeIf { it.isNotBlank() }
+
         var photoUris: MdiProfilePhotoUris? = null
-        var photoToken: String? = null
-        var effectivePhotoUrl: String? = null
+        var effectivePhotoUrl: String? = avatarUrl
+        var effectivePhotoToken: String? = incomingToken
         val keptPhotoFiles = HashSet<String>()
+        // Delayed old-photo deletion: keep the previous generation's 6 files alongside the new set
+        // so apps holding cached MobStore photo URIs mid-rotation never hit 33500.
+        if (oldPhotoFileNames != null) {
+            keptPhotoFiles.addAll(oldPhotoFileNames)
+        }
 
         if (!avatarUrl.isNullOrBlank()) {
-            if (oldPhotosAreFullRes && avatarUrl == oldPhoto?.url) {
+            val samePhoto = avatarUrl == oldPhoto?.url &&
+                (incomingToken == null || incomingToken == oldPhoto?.photo_token)
+            if (oldPhotosAreFullRes && samePhoto) {
                 photoUris = oldPhotoUris
-                photoToken = oldPhoto.photo_token
-                effectivePhotoUrl = oldPhoto.url
-                keptPhotoFiles.addAll(oldPhotoFileNames!!)
+                effectivePhotoToken = incomingToken ?: oldPhoto?.photo_token
+                effectivePhotoUrl = oldPhoto?.url
             } else {
                 val decodedPhoto = downloadAndDecodePhoto(context, account, avatarUrl, sizes, dataSource)
                 if (decodedPhoto != null) {
@@ -580,7 +777,7 @@ object MdiProfileSyncManager {
                     val prefix = if (decodedPhoto.isFullResolution) "photo_" else "photo_lowres_"
                     try {
                         val hash8 = sha256Prefix(photoBytes, 8)
-                        photoToken = hash8
+                        effectivePhotoToken = incomingToken ?: hash8
                         effectivePhotoUrl = avatarUrl
                         val publicDir = MobStoreUriResolver.profilePublicDir(context, account)
                         if (!publicDir.exists() && !publicDir.mkdirs()) {
@@ -612,24 +809,27 @@ object MdiProfileSyncManager {
                     // Photo download/decode failed, so preserve the existing stored avatar and keep
                     // oldPhoto.url so a future sync retries the new avatarUrl.
                     photoUris = oldPhotoUris
-                    photoToken = oldPhoto?.photo_token
+                    effectivePhotoToken = oldPhoto?.photo_token
                     effectivePhotoUrl = oldPhoto?.url
-                    keptPhotoFiles.addAll(oldPhotoFileNames!!)
                 } else {
                     // Matches stock GMS gbtz.d ("Photo download failed!"): still persist name and
                     // Photo.url with photo_uris = null so a bad photo never blocks the user's name.
                     effectivePhotoUrl = avatarUrl
-                    photoToken = null
+                    effectivePhotoToken = incomingToken
                     photoUris = null
                 }
             }
         }
 
-        val response = buildGetPeopleResponse(snapshot, effectivePhotoUrl, photoToken)
+        val finalResponse = applyEffectivePhotoToResponse(remoteResponse, effectivePhotoUrl, effectivePhotoToken)
+        if (syncPeopleDb) {
+            syncLegacyPeopleDb(context, account, finalResponse)
+        }
+
         // Stamp last_sync_time after fetch + photo download complete (matches stock GMS gbtz.c).
         val completedMillis = clock()
         val newProfile = MdiProfileInfo(
-            get_people_response = response,
+            get_people_response = finalResponse,
             photo_uris = photoUris,
             last_sync_time = MdiTimestamp(
                 seconds = completedMillis / 1000L,
@@ -659,7 +859,59 @@ object MdiProfileSyncManager {
                 )
             }
         }
-        return response
+        var legacyScopes = 0
+        if (infoChanged) legacyScopes = legacyScopes or PeopleServiceImpl.DATA_CHANGED_SCOPE_OWNERS
+        if (photoChanged) legacyScopes = legacyScopes or PeopleServiceImpl.DATA_CHANGED_SCOPE_AVATARS
+        if (legacyScopes != 0) {
+            PeopleServiceImpl.notifyDataChanged(account.name, legacyScopes)
+        }
+        return finalResponse
+    }
+
+    private fun extractPrimaryPhoto(response: MdiGetPeopleResponse?): MdiPersonPhoto? {
+        val photos = response?.person_response?.firstOrNull()?.person?.photo ?: return null
+        return photos.firstOrNull { it.metadata?.primary == true } ?: photos.firstOrNull()
+    }
+
+    private fun applyEffectivePhotoToResponse(
+        response: MdiGetPeopleResponse,
+        effectiveUrl: String?,
+        effectiveToken: String?
+    ): MdiGetPeopleResponse {
+        val firstResp = response.person_response.firstOrNull() ?: return response
+        val person = firstResp.person ?: return response
+        if (person.photo.isEmpty()) return response
+        val primaryIdx = person.photo.indexOfFirst { it.metadata?.primary == true }.let { if (it >= 0) it else 0 }
+        val orig = person.photo[primaryIdx]
+        if (orig.url == effectiveUrl && orig.photo_token == effectiveToken) return response
+        val updatedPhotos = person.photo.toMutableList()
+        updatedPhotos[primaryIdx] = orig.copy(
+            url = effectiveUrl,
+            photo_token = effectiveToken
+        )
+        val updatedResponses = response.person_response.toMutableList()
+        updatedResponses[0] = firstResp.copy(person = person.copy(photo = updatedPhotos))
+        return response.copy(person_response = updatedResponses)
+    }
+
+    private fun syncLegacyPeopleDb(context: Context, account: Account, response: MdiGetPeopleResponse) {
+        val person = response.person_response.firstOrNull()?.person ?: return
+        val primaryName = person.name.firstOrNull { it.metadata?.primary == true } ?: person.name.firstOrNull()
+        val primaryPhoto = extractPrimaryPhoto(response)
+        val profileInfo = person.read_only_profile_info.firstOrNull()
+        val gaiaId = profileInfo?.owner_id?.takeIf { it.isNotBlank() } ?: person.person_id
+        val isDasher = profileInfo?.owner_user_type?.contains(OWNER_USER_TYPE_WORKSPACE) == true
+        PeopleManager.upsertOwnerProfile(
+            context,
+            account.name,
+            gaiaId,
+            primaryName?.display_name,
+            primaryName?.given_name,
+            primaryName?.family_name,
+            primaryPhoto?.url,
+            isDasher,
+            null
+        )
     }
 
     private fun freshStoredResponseIfValid(
