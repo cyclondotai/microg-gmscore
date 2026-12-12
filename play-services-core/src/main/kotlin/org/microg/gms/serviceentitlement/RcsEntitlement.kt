@@ -16,6 +16,14 @@ internal object RcsEntitlement {
     private const val APP = "ap2014"
     private const val TARGET = "GetSubscriberInfo"
 
+    /** Only status information crosses the native boundary. Never forward carrier bodies or request URLs. */
+    class Failure(error: TemporaryTokenFailure, val method: String?) : Exception() {
+        val statusCode = error.statusCode
+        val httpStatus = error.httpStatus
+        val stage = error.stage
+        val retryAfterSeconds = error.retryAfter.trim().toLongOrNull()?.takeIf { it >= 0 }
+    }
+
     fun server(operator: String?, carrierUrl: String?): URI? {
         val url = carrierUrl?.trim()?.takeIf { it.isNotEmpty() } ?: when (operator) {
             // T-Mobile US also serves the Tello line whose Android entitlement URL is empty.
@@ -31,12 +39,14 @@ internal object RcsEntitlement {
     fun acquire(
         sim: Ts43Sim, server: URI, transport: Ts43Transport, vendor: String, model: String, software: String,
     ): String? {
+        var method: String? = null
         val carrier = Ts43Transport { request ->
             // The common engine follows 307/308. Keep every step on the selected carrier origin.
             val uri = URI(request.url)
             if (!uri.scheme.equals("https", true) || uri.userInfo != null ||
                 !server.host.equals(uri.host, true) || server.port != uri.port
             ) throw IOException("Invalid carrier redirect")
+            method = request.method
             transport.execute(request)
         }
         val client = Ts43Client(sim, Ts43Server(server.toString(), clientTs43 = "Cyclon"), carrier, "1.0")
@@ -46,14 +56,17 @@ internal object RcsEntitlement {
             acceptContentType = CONTENT_TYPE_JSON,
         )
         val operation = Ts43Operation("AcquireTemporaryToken", operationTargets = listOf(TARGET))
-        return temporaryToken(TemporaryTokenFlow.run(client, parameters, operation).rawResponse)
+        return try {
+            temporaryToken(TemporaryTokenFlow.run(client, parameters, operation).rawResponse)
+        } catch (failure: TemporaryTokenFailure) {
+            throw Failure(failure, method)
+        }
     }
 
     // Only the operation's temporary token belongs in the RCC.14 form. Never return TOKEN/token.
     private fun temporaryToken(body: String): String? {
         val app = if (body.trimStart().startsWith("<")) {
-            val fields = Ts43ResponseParser.parseXml(body)?.get(listOf("APPLICATION")) ?: return null
-            if (fields["AppID"] != APP) return null
+            val fields = Ts43ResponseParser.application(body, APP) ?: return null
             JSONObject(fields)
         } else {
             try {

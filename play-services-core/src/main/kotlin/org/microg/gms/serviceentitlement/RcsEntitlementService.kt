@@ -71,8 +71,8 @@ class RcsEntitlementService : Service() {
         worker.execute {
             try {
                 verify(uid, sub, network, reply)
-            } catch (failure: TemporaryTokenFailure) {
-                reply.result(failure.statusCode, failure.httpStatus, failure.stage)
+            } catch (failure: RcsEntitlement.Failure) {
+                reply.result(failure.statusCode, failure.httpStatus, failure.stage, failure = failure)
             } catch (_: Exception) {
                 reply.result(SERVICE_NOT_AVAILABLE)
             } finally {
@@ -122,10 +122,14 @@ class RcsEntitlementService : Service() {
         reply.result(0, token = token)
     }
 
-    private fun Messenger.result(status: Int, http: Int = -1, stage: Int = 0, token: String? = null) {
+    private fun Messenger.result(
+        status: Int, http: Int = -1, stage: Int = 0, token: String? = null, failure: RcsEntitlement.Failure? = null,
+    ) {
         try {
             send(Message.obtain(null, ACQUIRE, status, http).apply {
                 data.putInt("stage", stage)
+                failure?.method?.let { data.putString("method", it) }
+                failure?.retryAfterSeconds?.let { data.putLong("retryAfterSeconds", it) }
                 if (token != null) data.putString("proof", token)
             })
         } catch (_: RemoteException) {

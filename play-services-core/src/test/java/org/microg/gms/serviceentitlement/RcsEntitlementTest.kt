@@ -60,6 +60,33 @@ class RcsEntitlementTest {
         assertNull(acquire(result(xml.replace("ap2014", "ap2009"))))
     }
 
+    @Test fun xmlProofAndApplicationIdentityStayInTheSameBlock() {
+        fun app(id: String, token: String?) = """<characteristic type="APPLICATION">
+            <parm name="AppID" value="$id"/>
+            ${if (token == null) "" else """<parm name="TemporaryToken" value="$token"/>"""}
+            </characteristic>"""
+        fun read(blocks: String) = acquire(result("<wap-provisioningdoc>$blocks</wap-provisioningdoc>"))
+        val other = app("ap2009", "unrelated")
+        val rcs = app("ap2014", "fixture")
+        assertNull(read(other + app("ap2014", null)))
+        assertEquals("fixture", read(other + rcs))
+        assertEquals("fixture", read(rcs + other))
+        assertNull(read(rcs + rcs))
+    }
+
+    @Test fun carrierUnavailableBeforeAndAfterTheChallengePreservesMethodAndDelayWithoutRetry() {
+        val busy = Ts43HttpResponse(503, retryAfter = "120")
+        for (afterChallenge in listOf(false, true)) {
+            val transport = if (afterChallenge) FakeTransport(challenge, busy) else FakeTransport(busy)
+            val failure = assertThrows(RcsEntitlement.Failure::class.java) { acquire(transport) }
+            assertEquals(TemporaryTokenFlow.STAGE_AUTHENTICATION, failure.stage)
+            assertEquals(503, failure.httpStatus)
+            assertEquals(if (afterChallenge) "POST" else "GET", failure.method)
+            assertEquals(120L, failure.retryAfterSeconds)
+            assertEquals(if (afterChallenge) 2 else 1, transport.requests.size)
+        }
+    }
+
     @Test fun neverUseAnAuthenticationTokenOrAnUnsuccessfulOperation() {
         for (body in listOf(
             """{"Token":{"token":"private-auth"}}""",
@@ -73,7 +100,7 @@ class RcsEntitlementTest {
 
     @Test fun crossOriginRedirectDoesNotForwardTheRequest() {
         val transport = FakeTransport(Ts43HttpResponse(307, location = "https://other.example.test/"))
-        val failure = assertThrows(TemporaryTokenFailure::class.java) { acquire(transport) }
+        val failure = assertThrows(RcsEntitlement.Failure::class.java) { acquire(transport) }
         assertEquals(TemporaryTokenFlow.STAGE_AUTHENTICATION, failure.stage)
         assertEquals(1, transport.requests.size)
     }
