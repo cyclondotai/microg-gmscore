@@ -9,9 +9,14 @@ import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
+import android.content.pm.Signature
 import android.location.Location
 import android.location.LocationManager as SystemLocationManager
 import android.os.Binder
+import android.os.Handler
+import android.os.Looper
+import android.os.Message
+import android.os.Messenger
 import android.os.SystemClock
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -29,7 +34,9 @@ import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.microg.gms.common.IIntentMessenger
 import org.microg.gms.utils.IntentCacheManager
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
@@ -114,6 +121,63 @@ class GeofenceDeliveryTest : LifecycleOwner {
     }
 
     private fun events() = shadowOf(app).broadcastIntents.filter { it.action == action }.map { GeofencingEvent.fromIntent(it)!! }
+
+    @Test fun boundCoreEndpointChecksTheCallingUidAndPlatformSignatureBeforeReplying() {
+        val pm = shadowOf(app.packageManager)
+        val core = CoreGeofences.PACKAGE
+        val (_, destination) = installSecondClient(core)
+        @Suppress("DEPRECATION")
+        fun sign(name: String, value: String) {
+            val info = runCatching { app.packageManager.getPackageInfo(name, PackageManager.GET_PERMISSIONS) }
+                .getOrElse { PackageInfo().apply { packageName = name } }
+            info.signatures = arrayOf(Signature(value))
+            pm.installPackage(info)
+        }
+        sign("android", "aabb")
+        sign(core, "ccdd")
+        val service = Robolectric.buildService(GoogleLocationManagerService::class.java).create()
+        try {
+            val endpoint = Messenger(requireNotNull(service.get().onBind(Intent(CoreGeofences.ACTION))))
+            val cache = IIntentMessenger.Stub.asInterface(service.get().onBind(Intent(GoogleLocationManagerService.ACTION_BIND_INTERNAL)))
+            val replies = mutableListOf<Int>()
+            val callback = Messenger(Handler(Looper.getMainLooper()) { replies.add(it.what); true })
+            fun send(method: String, vararg packages: String) {
+                pm.setPackagesForUid(Binder.getCallingUid(), *packages)
+                endpoint.send(Message.obtain().apply {
+                    replyTo = callback
+                    data = android.os.Bundle().apply {
+                        putString("method", method)
+                        putString("id", "g-123456789abc")
+                        putParcelable("destination", destination)
+                        putDouble("lat", 45.0)
+                        putDouble("lon", 10.0)
+                        putFloat("radiusM", 100f)
+                    }
+                })
+                idleMainLooper()
+                // Forward cache starts to this service instance as LocationManagerService does on-device.
+                while (true) {
+                    val intent = shadowOf(app).nextStartedService ?: break
+                    if (IntentCacheManager.isCache(intent)) cache.sendIntent(intent)
+                }
+                idleMainLooper()
+            }
+            send("add", core)
+            sign(core, "aabb")
+            send("add", "other.package")
+            send("add", core, "other.package")
+            assertTrue(replies.isEmpty())
+            send("has", core)
+            assertEquals(listOf(13), replies)
+            send("add", core)
+            send("has", core)
+            send("remove", core)
+            send("has", core)
+            assertEquals(listOf(13, 0, 0, 0, 13), replies)
+        } finally {
+            service.destroy()
+        }
+    }
 
     @Test fun coreRouteSharesOneDestinationAndRemovesOnlyTheSelectedId() {
         val (_, destination) = installSecondClient(CoreGeofences.PACKAGE)
