@@ -207,6 +207,7 @@ internal class RecaptchaBaseSession(
     private fun replyInit(callbacks: IRecaptchaBaseCallbacks, status: Status) {
         try {
             callbacks.onInitResponse(status, if (status.isSuccess) InitResult() else null)
+            Log.d(TAG, "init reply for $callerPackage status=${status.statusCode}")
         } catch (e: Exception) {
             Log.w(TAG, "init callback for $callerPackage failed: ${e.javaClass.simpleName}")
         }
@@ -215,6 +216,7 @@ internal class RecaptchaBaseSession(
     private fun replyExecute(callbacks: IRecaptchaBaseCallbacks, status: Status, result: ExecuteResult?) {
         try {
             callbacks.onExecuteResponse(status, result)
+            Log.d(TAG, "execute reply for $callerPackage status=${status.statusCode} result=${result != null}")
         } catch (e: Exception) {
             Log.w(TAG, "execute callback for $callerPackage failed: ${e.javaClass.simpleName}")
         }
