@@ -14,5 +14,6 @@ data class WifiDetails(
     val channel: Int? = null,
     override val timestamp: Long? = null,
     override val signalStrength: Int? = null,
-    val open: Boolean = false
-): NetworkDetails
+    val open: Boolean = false,
+    val elapsedRealtimeMillis: Long? = null,
+) : NetworkDetails

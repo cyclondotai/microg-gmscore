@@ -3,25 +3,139 @@
 package org.microg.gms.location.manager
 
 import com.google.android.gms.location.Priority
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.asin
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 private const val GEOFENCE_MAX_TRAVEL_SPEED_MPS = 25f
-private const val GEOFENCE_HYSTERESIS_M = 25f
+private const val GEOFENCE_DEFAULT_RESPONSIVENESS_MS = 60_000L
+private const val GEOFENCE_MIN_INTERVAL_MS = 5_000L
+private const val GEOFENCE_MAX_RESPONSIVENESS_MS = 300_000L
 
-/** Transition state uses monotonic time; an inaccurate boundary reading never invents an enter/exit. */
+internal const val GEOFENCE_SMALL_RADIUS_MAX_M = 100f
+internal const val GEOFENCE_ENTER_OVERLAP_SMALL = 0.75f
+internal const val GEOFENCE_ENTER_OVERLAP_LARGE = 0.85f
+internal const val GEOFENCE_VERY_COARSE_ACCURACY_M = 500f
+internal const val GEOFENCE_COARSE_EXIT_ACCURACY_MULTIPLIER = 3f
+internal const val GEOFENCE_INSIDE_SETTLE_MS = 60_000L
+internal const val GEOFENCE_CONFIRMATION_DURATION_MS = 10_000L
+internal const val GEOFENCE_CONFIRMATION_COOLDOWN_MS = 600_000L
+
+/** Transition state uses monotonic time; an ambiguous or very coarse reading never invents an enter/exit. */
 internal data class GeofenceState(val inside: Boolean? = null, val enteredAt: Long = 0, val dwelled: Boolean = false, val dwellArmed: Boolean = false)
 internal data class GeofenceStep(val state: GeofenceState, val transitions: List<Int>)
 internal data class GeofenceSamplingPlan(val priority: Int, val intervalMs: Long)
 
-internal fun geofenceStep(state: GeofenceState, distance: Float, accuracy: Float, radius: Float, now: Long,
-    transitions: Int, initial: Int, dwell: Int): GeofenceStep {
-    if (!distance.isFinite() || !accuracy.isFinite() || accuracy < 0 || radius <= 0) return GeofenceStep(state, emptyList())
-    val inside = when {
-        distance + accuracy <= radius -> true
-        distance - accuracy > radius -> false
-        else -> return GeofenceStep(state, emptyList())
+internal enum class GeofenceClassification {
+    /** Uncertainty disk overlaps the geofence by at least the confident-entry threshold. */
+    INSIDE,
+    /** Uncertainty disk is disjoint from the geofence with sufficient reliability to conclude outside. */
+    OUTSIDE,
+    /** Uncertainty disk straddles the boundary or is too coarse to confirm a state change. */
+    AMBIGUOUS,
+}
+
+/** Confident entry overlap threshold: 75% for radii <= 100m, 85% above 100m. */
+internal fun geofenceEnterOverlapThreshold(radius: Float): Float =
+    if (radius <= GEOFENCE_SMALL_RADIUS_MAX_M) GEOFENCE_ENTER_OVERLAP_SMALL else GEOFENCE_ENTER_OVERLAP_LARGE
+
+/**
+ * Fraction of the location uncertainty disk (radius [accuracy]) that lies inside the geofence
+ * disk (radius [radius]) at center-to-center [distance], respecting the exact requested radius.
+ * Returns [Float.NaN] for non-finite or out-of-range inputs.
+ */
+internal fun geofenceOverlapFraction(distance: Float, accuracy: Float, radius: Float): Float {
+    val overlap = geofenceOverlapFractionDouble(distance, accuracy, radius)
+    return if (overlap.isNaN()) Float.NaN else overlap.toFloat()
+}
+
+private fun geofenceOverlapFractionDouble(distance: Float, accuracy: Float, radius: Float): Double {
+    if (!distance.isFinite() || distance < 0f || !accuracy.isFinite() || accuracy < 0f || !radius.isFinite() || radius <= 0f) {
+        return Double.NaN
+    }
+    if (accuracy == 0f) return if (distance <= radius) 1.0 else 0.0
+    val d = distance.toDouble()
+    val a = accuracy.toDouble()
+    val r = radius.toDouble()
+    if (d >= r + a) return 0.0
+    if (d + a <= r) return 1.0
+    if (d + r <= a) return ((r * r) / (a * a)).coerceIn(0.0, 1.0)
+
+    // Half-angle circular segment formulation avoids catastrophic cancellation when radius >> accuracy.
+    val sinHalfAlphaSq = (((a - d + r) * (a + d - r)) / (4.0 * d * r)).coerceIn(0.0, 1.0)
+    val sinHalfBetaSq = (((r - d + a) * (r + d - a)) / (4.0 * d * a)).coerceIn(0.0, 1.0)
+    val alpha = 2.0 * asin(sqrt(sinHalfAlphaSq))
+    val beta = 2.0 * asin(sqrt(sinHalfBetaSq))
+    val intersectionArea = circularSegmentArea(r, alpha) + circularSegmentArea(a, beta)
+    val uncertaintyArea = PI * a * a
+    return (intersectionArea / uncertaintyArea).coerceIn(0.0, 1.0)
+}
+
+private fun circularSegmentArea(radius: Double, halfAngle: Double): Double {
+    val factor = if (halfAngle < 1e-3) {
+        val a2 = halfAngle * halfAngle
+        halfAngle * a2 * (2.0 / 3.0 - (2.0 / 15.0) * a2)
+    } else {
+        halfAngle - 0.5 * sin(2.0 * halfAngle)
+    }
+    return radius * radius * factor
+}
+
+/**
+ * Classifies a location fix against a circular geofence using uncertainty-disk overlap for
+ * confident entry and disjointness for exit, while guarding confirmed-inside and unknown states
+ * against false exits caused by very coarse (e.g. cell-tower) fixes.
+ */
+internal fun geofenceClassify(
+    distance: Float,
+    accuracy: Float,
+    radius: Float,
+    previousInside: Boolean? = null,
+): GeofenceClassification {
+    val overlap = geofenceOverlapFractionDouble(distance, accuracy, radius)
+    if (overlap.isNaN()) return GeofenceClassification.AMBIGUOUS
+
+    val enterThreshold = geofenceEnterOverlapThreshold(radius)
+    if (overlap >= enterThreshold) return GeofenceClassification.INSIDE
+
+    val d = distance.toDouble()
+    val a = accuracy.toDouble()
+    val r = radius.toDouble()
+    if (d - a > r) {
+        if (accuracy < GEOFENCE_VERY_COARSE_ACCURACY_M) return GeofenceClassification.OUTSIDE
+        if (d - r > a * GEOFENCE_COARSE_EXIT_ACCURACY_MULTIPLIER) return GeofenceClassification.OUTSIDE
+        if (previousInside == false) return GeofenceClassification.OUTSIDE
+        return GeofenceClassification.AMBIGUOUS
+    }
+    return GeofenceClassification.AMBIGUOUS
+}
+
+/** A second fix cannot usefully sharpen an already precise boundary reading. */
+internal fun geofenceNeedsConfirmation(distance: Float, accuracy: Float, radius: Float, state: GeofenceState): Boolean =
+    accuracy > (radius * 0.15f).coerceIn(5f, 10f) &&
+        geofenceClassify(distance, accuracy, radius, state.inside) == GeofenceClassification.AMBIGUOUS
+
+internal fun geofenceCanProbe(nowMs: Long, lastProbeMs: Long?): Boolean =
+    lastProbeMs == null || nowMs - lastProbeMs >= GEOFENCE_CONFIRMATION_COOLDOWN_MS
+
+internal fun geofenceStep(
+    state: GeofenceState,
+    distance: Float,
+    accuracy: Float,
+    radius: Float,
+    now: Long,
+    transitions: Int,
+    initial: Int,
+    dwell: Int,
+): GeofenceStep {
+    val inside = when (geofenceClassify(distance, accuracy, radius, state.inside)) {
+        GeofenceClassification.INSIDE -> true
+        GeofenceClassification.OUTSIDE -> false
+        GeofenceClassification.AMBIGUOUS -> return GeofenceStep(state, emptyList())
     }
     val changed = state.inside != inside
     val entered = if (inside && changed) now else state.enteredAt
@@ -32,56 +146,51 @@ internal fun geofenceStep(state: GeofenceState, distance: Float, accuracy: Float
         if (transitions and transition != 0 && (state.inside != null || initial and transition != 0)) result += transition
     }
     // Without INITIAL_TRIGGER_DWELL, an initially-inside registration must wait for a later re-entry.
-    val dwellEligible = if (changed) inside && (state.inside != null || initial and 4 != 0) else state.dwellArmed
+    val dwellEligible = if (changed) inside && transitions and 4 != 0 && (state.inside != null || initial and 4 != 0) else state.dwellArmed
     if (inside && !dwelled && dwellEligible && transitions and 4 != 0 && now - entered >= dwell.coerceAtLeast(0)) {
-        result += 4; dwelled = true
+        result += 4
+        dwelled = true
     }
     return GeofenceStep(GeofenceState(inside, entered, dwelled, dwellEligible), result)
 }
 
 /**
- * Chooses Play-Services-style adaptive geofence sampling: uses balanced (Wi-Fi/cell) location when
- * comfortably inside or far outside all fences, caps the interval by plausible travel time to the
- * nearest boundary so crossings are not missed, and escalates to high accuracy near a boundary or
- * before an accurate fix is known.
+ * Chooses ongoing balanced geofence sampling: always uses [Priority.PRIORITY_BALANCED_POWER_ACCURACY]
+ * (never sticky high accuracy), caps the interval by plausible travel time to the nearest boundary
+ * quantized to 5s buckets, and leaves brief high-accuracy confirmation to [geofenceNeedsConfirmation].
  */
 internal fun geofenceSamplingPlan(
     responsivenessMs: Long,
     minEdgeDistanceM: Float?,
     accuracyM: Float?,
-    previousPriority: Int? = null,
+    @Suppress("UNUSED_PARAMETER") previousPriority: Int? = null,
 ): GeofenceSamplingPlan {
-    val base = responsivenessMs.coerceIn(5_000L, 300_000L)
+    val base = normalizeResponsivenessMs(responsivenessMs)
     if (minEdgeDistanceM == null || accuracyM == null || !minEdgeDistanceM.isFinite() || !accuracyM.isFinite() || accuracyM < 0f) {
-        return GeofenceSamplingPlan(Priority.PRIORITY_HIGH_ACCURACY, base)
+        return GeofenceSamplingPlan(Priority.PRIORITY_BALANCED_POWER_ACCURACY, base)
     }
     val edge = abs(minEdgeDistanceM)
     val farMargin = max(500f, accuracyM * 2f)
     val boundaryBase = max(100f, accuracyM * 1.5f)
-    // Hysteresis prevents flapping when sitting right on the boundary margin.
-    val boundaryMargin = when (previousPriority) {
-        Priority.PRIORITY_HIGH_ACCURACY -> boundaryBase + GEOFENCE_HYSTERESIS_M
-        Priority.PRIORITY_BALANCED_POWER_ACCURACY -> max(50f, boundaryBase - GEOFENCE_HYSTERESIS_M)
-        else -> boundaryBase
-    }
-    if (base < 30_000L && edge <= farMargin) {
-        return GeofenceSamplingPlan(Priority.PRIORITY_HIGH_ACCURACY, base)
-    }
-    if (edge <= boundaryMargin) {
-        return GeofenceSamplingPlan(Priority.PRIORITY_HIGH_ACCURACY, base)
-    }
     val rawTravelBoundMs = (((edge - boundaryBase).coerceAtLeast(0f) / GEOFENCE_MAX_TRAVEL_SPEED_MPS) * 1000f).toLong()
-    val travelBoundMs = ((rawTravelBoundMs / 5_000L) * 5_000L).coerceAtLeast(5_000L)
+    val travelBoundMs = ((rawTravelBoundMs / 5_000L) * 5_000L).coerceAtLeast(GEOFENCE_MIN_INTERVAL_MS)
     val targetMax = if (edge > farMargin) max(base, 120_000L) else max(base, 60_000L)
     val bounded = min(targetMax, travelBoundMs)
     return GeofenceSamplingPlan(Priority.PRIORITY_BALANCED_POWER_ACCURACY, bounded)
 }
 
-internal fun geofenceNextTickerDelayMs(nowMs: Long, pendingDeadlinesMs: Iterable<Long>): Long {
-    var nearest = 60_000L
-    for (deadline in pendingDeadlinesMs) {
-        val remaining = (deadline - nowMs).coerceAtLeast(1_000L)
-        if (remaining < nearest) nearest = remaining
-    }
-    return nearest.coerceIn(1_000L, 60_000L)
+/** Relax inside a settled fence, but keep checking for an exit during a drive-through. */
+internal fun geofenceIntervalForFix(
+    responsivenessMs: Long, distance: Float, accuracy: Float, radius: Float, state: GeofenceState, nowMs: Long,
+): Long {
+    val raw = geofenceSamplingPlan(responsivenessMs, abs(distance - radius), accuracy).intervalMs
+    val settled = state.inside == true && (state.dwelled || nowMs - state.enteredAt >= GEOFENCE_INSIDE_SETTLE_MS)
+    return if (settled && geofenceClassify(distance, accuracy, radius, state.inside) == GeofenceClassification.INSIDE)
+        max(normalizeResponsivenessMs(responsivenessMs), raw) else raw
 }
+
+private fun effectiveResponsivenessMs(responsivenessMs: Long): Long =
+    if (responsivenessMs <= 0L) GEOFENCE_DEFAULT_RESPONSIVENESS_MS else responsivenessMs
+
+private fun normalizeResponsivenessMs(responsivenessMs: Long): Long =
+    effectiveResponsivenessMs(responsivenessMs).coerceIn(GEOFENCE_MIN_INTERVAL_MS, GEOFENCE_MAX_RESPONSIVENESS_MS)

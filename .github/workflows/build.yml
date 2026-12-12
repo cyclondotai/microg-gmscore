@@ -85,7 +85,7 @@ jobs:
       - name: "Test Cyclon health and license text pagination"
         run: "./gradlew :play-services-core:testMapboxDefaultDebugUnitTest"
       - name: "Test calendar sync and geofence transitions"
-        run: "./gradlew :calendar-sync:test :play-services-location-core:testDefaultDebugUnitTest"
+        run: "./gradlew :calendar-sync:test :play-services-location-core:testDefaultDebugUnitTest :play-services-location-core-provider:testDebugUnitTest"
       - name: "Test Cast and Vision barcode decoding"
         if: matrix.target == 'Debug'
         run: "./gradlew :play-services-cast-core:testDebugUnitTest :play-services-cast-framework-core:testDebugUnitTest :play-services-vision-core:testDebugUnitTest"

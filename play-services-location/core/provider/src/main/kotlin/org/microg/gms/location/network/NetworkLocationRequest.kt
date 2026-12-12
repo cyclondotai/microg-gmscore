@@ -19,7 +19,8 @@ class NetworkLocationRequest(
     var intervalMillis: Long,
     var lowPower: Boolean,
     var bypass: Boolean,
-    var workSource: WorkSource
+    var workSource: WorkSource,
+    val geofencesOnly: Boolean = false,
 ) {
     var lastRealtime = 0L
         private set

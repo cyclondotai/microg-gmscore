@@ -12,6 +12,7 @@ interface WifiDetailsSource {
     fun enable() = Unit
     fun disable() = Unit
     fun startScan(workSource: WorkSource?) = Unit
+    fun getCachedScanResults(): List<WifiDetails> = emptyList()
 
     companion object {
         fun create(context: Context, callback: WifiDetailsCallback) = when {
