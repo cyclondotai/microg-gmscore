@@ -764,8 +764,12 @@ internal class GeofenceManager(
                 if (!started || pkg !in bindings || probesInFlight[pkg]?.isActive == true) return@withLock
                 val job = lifecycleScope.launch(start = CoroutineStart.LAZY) {
                     val fix = try {
-                        locations.confirmGeofenceLocation(identity, GEOFENCE_CONFIRMATION_DURATION_MS,
-                            highAccuracy = probe.reason == GeofenceProbeReason.AMBIGUOUS)
+                        locations.confirmGeofenceLocation(
+                            identity, GEOFENCE_CONFIRMATION_DURATION_MS,
+                            highAccuracy = probe.reason == GeofenceProbeReason.AMBIGUOUS ||
+                                probe.reason == GeofenceProbeReason.APPROACH,
+                            targetElapsedMs = probe.targetElapsedMs,
+                        )
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {

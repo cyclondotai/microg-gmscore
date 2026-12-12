@@ -247,6 +247,43 @@ class GeofenceDeliveryTest : LifecycleOwner {
         assertTrue(system.getLocationRequests("passive").isEmpty())
     }
 
+    private fun startDriveThrough() {
+        val request = GeofencingRequest.Builder().setInitialTrigger(1)
+            .addGeofence(Geofence.Builder().setRequestId("store").setCircularRegion(45.0, 10.0, 100f)
+                .setTransitionTypes(3).setExpirationDuration(Geofence.NEVER_EXPIRE).build()).build()
+        success { client.addGeofencesWithCallback(request, receiver, it) }
+        fix(45.00342, uncertainty = 20f)
+        fix(45.00162, seconds = 10, uncertainty = 20f) // Still 180 m from center, approaching at 20 m/s.
+    }
+
+    @Test fun approachKeepsGpsThroughEarlyOutsideResultUntilMeasuredEntry() {
+        val system = shadowOf(app.getSystemService(SystemLocationManager::class.java))
+        startDriveThrough()
+        assertTrue(events().isEmpty())
+        assertTrue(system.getLocationRequests("gps").single().durationMillis in 1..10_000L)
+        assertTrue(system.getLocationRequests("network").single().intervalMillis in 7_900L..8_100L)
+        fix(45.00144, seconds = 1)
+        assertTrue(events().isEmpty())
+        assertEquals(1, system.getLocationRequests("gps").size)
+        fix(45.00054, seconds = 5)
+        assertEquals(listOf(1), events().map { it.geofenceTransition })
+        assertTrue(system.getLocationRequests("gps").isEmpty())
+        assertEquals(10_000L, system.getLocationRequests("network").single().intervalMillis)
+        fix(44.99838, seconds = 10)
+        assertEquals(listOf(1, 2), events().map { it.geofenceTransition })
+    }
+
+    @Test fun removingFenceDuringApproachStopsBothRequests() {
+        val system = shadowOf(app.getSystemService(SystemLocationManager::class.java))
+        startDriveThrough()
+        assertEquals(1, system.getLocationRequests("gps").size)
+        success { client.removeGeofencesWithCallback(RemoveGeofencingRequest.byPendingIntent(receiver), it) }
+        assertTrue(system.getLocationRequests("gps").isEmpty())
+        assertTrue(system.getLocationRequests("network").isEmpty())
+        fix(45.0)
+        assertTrue(events().isEmpty())
+    }
+
     @Test fun ambiguousBoundaryRequestsOneShortProbeThenReturnsToBalanced() {
         val system = shadowOf(app.getSystemService(SystemLocationManager::class.java))
         val request = GeofencingRequest.Builder().setInitialTrigger(1)

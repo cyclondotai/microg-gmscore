@@ -416,7 +416,10 @@ class LocationManager(private val context: Context, override val lifecycle: Life
         val requestedGpsInterval = rawGpsDemandInterval()
         val requestedNetworkInterval = when {
             requestManager.priority < PRIORITY_PASSIVE && requestManager.granularity == GRANULARITY_COARSE -> max(requestManager.intervalMillis, MAX_COARSE_UPDATE_INTERVAL)
-            requestManager.priority < PRIORITY_PASSIVE && requestManager.granularity == GRANULARITY_FINE -> max(requestManager.intervalMillis, MAX_FINE_UPDATE_INTERVAL)
+            requestManager.priority < PRIORITY_PASSIVE && requestManager.granularity == GRANULARITY_FINE ->
+                // Only a temporary approach sampler can lower the network floor. A concurrent
+                // high-frequency GPS request must not set the scan cadence.
+                min(max(requestManager.intervalMillis, MAX_FINE_UPDATE_INTERVAL), requestManager.geofenceIntervalMillis)
             deviceOrientationManager.isActive -> DEVICE_ORIENTATION_INTERVAL
             else -> Long.MAX_VALUE
         }

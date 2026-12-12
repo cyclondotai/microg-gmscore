@@ -12,11 +12,24 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** Keep the balanced subscription in place. A failed probe must never cancel monitoring. */
-internal suspend fun LocationManager.confirmGeofenceLocation(owner: ClientIdentity, durationMs: Long, highAccuracy: Boolean = true): Location? {
+internal suspend fun LocationManager.confirmGeofenceLocation(
+    owner: ClientIdentity,
+    durationMs: Long,
+    highAccuracy: Boolean = true,
+    targetElapsedMs: Long? = null,
+): Location? {
     val binder = Binder()
     val fix = CompletableDeferred<Location?>()
     val callback = object : ILocationCallback.Stub() {
-        override fun onLocationResult(result: LocationResult?) { fix.complete(result?.lastLocation) }
+        override fun onLocationResult(result: LocationResult?) {
+            val location = result?.lastLocation
+            // An early fused fix can still be outside. Keep acquisition alive through the
+            // projected entry, while the balanced subscription continues receiving fixes.
+            if (targetElapsedMs != null) {
+                if (location == null || location.elapsedRealtimeNanos / 1_000_000L < targetElapsedMs) return
+            }
+            fix.complete(location)
+        }
         override fun onLocationAvailability(availability: LocationAvailability?) = Unit
         override fun cancel() { fix.complete(null) }
     }
@@ -25,7 +38,7 @@ internal suspend fun LocationManager.confirmGeofenceLocation(owner: ClientIdenti
         .setGranularity(Granularity.GRANULARITY_FINE)
         .setMaxUpdateAgeMillis(0)
         .setDurationMillis(durationMs)
-        .setMaxUpdates(1)
+        .setMaxUpdates(if (targetElapsedMs == null) 1 else Int.MAX_VALUE)
         .build()
     return try {
         withTimeoutOrNull(durationMs) {

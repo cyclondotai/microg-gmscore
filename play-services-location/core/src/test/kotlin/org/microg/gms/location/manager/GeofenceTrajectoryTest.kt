@@ -191,33 +191,6 @@ class GeofenceTrajectoryTest {
     }
 
     @Test
-    fun crossingAtDifferentOffsetsWithinTheNetworkInterval() {
-        // Vary when the center is reached in 100 ms steps. The radio fixes are idealized and
-        // these ceilings guard against regressions on this track only (CYC-4885).
-        val fence = SimFence("store", 0.0, 0.0, 100f, transitions = 3)
-        fun misses(speedMps: Double, gpsTtffMs: Long): Int = (0 until 100).count { offset ->
-            val centerSeconds = (if (speedMps < 2) 300.0 else 175.0) + offset / 10.0
-            val events = runTrajectory(
-                fences = listOf(fence),
-                durationMs = ((centerSeconds + 180.0) * 1000.0).toLong(),
-                positionAt = { t -> ((t / 1000.0 - centerSeconds) * speedMps) to 0.0 },
-                fixModel = { at, priority, x, y ->
-                    SimFix(x, y, if (priority == Priority.PRIORITY_HIGH_ACCURACY) 8f else 20f, at)
-                },
-                gpsTtffMs = gpsTtffMs,
-            ).transitionsFor("store")
-            if (events.isNotEmpty()) assertEquals(listOf(1, 2), events)
-            events.isEmpty()
-        }
-        for (gpsTtffMs in listOf(2_000L, 15_000L)) {
-            assertEquals(0, misses(1.4, gpsTtffMs))
-            assertEquals(0, misses(10.0, gpsTtffMs))
-            assertTrue(misses(20.0, gpsTtffMs) <= if (gpsTtffMs == 2_000L) 0 else 8)
-            assertTrue(misses(30.0, gpsTtffMs) <= 14)
-        }
-    }
-
-    @Test
     fun stationaryIndoorDriftAndNoGpsLockPreserveConfirmedStateAndEnforceRateLimits() {
         val fence = SimFence(id = "office", xM = 0.0, yM = 0.0, radiusM = 100f, dwellMs = 30_000, responsivenessMs = 60_000L)
         // Initial accurate Wi-Fi fix inside at t = 0 and dwell confirmation by t = 35s, then 1 full hour

@@ -81,6 +81,7 @@ internal interface GeofenceEnvironment {
 
 internal enum class GeofenceProbeReason {
     AMBIGUOUS,
+    APPROACH,
     DWELL_CONFIRMATION,
     RECOVERY,
 }
@@ -88,6 +89,7 @@ internal enum class GeofenceProbeReason {
 internal data class GeofenceProbeRequest(
     val ownerPackage: String,
     val reason: GeofenceProbeReason,
+    val targetElapsedMs: Long? = null,
 )
 
 internal data class GeofenceSamplerRequest(
@@ -218,6 +220,7 @@ internal class GeofenceLifecycleEngine<P, L, F>(
     private data class OwnerRuntime<L>(
         var lastProbeMs: Long? = null,
         var lastFix: GeofenceFix<L>? = null,
+        var motion: GeofenceMotion? = null,
         var lastAcceptedFixElapsedMs: Long = Long.MIN_VALUE,
         var minFixElapsedMs: Long = Long.MIN_VALUE,
         var lastPlan: GeofenceSamplingPlan? = null,
@@ -492,6 +495,7 @@ internal class GeofenceLifecycleEngine<P, L, F>(
         val savedByKey = LinkedHashMap<Pair<String, String>, GeofenceRecord<P, F>>()
 
         var needsProbe = false
+        var approachTarget: Long? = null
         val orderedFixes = fixes.sortedBy { it.elapsedMs }
         for (fix in orderedFixes) {
             if (!isValidAndFreshFix(fix, nowMs)) continue
@@ -499,6 +503,8 @@ internal class GeofenceLifecycleEngine<P, L, F>(
             if (fix.elapsedMs < rt.minFixElapsedMs) continue
 
             needsProbe = false
+            approachTarget = null
+            rt.motion = GeofenceMotion.between(rt.lastFix, fix)
             rt.lastAcceptedFixElapsedMs = fix.elapsedMs
             rt.lastFix = fix
             rt.locationAvailable = true
@@ -517,6 +523,11 @@ internal class GeofenceLifecycleEngine<P, L, F>(
                 }
                 val distance = distanceMeters(fix.latitude, fix.longitude, entry.spec.latitude, entry.spec.longitude)
                 needsProbe = needsProbe || geofenceNeedsConfirmation(distance, fix.accuracy, entry.spec.radius, entry.state)
+                if (entry.state.inside != true) {
+                    rt.motion?.approach(fix, entry.spec, nowMs)?.probeTargetMs?.let {
+                        approachTarget = minOf(approachTarget ?: Long.MAX_VALUE, it)
+                    }
+                }
                 val step = geofenceStep(
                     entry.state,
                     distance,
@@ -542,9 +553,14 @@ internal class GeofenceLifecycleEngine<P, L, F>(
         }
 
         // Only the newest accepted fix can start a probe. Older fixes still contribute transitions.
-        val probes = if (needsProbe && geofenceCanProbe(nowMs, rt.lastProbeMs)) {
+        val probe = when {
+            needsProbe -> GeofenceProbeRequest(ownerPackage, GeofenceProbeReason.AMBIGUOUS)
+            approachTarget != null -> GeofenceProbeRequest(ownerPackage, GeofenceProbeReason.APPROACH, approachTarget)
+            else -> null
+        }
+        val probes = if (probe != null && geofenceCanProbe(nowMs, rt.lastProbeMs)) {
             rt.lastProbeMs = nowMs
-            listOf(GeofenceProbeRequest(ownerPackage, GeofenceProbeReason.AMBIGUOUS))
+            listOf(probe)
         } else emptyList()
 
         // Clear dwell probe backoff once all overdue dwells for this owner have resolved.
@@ -589,6 +605,7 @@ internal class GeofenceLifecycleEngine<P, L, F>(
 
         val rt = runtimes.getOrPut(ownerPackage) { OwnerRuntime() }
         rt.lastPlan = null
+        rt.lastFix = null
         if (!env.ownAvailable || access == GeofenceOwnerAccess.BLOCKED) {
             // Unavailability or temporary AppOps denial will be handled by buildOutcome without destroying entries.
             return buildOutcome(nowMs, env, removedKeys = removed, allowImmediateRecovery = false)
@@ -845,12 +862,16 @@ internal class GeofenceLifecycleEngine<P, L, F>(
             ageMs in 0L..maxLocationAgeMs && it.hasAccuracy && it.accuracy.isFinite() && it.accuracy >= 0f
         }
         if (fix == null) {
-            return geofenceSamplingPlan(responsiveness, null, null, prevPlan?.priority)
+            return geofenceSamplingPlan(responsiveness, null, null, prevPlan?.priority).let {
+                it.copy(intervalMs = maxOf(it.intervalMs, LocationManager.MAX_FINE_UPDATE_INTERVAL))
+            }
         }
         val interval = ownerEntries.minOf { entry ->
             val distance = distanceMeters(fix.latitude, fix.longitude, entry.spec.latitude, entry.spec.longitude)
-            geofenceIntervalForFix(entry.spec.notificationResponsiveness.toLong(), distance, fix.accuracy,
-                entry.spec.radius, entry.state, nowMs)
+            val normal = geofenceIntervalForFix(entry.spec.notificationResponsiveness.toLong(), distance,
+                fix.accuracy, entry.spec.radius, entry.state, nowMs).coerceAtLeast(LocationManager.MAX_FINE_UPDATE_INTERVAL)
+            val approach = if (entry.state.inside != true) rt.motion?.approach(fix, entry.spec, nowMs) else null
+            minOf(normal, approach?.intervalMs ?: Long.MAX_VALUE)
         }
         return GeofenceSamplingPlan(com.google.android.gms.location.Priority.PRIORITY_BALANCED_POWER_ACCURACY, interval)
     }
@@ -880,6 +901,10 @@ internal class GeofenceLifecycleEngine<P, L, F>(
             if (rt.blocked || rt.recoveryRetryAtMs != null) {
                 consider(rt.recoveryRetryAtMs)
                 continue
+            }
+            // Restore the normal radio floor even when the provider stops delivering fixes.
+            if ((rt.lastPlan?.intervalMs ?: Long.MAX_VALUE) < LocationManager.MAX_FINE_UPDATE_INTERVAL) {
+                rt.lastFix?.let { consider(safeAdd(it.elapsedMs, GEOFENCE_APPROACH_LIFETIME_MS)) }
             }
             var hasUnprobedOverdue = false
             for (entry in entries.values) {

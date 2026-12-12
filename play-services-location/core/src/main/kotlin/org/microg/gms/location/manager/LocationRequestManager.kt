@@ -52,8 +52,9 @@ class LocationRequestManager(private val context: Context, override val lifecycl
         private set
     var intervalMillis: Long = Long.MAX_VALUE
         private set
-    var hasGeofenceSampler: Boolean = false
+    var geofenceIntervalMillis: Long = Long.MAX_VALUE
         private set
+    val hasGeofenceSampler: Boolean get() = geofenceIntervalMillis != Long.MAX_VALUE
     var geofencesOnly: Boolean = false
         private set
     var hasFastBinderRequest: Boolean = false
@@ -240,7 +241,9 @@ class LocationRequestManager(private val context: Context, override val lifecycl
         val newGranularity = merged.maxOfOrNull { it.effectiveGranularity } ?: GRANULARITY_PERMISSION_LEVEL
         val newPriority = merged.minOfOrNull { it.effectivePriority } ?: PRIORITY_PASSIVE
         val newIntervalMillis = merged.minOfOrNull { it.intervalMillis } ?: Long.MAX_VALUE
-        val newHasGeofenceSampler = merged.any { it.isInternalSampler && !it.isOneShot }
+        val newGeofenceInterval = merged.asSequence().filter { it.isInternalSampler && !it.isOneShot }
+            .minOfOrNull { it.intervalMillis } ?: Long.MAX_VALUE
+        val newHasGeofenceSampler = newGeofenceInterval != Long.MAX_VALUE
         val newGeofencesOnly = newHasGeofenceSampler && merged.all { (it.isInternalSampler && !it.isOneShot) || it.effectivePriority == PRIORITY_PASSIVE }
         val newHasFastBinder = binderRequests.values.any {
             !it.isOneShot &&
@@ -283,7 +286,7 @@ class LocationRequestManager(private val context: Context, override val lifecycl
         val deadlineChanged = newNearestDeadline != nearestFiniteDeadlineMs
         nearestFiniteDeadlineMs = newNearestDeadline
         val changed = newPriority != priority || newGranularity != granularity || newIntervalMillis != intervalMillis ||
-            newHasGeofenceSampler != hasGeofenceSampler || newGeofencesOnly != geofencesOnly ||
+            newGeofenceInterval != geofenceIntervalMillis || newGeofencesOnly != geofencesOnly ||
             newHasFastBinder != hasFastBinderRequest || newHasNonOneShotFast != hasNonOneShotFastRequest ||
             newHasOneShot != hasOneShotRequest ||
             newOneShotDeadline != oneShotDeadlineElapsedMs || newOneShotMaxUpdateAge != oneShotMaxUpdateAgeMillis ||
@@ -293,7 +296,7 @@ class LocationRequestManager(private val context: Context, override val lifecycl
             priority = newPriority
             granularity = newGranularity
             intervalMillis = newIntervalMillis
-            hasGeofenceSampler = newHasGeofenceSampler
+            geofenceIntervalMillis = newGeofenceInterval
             geofencesOnly = newGeofencesOnly
             hasFastBinderRequest = newHasFastBinder
             hasNonOneShotFastRequest = newHasNonOneShotFast
