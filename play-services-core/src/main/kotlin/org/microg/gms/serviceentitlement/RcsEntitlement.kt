@@ -19,7 +19,7 @@ internal object RcsEntitlement {
     fun server(operator: String?, carrierUrl: String?): URI? {
         val url = carrierUrl?.trim()?.takeIf { it.isNotEmpty() } ?: when (operator) {
             // T-Mobile US also serves the Tello line whose Android entitlement URL is empty.
-            "310260" -> "https://ts43.eas3.msg.t-mobile.com/ts43"
+            "310240", "310260" -> "https://ts43.eas3.msg.t-mobile.com/ts43"
             else -> return null
         }
         return runCatching { URI(url) }.getOrNull()?.takeIf {

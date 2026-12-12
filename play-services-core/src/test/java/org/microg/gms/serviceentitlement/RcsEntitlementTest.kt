@@ -25,7 +25,10 @@ class RcsEntitlementTest {
 
     @Test fun carrierSelectionRequiresAConfiguredOrKnownHttpsService() {
         assertEquals(endpoint, RcsEntitlement.server("310260", endpoint.toString()))
-        assertEquals("ts43.eas3.msg.t-mobile.com", RcsEntitlement.server("310260", "")?.host)
+        // A Tello SIM can report home PLMN 310240 while camped on 310260.
+        val tMobile = URI("https://ts43.eas3.msg.t-mobile.com/ts43")
+        assertEquals(tMobile, RcsEntitlement.server("310240", null))
+        assertEquals(tMobile, RcsEntitlement.server("310260", ""))
         assertNull(RcsEntitlement.server("310260", "http://carrier.example.test"))
         assertNull(RcsEntitlement.server("310260", "https://user@carrier.example.test"))
         assertNull(RcsEntitlement.server("310260", "https://carrier.example.test/?extra=1"))
