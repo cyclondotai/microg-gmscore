@@ -1,3 +1,4 @@
+// Modified by Cyclon in 2026: Core geofence binding.
 /*
  * SPDX-FileCopyrightText: 2023 microG Project Team
  * SPDX-License-Identifier: Apache-2.0
@@ -54,7 +55,9 @@ class GoogleLocationManagerService : BaseService(TAG, GmsService.GOOGLE_LOCATION
         if (intent.action == ACTION_BIND_INTERNAL) {
             return internalIntentHandler.asBinder()
         }
-        return super.onBind(intent)
+        val broker = super.onBind(intent)
+        if (intent.action == CoreGeofences.ACTION) return CoreGeofences.endpoint(this, locationManager)
+        return broker
     }
 
     override fun handleServiceRequest(callback: IGmsCallbacks, request: GetServiceRequest, service: GmsService?) {

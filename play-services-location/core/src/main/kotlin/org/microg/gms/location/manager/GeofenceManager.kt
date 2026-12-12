@@ -334,6 +334,12 @@ internal class GeofenceManager(
         return status
     }
 
+    internal suspend fun contains(owner: ClientIdentity, id: String): Boolean {
+        start()
+        withTimeout(5_000) { ready.await() }
+        return lock.withLock { engine.getRecord(owner.packageName, id)?.owner?.uid == owner.uid }
+    }
+
     suspend fun remove(owner: ClientIdentity, request: RemoveGeofencingRequest?): Int {
         start()
         withTimeout(5_000) { ready.await() }
@@ -704,6 +710,10 @@ internal class GeofenceManager(
                             GeofencingEvent.EXTRA_GEOFENCE_LIST,
                             ArrayList(delivery.fences.map { SafeParcelableSerializer.serializeToBytes(it) }),
                         )
+                    // Core shares a single destination across fences and has no Play SDK parcel classes.
+                    if (delivery.destination.creatorPackage == CoreGeofences.PACKAGE) {
+                        event.putStringArrayListExtra(CoreGeofences.IDS, ArrayList(delivery.fences.mapNotNull { it.requestId }))
+                    }
                     val deliveryLease = wakeGate.acquire(SystemClock.elapsedRealtime(), GEOFENCE_DELIVERY_WAKE_TIMEOUT_MS)
                     val released = AtomicBoolean(false)
                     val timeoutRunnable = Runnable {

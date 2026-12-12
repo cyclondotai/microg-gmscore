@@ -285,21 +285,21 @@ class GeofenceTrajectoryTest {
     }
 
     @Test
-    fun initialInsideAndInitialOutsideFlagsPreserveExistingSemantics() {
-        // 1. Initial inside with initial = 0: silent until exit, then re-enter + dwell.
+    fun initialFlagsAndEarnedDwellFollowTheStockClient() {
+        // 1. Initial inside with initial = 0: no initial enter, but a long stay earns dwell.
         val silentInit = runTrajectory(
             fences = listOf(SimFence("f", 0.0, 0.0, 100f, transitions = 7, initial = 0, dwellMs = 30_000, responsivenessMs = 10_000L)),
             durationMs = 150_000L,
             positionAt = { t ->
                 when {
-                    t < 50_000L -> 0.0 to 0.0       // stays inside 50s (> 30s dwell) -> must NOT emit ENTER or DWELL
+                    t < 50_000L -> 0.0 to 0.0       // stays inside 50s (> 30s dwell) -> emits DWELL only
                     t < 75_000L -> 250.0 to 0.0     // exits -> emits EXIT
                     else -> 0.0 to 0.0              // re-enters and stays > 30s -> emits ENTER then DWELL
                 }
             },
             fixModel = { nowMs, _, tx, ty -> SimFix(tx, ty, accuracyM = 15f, elapsedMs = nowMs) },
         )
-        assertEquals(listOf(2, 1, 4), silentInit.transitionsFor("f"))
+        assertEquals(listOf(4, 2, 1, 4), silentInit.transitionsFor("f"))
         assertEquals(0L, silentInit.totalHighAccuracyMs)
 
         // 2. Initial outside with INITIAL_TRIGGER_EXIT (2): emits EXIT immediately, then ENTER on arrival.

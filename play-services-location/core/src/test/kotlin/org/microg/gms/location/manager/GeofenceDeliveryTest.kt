@@ -115,6 +115,39 @@ class GeofenceDeliveryTest : LifecycleOwner {
 
     private fun events() = shadowOf(app).broadcastIntents.filter { it.action == action }.map { GeofencingEvent.fromIntent(it)!! }
 
+    @Test fun coreRouteSharesOneDestinationAndRemovesOnlyTheSelectedId() {
+        val (_, destination) = installSecondClient(CoreGeofences.PACKAGE)
+        val owner = ClientIdentity(CoreGeofences.PACKAGE).apply { uid = Binder.getCallingUid() }
+        fun request(method: String, id: String, expected: Int = 0) {
+            val args = android.os.Bundle().apply {
+                putString("id", id)
+                putString("method", method)
+                putParcelable("destination", destination)
+                putDouble("lat", 45.0)
+                putDouble("lon", 10.0)
+                putFloat("radiusM", 100f)
+            }
+            var result: Int? = null
+            lifecycleScope.launch { result = CoreGeofences.request(manager.geofenceManager, owner, args) }
+            idleMainLooper()
+            assertEquals(expected, result)
+        }
+        val ids = (1..6).map { "g-00000000000$it" }
+        ids.forEach { request("add", it) }
+        request("has", ids.first())
+        fix(45.01)
+        assertEquals(2, events().single().geofenceTransition)
+        val broadcast = shadowOf(app).broadcastIntents.single { it.action == action }
+        assertEquals(ids.toSet(), broadcast.getStringArrayListExtra("ai.cyclon.core.geofence.ids")?.toSet())
+        assertEquals(2, broadcast.getIntExtra("com.google.android.location.intent.extra.transition", 0))
+        assertEquals(ids.toSet(), events().single().triggeringGeofences!!.map { it.requestId }.toSet())
+        request("remove", ids.first())
+        request("has", ids.first(), 13)
+        fix(45.0)
+        assertEquals(1, events().last().geofenceTransition)
+        assertEquals(ids.drop(1).toSet(), events().last().triggeringGeofences!!.map { it.requestId }.toSet())
+    }
+
     @Test fun modernCallbacksRouteGroupedEventsWithoutRepeatingArrivalOnRefresh() {
         val stub = IGoogleLocationManagerService.Stub::class.java
         for ((name, code) in mapOf("addGeofencesWithCallback" to 97, "removeGeofencesWithCallback" to 98)) {
@@ -165,7 +198,7 @@ class GeofenceDeliveryTest : LifecycleOwner {
     }
 
     private val second = "org.example.second"
-    private fun installSecondClient(): Pair<LocationManagerInstance, PendingIntent> {
+    private fun installSecondClient(second: String = this.second): Pair<LocationManagerInstance, PendingIntent> {
         val info = app.packageManager.getPackageInfo(app.packageName, PackageManager.GET_PERMISSIONS)
         shadowOf(app.packageManager).installPackage(PackageInfo().apply {
             packageName = second
