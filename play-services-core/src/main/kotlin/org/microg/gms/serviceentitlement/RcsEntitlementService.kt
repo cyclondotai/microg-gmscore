@@ -87,8 +87,12 @@ class RcsEntitlementService : Service() {
         val subscriptions = getSystemService(SubscriptionManager::class.java)!!
         val connectivity = getSystemService(ConnectivityManager::class.java)!!
         fun current(): Boolean {
-            if (!bound || !allowed(uid) || sub != SubscriptionManager.getDefaultSmsSubscriptionId() ||
-                !subscriptions.isActiveSubscriptionId(sub)) return false
+            if (!bound || !allowed(uid) || sub != SubscriptionManager.getDefaultSmsSubscriptionId()) return false
+            try {
+                if (subscriptions.getActiveSubscriptionInfo(sub) == null) return false
+            } catch (_: SecurityException) {
+                return false
+            }
             val caps = connectivity.getNetworkCapabilities(network) ?: return false
             return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
                     (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
@@ -97,7 +101,11 @@ class RcsEntitlementService : Service() {
 
         if (!current()) return reply.result(INVALID_SUBSCRIPTION_ID)
         val phone = getSystemService(TelephonyManager::class.java)!!.createForSubscriptionId(sub)
-        val config = getSystemService(CarrierConfigManager::class.java)!!.getConfigForSubId(sub)
+        val config = try {
+            getSystemService(CarrierConfigManager::class.java)!!.getConfigForSubId(sub)
+        } catch (_: SecurityException) {
+            return reply.result(SERVICE_NOT_AVAILABLE)
+        }
         if (!CarrierConfigManager.isConfigForIdentifiedCarrier(config)) return reply.result(INVALID_ES_URL)
         val url = config?.getString(CarrierConfigManager.ImsServiceEntitlement.KEY_ENTITLEMENT_SERVER_URL_STRING)
         val server = RcsEntitlement.server(phone.simOperator, url) ?: return reply.result(INVALID_ES_URL)
