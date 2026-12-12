@@ -128,6 +128,63 @@ class DroidGuardHandleLifetimeTest {
     }
 
     @Test
+    fun olderClientRepeatingTheFlowAfterAnEmptyReplyKeepsTheRequestedRuntime() {
+        val first = runtime("requested")
+        runtime("unexpected-replacement")
+        val request = request("com.example.old")
+        assertEmpty(service.initWithRequest("same-flow", request))
+        // An old client decodes the empty reply as missing and immediately sends a legacy init.
+        service.init("same-flow")
+        assertSame(request, factory.calls.single().request)
+        assertSnapshot("requested")
+        assertEquals(0, first.closes.get())
+        service.close()
+        assertEquals(1, first.closes.get())
+    }
+
+    @Test
+    fun onlyOneLegacyFallbackCanBeRedundant() {
+        val first = runtime("requested")
+        val second = runtime("explicit")
+        assertEmpty(service.initWithRequest("same-flow", request("com.example.old")))
+        // The first snapshot may race ahead of the one-way fallback.
+        assertSnapshot("requested")
+        service.init("same-flow")
+        assertSnapshot("requested")
+        service.init("same-flow")
+        assertSnapshot("explicit")
+        assertEquals(2, factory.calls.size)
+        assertNull(factory.calls.last().request)
+        assertEquals(1, first.closes.get())
+        service.close()
+        assertEquals(1, second.closes.get())
+    }
+
+    @Test
+    fun closeClearsPendingLegacyFallback() {
+        val first = runtime("requested")
+        runtime("reopened")
+        assertEmpty(service.initWithRequest("same-flow", request("com.example.old")))
+        service.close()
+        service.init("same-flow")
+        assertSnapshot("reopened")
+        assertEquals(1, first.closes.get())
+        assertNull(factory.calls.last().request)
+    }
+
+    @Test
+    fun failedRequestedInitAllowsSameFlowLegacyRetry() {
+        val failed = Runtime("failed", events, initialize = { false }).also { factory.enqueue(it) }
+        runtime("retry")
+        assertEmpty(service.initWithRequest("recaptcha-frame", request("com.example.old")))
+        assertFailed()
+        service.init("recaptcha-frame")
+        assertSnapshot("retry")
+        assertEquals(1, failed.closes.get())
+        assertNull(factory.calls.last().request)
+    }
+
+    @Test
     fun modernThenLegacyReplacesTheRuntimeWithTheLatestFlowAndNullRequest() {
         val first = runtime("modern")
         val second = runtime("legacy")

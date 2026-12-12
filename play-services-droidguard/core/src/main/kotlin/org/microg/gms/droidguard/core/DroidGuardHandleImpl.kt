@@ -29,6 +29,9 @@ class DroidGuardHandleImpl(private val context: Context, private val packageName
     private var flow: String? = null
     private var handleProxy: HandleProxy? = null
     private var handleInitError: Throwable? = null
+    // Older Companion clients decode an empty success reply as absent and repeat init without its request.
+    // The one-way repeat can arrive after the first snapshot. Only another init or close consumes this flag.
+    private var expectLegacyFallback = false
 
     /** Whether the latest init left a usable runtime; init errors are otherwise only visible as ERROR snapshots. */
     @Volatile
@@ -36,12 +39,19 @@ class DroidGuardHandleImpl(private val context: Context, private val packageName
 
     override fun init(flow: String?) {
         Log.d(TAG, "init($flow)")
-        initWithRequest(flow, null)
+        synchronized(runtimeLock) {
+            if (expectLegacyFallback && this.flow == flow) {
+                expectLegacyFallback = false
+                return
+            }
+            initWithRequest(flow, null)
+        }
     }
 
     @SuppressLint("SetWorldReadable")
     override fun initWithRequest(flow: String?, request: DroidGuardResultsRequest?): DroidGuardInitReply = synchronized(runtimeLock) {
         Log.d(TAG, "initWithRequest($flow)")
+        expectLegacyFallback = false
         initialized = false
         handleInitError = null
         this.flow = flow
@@ -82,6 +92,7 @@ class DroidGuardHandleImpl(private val context: Context, private val packageName
             }
             this.handleProxy = handleProxy
             handleProxy = null // Ownership transfers only after the entire initialization succeeds.
+            expectLegacyFallback = request != null && `object` == null
             initialized = true
             reply
         } catch (e: Exception) {
@@ -120,6 +131,7 @@ class DroidGuardHandleImpl(private val context: Context, private val packageName
         Log.d(TAG, "close()")
         condition.block()
         synchronized(runtimeLock) {
+            expectLegacyFallback = false
             initialized = false
             val handleProxy = this.handleProxy
             this.handleProxy = null
