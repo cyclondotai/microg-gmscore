@@ -1,0 +1,995 @@
+/* SPDX-FileCopyrightText: 2026 Cyclon
+ * SPDX-License-Identifier: Apache-2.0 */
+package org.microg.gms.location.manager
+
+import com.google.android.gms.location.Geofence
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+internal const val GEOFENCE_MAX_FIX_AGE_MS = 120_000L
+internal const val GEOFENCE_PASSIVE_MIN_UPDATE_INTERVAL_MS = 5_000L
+internal const val GEOFENCE_DELIVERY_WAKE_TIMEOUT_MS = 10_000L
+internal const val GEOFENCE_MAX_WAKE_TIMEOUT_MS = 30_000L
+
+private const val GEOFENCE_MAX_PER_OWNER = 100
+private const val GEOFENCE_MAX_TOTAL = 500
+private const val GEOFENCE_MAX_DESTINATIONS_PER_OWNER = 5
+private const val GEOFENCE_DEFAULT_RESPONSIVENESS_MS = 60_000L
+private const val GEOFENCE_MIN_SAMPLING_LOCATION_AGE_MS = 300_000L
+
+private val TRANSIENT_CANCEL_BACKOFF_MS = longArrayOf(5_000L, 15_000L, 60_000L, 300_000L)
+private val BLOCKED_RECOVERY_BACKOFF_MS = longArrayOf(15_000L, 60_000L, 300_000L, 900_000L)
+private val DWELL_PROBE_BACKOFF_MS = longArrayOf(15_000L, 30_000L, 60_000L, 120_000L)
+
+internal data class GeofenceOwner(
+    val packageName: String,
+    val uid: Int,
+)
+
+internal data class GeofenceSpec(
+    val requestId: String,
+    val latitude: Double,
+    val longitude: Double,
+    val radius: Float,
+    val expirationTime: Long,
+    val transitionTypes: Int,
+    val notificationResponsiveness: Int,
+    val loiteringDelay: Int,
+    val regionType: Int = 1,
+)
+
+internal data class GeofenceFix<L>(
+    val latitude: Double,
+    val longitude: Double,
+    val accuracy: Float,
+    val hasAccuracy: Boolean,
+    val elapsedMs: Long,
+    val raw: L,
+)
+
+internal data class GeofenceRecord<P, F>(
+    val owner: GeofenceOwner,
+    val destination: P,
+    val spec: GeofenceSpec,
+    val initialTrigger: Int,
+    val payload: F,
+    val state: GeofenceState = GeofenceState(),
+) {
+    val key: Pair<String, String>
+        get() = owner.packageName to spec.requestId
+}
+
+internal data class GeofenceDelivery<P, L, F>(
+    val destination: P,
+    val transitionType: Int,
+    val triggeringLocation: L,
+    val fences: List<F>,
+)
+
+internal enum class GeofenceOwnerAccess {
+    ALLOWED,
+    BLOCKED,
+    REMOVED,
+}
+
+internal interface GeofenceEnvironment {
+    val ownAvailable: Boolean
+    fun ownerAccess(owner: GeofenceOwner): GeofenceOwnerAccess
+}
+
+internal enum class GeofenceProbeReason {
+    AMBIGUOUS,
+    DWELL_CONFIRMATION,
+    RECOVERY,
+}
+
+internal data class GeofenceProbeRequest(
+    val ownerPackage: String,
+    val reason: GeofenceProbeReason,
+)
+
+internal data class GeofenceSamplerRequest(
+    val ownerPackage: String,
+    val plan: GeofenceSamplingPlan,
+    val minUpdateIntervalMs: Long,
+)
+
+internal data class GeofenceStepOutcome<P, L, F>(
+    val deliveries: List<GeofenceDelivery<P, L, F>> = emptyList(),
+    val saved: List<GeofenceRecord<P, F>> = emptyList(),
+    val removedKeys: List<Pair<String, String>> = emptyList(),
+    val probeRequests: List<GeofenceProbeRequest> = emptyList(),
+    val desiredSamplers: Map<String, GeofenceSamplerRequest> = emptyMap(),
+    val nextDeadlineElapsedMs: Long? = null,
+    val hasEntries: Boolean = false,
+)
+
+internal enum class GeofenceAddError {
+    INSUFFICIENT_LOCATION_PERMISSION,
+    NOT_AVAILABLE,
+    TOO_MANY_GEOFENCES,
+    TOO_MANY_PENDING_INTENTS,
+    DEVELOPER_ERROR,
+}
+
+internal sealed class GeofenceAddResult<P, L, F> {
+    data class Rejected<P, L, F>(
+        val error: GeofenceAddError,
+        val outcome: GeofenceStepOutcome<P, L, F>? = null,
+    ) : GeofenceAddResult<P, L, F>()
+
+    data class Accepted<P, L, F>(
+        val outcome: GeofenceStepOutcome<P, L, F>,
+        val previousEntries: Map<String, GeofenceRecord<P, F>?>,
+    ) : GeofenceAddResult<P, L, F>()
+}
+
+internal interface WakeLockAdapter {
+    fun acquire(timeoutMs: Long)
+    fun release()
+}
+
+/**
+ * Coordinates overlapping bounded CPU wake leases across deadline wakes, location evaluation,
+ * and asynchronous PendingIntent delivery completion, with idempotent release and hard ceiling.
+ */
+internal class WakeLeaseGate(
+    private val wakeLock: WakeLockAdapter,
+    private val defaultTimeoutMs: Long = GEOFENCE_DELIVERY_WAKE_TIMEOUT_MS,
+) {
+    private val lock = Any()
+    private var nextId = 1L
+    private val activeLeases = mutableMapOf<Long, Long>()
+    private var held = false
+
+    fun acquire(nowMs: Long, timeoutMs: Long = defaultTimeoutMs): Long {
+        val boundMs = timeoutMs.coerceIn(1_000L, GEOFENCE_MAX_WAKE_TIMEOUT_MS)
+        synchronized(lock) {
+            pruneExpiredLocked(nowMs)
+            val id = nextId++
+            val expiry = safeAdd(nowMs, boundMs)
+            activeLeases[id] = expiry
+            val maxExpiry = activeLeases.values.maxOrNull() ?: expiry
+            val osTimeoutMs = (maxExpiry - nowMs).coerceIn(1_000L, GEOFENCE_MAX_WAKE_TIMEOUT_MS)
+            wakeLock.acquire(osTimeoutMs)
+            held = true
+            return id
+        }
+    }
+
+    fun release(leaseId: Long, nowMs: Long) {
+        synchronized(lock) {
+            activeLeases.remove(leaseId)
+            pruneExpiredLocked(nowMs)
+            if (held && activeLeases.isEmpty()) {
+                held = false
+                wakeLock.release()
+            }
+        }
+    }
+
+    fun pruneExpired(nowMs: Long) {
+        synchronized(lock) {
+            pruneExpiredLocked(nowMs)
+            if (held && activeLeases.isEmpty()) {
+                held = false
+                wakeLock.release()
+            }
+        }
+    }
+
+    fun releaseAll() {
+        synchronized(lock) {
+            activeLeases.clear()
+            if (held) {
+                held = false
+                wakeLock.release()
+            }
+        }
+    }
+
+    fun activeCount(): Int = synchronized(lock) { activeLeases.size }
+
+    fun isHeld(): Boolean = synchronized(lock) { held }
+
+    private fun pruneExpiredLocked(nowMs: Long) {
+        val iterator = activeLeases.entries.iterator()
+        while (iterator.hasNext()) {
+            if (iterator.next().value <= nowMs) {
+                iterator.remove()
+            }
+        }
+    }
+}
+
+/**
+ * Pure monotonic-clock geofence lifecycle engine shared by [GeofenceManager] and host unit tests.
+ *
+ * Manages registration preservation on unchanged replacement, transient unavailability and
+ * temporary AppOps suspension/recovery without destroying registrations, chronological batch evaluation,
+ * fresh post-deadline positive dwell confirmation, passive update floor, and earliest wakeup
+ * deadline computation without periodic idle polling.
+ */
+internal class GeofenceLifecycleEngine<P, L, F>(
+    private val distanceMeters: (Double, Double, Double, Double) -> Float = ::haversineDistanceMeters,
+) {
+    private data class OwnerRuntime<L>(
+        var lastProbeMs: Long? = null,
+        var lastFix: GeofenceFix<L>? = null,
+        var lastAcceptedFixElapsedMs: Long = Long.MIN_VALUE,
+        var minFixElapsedMs: Long = Long.MIN_VALUE,
+        var lastPlan: GeofenceSamplingPlan? = null,
+        var blocked: Boolean = false,
+        var locationAvailable: Boolean = true,
+        var recoveryAttempts: Int = 0,
+        var recoveryRetryAtMs: Long? = null,
+        var dwellProbeAttempts: Int = 0,
+        var lastDwellProbeAtMs: Long = Long.MIN_VALUE,
+        var nextDwellProbeAtMs: Long? = null,
+    )
+
+    private val entries = LinkedHashMap<Pair<String, String>, GeofenceRecord<P, F>>()
+    private val runtimes = mutableMapOf<String, OwnerRuntime<L>>()
+    private var globalBlocked: Boolean = false
+    private var globalRecoveryAttempts: Int = 0
+    private var globalRecoveryRetryAtMs: Long? = null
+
+    fun hasEntries(): Boolean = entries.isNotEmpty()
+
+    fun hasOwner(ownerPackage: String): Boolean = entries.values.any { it.owner.packageName == ownerPackage }
+
+    fun getRecord(ownerPackage: String, requestId: String): GeofenceRecord<P, F>? = entries[ownerPackage to requestId]
+
+    fun allRecords(): List<GeofenceRecord<P, F>> = entries.values.toList()
+
+    fun restoreEntry(record: GeofenceRecord<P, F>, nowMs: Long, env: GeofenceEnvironment): Boolean {
+        if (isExpired(record.spec, nowMs)) return false
+        if (env.ownerAccess(record.owner) == GeofenceOwnerAccess.REMOVED) return false
+        if (record.key !in entries) entries[record.key] = record
+        runtimes.getOrPut(record.owner.packageName) { OwnerRuntime() }
+        return true
+    }
+
+    fun add(
+        owner: GeofenceOwner,
+        destination: P,
+        fences: List<Pair<GeofenceSpec, F>>,
+        initialTrigger: Int,
+        nowMs: Long,
+        env: GeofenceEnvironment,
+    ): GeofenceAddResult<P, L, F> {
+        val access = env.ownerAccess(owner)
+        if (access != GeofenceOwnerAccess.ALLOWED) {
+            return GeofenceAddResult.Rejected(GeofenceAddError.INSUFFICIENT_LOCATION_PERMISSION)
+        }
+        if (!env.ownAvailable) {
+            return GeofenceAddResult.Rejected(GeofenceAddError.NOT_AVAILABLE)
+        }
+        if (fences.size > GEOFENCE_MAX_PER_OWNER) {
+            return GeofenceAddResult.Rejected(GeofenceAddError.TOO_MANY_GEOFENCES)
+        }
+        if (fences.isEmpty() || fences.any { !isValidSpec(it.first) }) {
+            return GeofenceAddResult.Rejected(GeofenceAddError.DEVELOPER_ERROR)
+        }
+
+        val removedKeys = mutableListOf<Pair<String, String>>()
+        pruneExpired(nowMs, removedKeys)
+
+        val ownerEntries = entries.values.filter { it.owner.packageName == owner.packageName }
+        val replacementIds = fences.map { it.first.requestId }.toSet()
+        val keptOwnerEntries = ownerEntries.filter { it.spec.requestId !in replacementIds }
+        val newOwnerCount = keptOwnerEntries.size + replacementIds.size
+        val newTotalCount = entries.size - (ownerEntries.size - keptOwnerEntries.size) + replacementIds.size
+        if (newOwnerCount > GEOFENCE_MAX_PER_OWNER || newTotalCount > GEOFENCE_MAX_TOTAL) {
+            val cleanup = if (removedKeys.isNotEmpty()) {
+                buildOutcome(nowMs, env, removedKeys = removedKeys, allowImmediateRecovery = false)
+            } else {
+                null
+            }
+            return GeofenceAddResult.Rejected(GeofenceAddError.TOO_MANY_GEOFENCES, cleanup)
+        }
+        val destinationsCount = (keptOwnerEntries.map { it.destination } + destination).toSet().size
+        if (destinationsCount > GEOFENCE_MAX_DESTINATIONS_PER_OWNER) {
+            val cleanup = if (removedKeys.isNotEmpty()) {
+                buildOutcome(nowMs, env, removedKeys = removedKeys, allowImmediateRecovery = false)
+            } else {
+                null
+            }
+            return GeofenceAddResult.Rejected(GeofenceAddError.TOO_MANY_PENDING_INTENTS, cleanup)
+        }
+
+        val before = replacementIds.associateWith { entries[owner.packageName to it] }
+        val savedByKey = LinkedHashMap<Pair<String, String>, GeofenceRecord<P, F>>()
+        var anyChangedReplacement = false
+        for ((spec, payload) in fences) {
+            val key = owner.packageName to spec.requestId
+            val previous = before[spec.requestId]
+            val preserve = shouldPreserveState(previous, owner, destination, spec, nowMs)
+            if (previous != null && !preserve) {
+                anyChangedReplacement = true
+            }
+            val nextState = if (preserve) previous!!.state else GeofenceState()
+            val record = GeofenceRecord(owner, destination, spec, initialTrigger, payload, nextState)
+            entries[key] = record
+            savedByKey[key] = record
+        }
+
+        val rt = runtimes.getOrPut(owner.packageName) { OwnerRuntime() }
+        if (rt.blocked) {
+            rt.minFixElapsedMs = maxOf(rt.minFixElapsedMs, nowMs)
+        }
+        rt.blocked = false
+        rt.recoveryAttempts = 0
+        rt.recoveryRetryAtMs = null
+        if (anyChangedReplacement) {
+            rt.dwellProbeAttempts = 0
+            rt.nextDwellProbeAtMs = null
+        }
+
+        val outcome = buildOutcome(
+            nowMs = nowMs,
+            env = env,
+            saved = savedByKey.values.toList(),
+            removedKeys = removedKeys,
+            allowImmediateRecovery = true,
+        )
+        return GeofenceAddResult.Accepted(outcome, before)
+    }
+
+    fun rollbackAdd(
+        ownerPackage: String,
+        previousEntries: Map<String, GeofenceRecord<P, F>?>,
+        nowMs: Long,
+        env: GeofenceEnvironment,
+    ): GeofenceStepOutcome<P, L, F> {
+        val saved = mutableListOf<GeofenceRecord<P, F>>()
+        val removed = mutableListOf<Pair<String, String>>()
+        for ((id, previous) in previousEntries) {
+            val key = ownerPackage to id
+            entries.remove(key)
+            if (previous != null && !isExpired(previous.spec, nowMs)) {
+                entries[key] = previous
+                saved += previous
+            } else {
+                removed += key
+            }
+        }
+        cleanupEmptyRuntimes()
+        return buildOutcome(
+            nowMs = nowMs,
+            env = env,
+            saved = saved,
+            removedKeys = removed,
+            allowImmediateRecovery = false,
+        )
+    }
+
+    fun remove(
+        owner: GeofenceOwner,
+        requestIds: Set<String>,
+        destination: P?,
+        nowMs: Long,
+        env: GeofenceEnvironment,
+    ): GeofenceStepOutcome<P, L, F> {
+        val removed = mutableListOf<Pair<String, String>>()
+        pruneExpired(nowMs, removed)
+        val matching = entries.values.filter {
+            it.owner.packageName == owner.packageName &&
+                it.owner.uid == owner.uid &&
+                (it.spec.requestId in requestIds || (destination != null && it.destination == destination))
+        }.map { it.key }
+        for (key in matching) {
+            if (entries.remove(key) != null) removed += key
+        }
+        cleanupEmptyRuntimes()
+        return buildOutcome(nowMs, env, removedKeys = removed, allowImmediateRecovery = false)
+    }
+
+    fun removeAll(
+        owner: GeofenceOwner,
+        nowMs: Long,
+        env: GeofenceEnvironment,
+    ): GeofenceStepOutcome<P, L, F> {
+        val removed = mutableListOf<Pair<String, String>>()
+        pruneExpired(nowMs, removed)
+        val matching = entries.values.filter {
+            it.owner.packageName == owner.packageName && it.owner.uid == owner.uid
+        }.map { it.key }
+        for (key in matching) {
+            if (entries.remove(key) != null) removed += key
+        }
+        cleanupEmptyRuntimes()
+        return buildOutcome(nowMs, env, removedKeys = removed, allowImmediateRecovery = false)
+    }
+
+    fun onDestinationCanceled(
+        destination: P,
+        nowMs: Long,
+        env: GeofenceEnvironment,
+    ): GeofenceStepOutcome<P, L, F> {
+        val removed = mutableListOf<Pair<String, String>>()
+        pruneExpired(nowMs, removed)
+        val matching = entries.values.filter { it.destination == destination }.map { it.key }
+        for (key in matching) {
+            if (entries.remove(key) != null) removed += key
+        }
+        cleanupEmptyRuntimes()
+        return buildOutcome(nowMs, env, removedKeys = removed, allowImmediateRecovery = false)
+    }
+
+    fun onLocationAvailabilityChanged(
+        ownerPackage: String,
+        available: Boolean,
+        nowMs: Long,
+        env: GeofenceEnvironment,
+    ): GeofenceStepOutcome<P, L, F> {
+        val removed = mutableListOf<Pair<String, String>>()
+        pruneExpired(nowMs, removed)
+        val probes = mutableListOf<GeofenceProbeRequest>()
+        val rt = runtimes[ownerPackage]
+        if (rt != null) {
+            val wasUnavailable = !rt.locationAvailable
+            rt.locationAvailable = available
+            if (!available) {
+                rt.lastFix = null
+            } else if (wasUnavailable && env.ownAvailable && hasOwner(ownerPackage)) {
+                val owner = entries.values.first { it.owner.packageName == ownerPackage }.owner
+                if (env.ownerAccess(owner) == GeofenceOwnerAccess.ALLOWED) {
+                    probes += GeofenceProbeRequest(ownerPackage, GeofenceProbeReason.RECOVERY)
+                }
+            }
+        }
+        return buildOutcome(
+            nowMs = nowMs,
+            env = env,
+            removedKeys = removed,
+            extraProbes = probes,
+            allowImmediateRecovery = available,
+        )
+    }
+
+    fun onLocationBatch(
+        ownerPackage: String,
+        fixes: List<GeofenceFix<L>>,
+        nowMs: Long,
+        env: GeofenceEnvironment,
+    ): GeofenceStepOutcome<P, L, F> {
+        val removed = mutableListOf<Pair<String, String>>()
+        pruneExpired(nowMs, removed)
+
+        val ownerRecord = entries.values.firstOrNull { it.owner.packageName == ownerPackage }
+        if (ownerRecord == null) {
+            cleanupEmptyRuntimes()
+            return buildOutcome(nowMs, env, removedKeys = removed, allowImmediateRecovery = false)
+        }
+
+        val access = env.ownerAccess(ownerRecord.owner)
+        if (access == GeofenceOwnerAccess.REMOVED) {
+            removeOwnerEntries(ownerPackage, removed)
+            cleanupEmptyRuntimes()
+            return buildOutcome(nowMs, env, removedKeys = removed, allowImmediateRecovery = false)
+        }
+
+        if (!env.ownAvailable || access == GeofenceOwnerAccess.BLOCKED) {
+            // Honor temporary AppOps denial or location unavailability: drop fixes without destroying registrations.
+            return buildOutcome(nowMs, env, removedKeys = removed, allowImmediateRecovery = false)
+        }
+
+        val rt = runtimes.getOrPut(ownerPackage) { OwnerRuntime() }
+        if (globalBlocked) {
+            onGlobalRestored(nowMs)
+        }
+        if (rt.blocked) {
+            rt.blocked = false
+            rt.recoveryAttempts = 0
+            rt.recoveryRetryAtMs = null
+            rt.minFixElapsedMs = maxOf(rt.minFixElapsedMs, nowMs)
+        }
+
+        val deliveries = mutableListOf<GeofenceDelivery<P, L, F>>()
+        val savedByKey = LinkedHashMap<Pair<String, String>, GeofenceRecord<P, F>>()
+
+        var needsProbe = false
+        val orderedFixes = fixes.sortedBy { it.elapsedMs }
+        for (fix in orderedFixes) {
+            if (!isValidAndFreshFix(fix, nowMs)) continue
+            if (fix.elapsedMs <= rt.lastAcceptedFixElapsedMs) continue
+            if (fix.elapsedMs < rt.minFixElapsedMs) continue
+
+            needsProbe = false
+            rt.lastAcceptedFixElapsedMs = fix.elapsedMs
+            rt.lastFix = fix
+            rt.locationAvailable = true
+            rt.recoveryAttempts = 0
+            rt.recoveryRetryAtMs = null
+
+            val grouped = LinkedHashMap<Pair<P, Int>, MutableList<F>>()
+            val ownerSnapshot = entries.values.filter { it.owner.packageName == ownerPackage }
+            for (entry in ownerSnapshot) {
+                if (isExpired(entry.spec, nowMs) || isExpired(entry.spec, fix.elapsedMs)) {
+                    if (entries.remove(entry.key) != null) {
+                        removed += entry.key
+                        savedByKey.remove(entry.key)
+                    }
+                    continue
+                }
+                val distance = distanceMeters(fix.latitude, fix.longitude, entry.spec.latitude, entry.spec.longitude)
+                needsProbe = needsProbe || geofenceNeedsConfirmation(distance, fix.accuracy, entry.spec.radius, entry.state)
+                val step = geofenceStep(
+                    entry.state,
+                    distance,
+                    fix.accuracy,
+                    entry.spec.radius,
+                    fix.elapsedMs,
+                    entry.spec.transitionTypes,
+                    entry.initialTrigger,
+                    entry.spec.loiteringDelay,
+                )
+                if (step.state != entry.state) {
+                    val updated = entry.copy(state = step.state)
+                    entries[entry.key] = updated
+                    savedByKey[entry.key] = updated
+                }
+                for (transition in step.transitions) {
+                    grouped.getOrPut(entry.destination to transition) { mutableListOf() }.add(entry.payload)
+                }
+            }
+            for ((destination, fences) in grouped) {
+                deliveries += GeofenceDelivery(destination.first, destination.second, fix.raw, fences)
+            }
+        }
+
+        // Only the newest accepted fix can start a probe. Older fixes still contribute transitions.
+        val probes = if (needsProbe && geofenceCanProbe(nowMs, rt.lastProbeMs)) {
+            rt.lastProbeMs = nowMs
+            listOf(GeofenceProbeRequest(ownerPackage, GeofenceProbeReason.AMBIGUOUS))
+        } else emptyList()
+
+        // Clear dwell probe backoff once all overdue dwells for this owner have resolved.
+        val remainingOverdue = entries.values.any { it.owner.packageName == ownerPackage && isOverduePositiveDwell(it, nowMs) }
+        if (!remainingOverdue) {
+            rt.dwellProbeAttempts = 0
+            rt.nextDwellProbeAtMs = null
+        }
+
+        cleanupEmptyRuntimes()
+        return buildOutcome(
+            nowMs = nowMs,
+            env = env,
+            deliveries = deliveries,
+            saved = savedByKey.values.toList(),
+            removedKeys = removed,
+            extraProbes = probes,
+            allowImmediateRecovery = false,
+        )
+    }
+
+    fun onSamplerCancelled(
+        ownerPackage: String,
+        nowMs: Long,
+        env: GeofenceEnvironment,
+    ): GeofenceStepOutcome<P, L, F> {
+        val removed = mutableListOf<Pair<String, String>>()
+        pruneExpired(nowMs, removed)
+
+        val ownerRecord = entries.values.firstOrNull { it.owner.packageName == ownerPackage }
+        if (ownerRecord == null) {
+            cleanupEmptyRuntimes()
+            return buildOutcome(nowMs, env, removedKeys = removed, allowImmediateRecovery = false)
+        }
+
+        val access = env.ownerAccess(ownerRecord.owner)
+        if (access == GeofenceOwnerAccess.REMOVED) {
+            removeOwnerEntries(ownerPackage, removed)
+            cleanupEmptyRuntimes()
+            return buildOutcome(nowMs, env, removedKeys = removed, allowImmediateRecovery = false)
+        }
+
+        val rt = runtimes.getOrPut(ownerPackage) { OwnerRuntime() }
+        rt.lastPlan = null
+        if (!env.ownAvailable || access == GeofenceOwnerAccess.BLOCKED) {
+            // Unavailability or temporary AppOps denial will be handled by buildOutcome without destroying entries.
+            return buildOutcome(nowMs, env, removedKeys = removed, allowImmediateRecovery = false)
+        }
+
+        // Transient sampler cancellation while permitted: keep entries and schedule bounded retry.
+        val delayMs = backoffDelay(TRANSIENT_CANCEL_BACKOFF_MS, rt.recoveryAttempts)
+        rt.recoveryAttempts = (rt.recoveryAttempts + 1).coerceAtMost(TRANSIENT_CANCEL_BACKOFF_MS.size)
+        rt.recoveryRetryAtMs = safeAdd(nowMs, delayMs)
+
+        return buildOutcome(nowMs, env, removedKeys = removed, allowImmediateRecovery = false)
+    }
+
+    fun onSamplerBindFailed(
+        ownerPackage: String,
+        nowMs: Long,
+        env: GeofenceEnvironment,
+    ): GeofenceStepOutcome<P, L, F> = onSamplerCancelled(ownerPackage, nowMs, env)
+
+    fun onDeadline(nowMs: Long, env: GeofenceEnvironment): GeofenceStepOutcome<P, L, F> {
+        val removed = mutableListOf<Pair<String, String>>()
+        pruneExpired(nowMs, removed)
+        return buildOutcome(
+            nowMs = nowMs,
+            env = env,
+            removedKeys = removed,
+            allowImmediateRecovery = false,
+            processDwellDeadlines = true,
+        )
+    }
+
+    fun onEnvironmentChanged(nowMs: Long, env: GeofenceEnvironment): GeofenceStepOutcome<P, L, F> {
+        val removed = mutableListOf<Pair<String, String>>()
+        pruneExpired(nowMs, removed)
+        return buildOutcome(
+            nowMs = nowMs,
+            env = env,
+            removedKeys = removed,
+            allowImmediateRecovery = true,
+            processDwellDeadlines = true,
+        )
+    }
+
+    fun reconcile(nowMs: Long, env: GeofenceEnvironment): GeofenceStepOutcome<P, L, F> {
+        val removed = mutableListOf<Pair<String, String>>()
+        pruneExpired(nowMs, removed)
+        return buildOutcome(
+            nowMs = nowMs,
+            env = env,
+            removedKeys = removed,
+            allowImmediateRecovery = true,
+            processDwellDeadlines = false,
+        )
+    }
+
+    private fun buildOutcome(
+        nowMs: Long,
+        env: GeofenceEnvironment,
+        deliveries: List<GeofenceDelivery<P, L, F>> = emptyList(),
+        saved: List<GeofenceRecord<P, F>> = emptyList(),
+        removedKeys: MutableList<Pair<String, String>> = mutableListOf(),
+        extraProbes: List<GeofenceProbeRequest> = emptyList(),
+        allowImmediateRecovery: Boolean,
+        processDwellDeadlines: Boolean = false,
+    ): GeofenceStepOutcome<P, L, F> {
+        val probeRequests = LinkedHashSet<GeofenceProbeRequest>(extraProbes)
+        val distinctOwners = entries.values.map { it.owner }.distinctBy { it.packageName }
+
+        // 1. Prune uninstallations, UID changes and revoked grants even if location is disabled.
+        for (owner in distinctOwners) {
+            if (env.ownerAccess(owner) == GeofenceOwnerAccess.REMOVED) {
+                removeOwnerEntries(owner.packageName, removedKeys)
+            }
+        }
+        cleanupEmptyRuntimes()
+
+        if (entries.isEmpty()) {
+            globalBlocked = false
+            globalRecoveryAttempts = 0
+            globalRecoveryRetryAtMs = null
+            return GeofenceStepOutcome(
+                deliveries = deliveries,
+                saved = saved,
+                removedKeys = removedKeys,
+                probeRequests = emptyList(),
+                desiredSamplers = emptyMap(),
+                nextDeadlineElapsedMs = null,
+                hasEntries = false,
+            )
+        }
+
+        val activeOwners = entries.values.map { it.owner }.distinctBy { it.packageName }
+
+        // 2. Handle global unavailability (microG own permission missing or system location disabled).
+        if (!env.ownAvailable) {
+            if (!globalBlocked) {
+                globalBlocked = true
+                globalRecoveryAttempts = 0
+                globalRecoveryRetryAtMs = null
+                for (owner in activeOwners) {
+                    val rt = runtimes.getOrPut(owner.packageName) { OwnerRuntime() }
+                    rt.lastFix = null
+                    rt.lastPlan = null
+                }
+            }
+            if (globalRecoveryRetryAtMs == null || globalRecoveryRetryAtMs!! <= nowMs) {
+                val delayMs = backoffDelay(BLOCKED_RECOVERY_BACKOFF_MS, globalRecoveryAttempts)
+                globalRecoveryAttempts = (globalRecoveryAttempts + 1).coerceAtMost(BLOCKED_RECOVERY_BACKOFF_MS.size)
+                globalRecoveryRetryAtMs = safeAdd(nowMs, delayMs)
+            }
+            return GeofenceStepOutcome(
+                deliveries = deliveries,
+                saved = saved,
+                removedKeys = removedKeys,
+                probeRequests = emptyList(),
+                desiredSamplers = emptyMap(),
+                nextDeadlineElapsedMs = computeNextDeadlineElapsedMs(nowMs, envAvailable = false),
+                hasEntries = true,
+            )
+        }
+
+        // Global availability restored!
+        val globalJustRestored = globalBlocked
+        if (globalJustRestored) {
+            onGlobalRestored(nowMs)
+        }
+
+        val desiredSamplers = LinkedHashMap<String, GeofenceSamplerRequest>()
+
+        // 3. Reconcile each owner's permission state, recovery, dwell confirmation, and sampling plan.
+        for (owner in activeOwners) {
+            val pkg = owner.packageName
+            val rt = runtimes.getOrPut(pkg) { OwnerRuntime() }
+            val access = env.ownerAccess(owner)
+
+            if (access == GeofenceOwnerAccess.BLOCKED) {
+                if (!rt.blocked) {
+                    rt.blocked = true
+                    rt.lastFix = null
+                    rt.lastPlan = null
+                    rt.recoveryAttempts = 0
+                    rt.recoveryRetryAtMs = null
+                    rt.dwellProbeAttempts = 0
+                    rt.nextDwellProbeAtMs = null
+                }
+                if (rt.recoveryRetryAtMs == null || rt.recoveryRetryAtMs!! <= nowMs) {
+                    val delayMs = backoffDelay(BLOCKED_RECOVERY_BACKOFF_MS, rt.recoveryAttempts)
+                    rt.recoveryAttempts = (rt.recoveryAttempts + 1).coerceAtMost(BLOCKED_RECOVERY_BACKOFF_MS.size)
+                    rt.recoveryRetryAtMs = safeAdd(nowMs, delayMs)
+                }
+                continue
+            }
+
+            // Owner is ALLOWED and global is available.
+            val ownerJustRestored = rt.blocked
+            if (ownerJustRestored) {
+                rt.blocked = false
+                rt.recoveryAttempts = 0
+                rt.recoveryRetryAtMs = null
+                rt.minFixElapsedMs = maxOf(rt.minFixElapsedMs, nowMs)
+                rt.dwellProbeAttempts = 0
+                rt.nextDwellProbeAtMs = null
+            }
+
+            // Transient cancellation retry gate: wait until retry deadline unless an environment/add event occurred.
+            val pendingRetry = rt.recoveryRetryAtMs
+            if (pendingRetry != null) {
+                if (allowImmediateRecovery || pendingRetry <= nowMs) {
+                    rt.recoveryRetryAtMs = null
+                } else {
+                    continue
+                }
+            }
+
+            if (ownerJustRestored || globalJustRestored) {
+                probeRequests += GeofenceProbeRequest(pkg, GeofenceProbeReason.RECOVERY)
+            }
+
+            val ownerEntries = entries.values.filter { it.owner.packageName == pkg }
+            if (processDwellDeadlines) {
+                val overdueEntries = ownerEntries.filter { isOverduePositiveDwell(it, nowMs) }
+                if (overdueEntries.isEmpty()) {
+                    rt.dwellProbeAttempts = 0
+                    rt.nextDwellProbeAtMs = null
+                } else {
+                    val newlyDue = overdueEntries.any { positiveDwellDeadlineMs(it)!! > rt.lastDwellProbeAtMs }
+                    val retryDue = rt.nextDwellProbeAtMs != null && rt.nextDwellProbeAtMs!! <= nowMs
+                    if (newlyDue || retryDue) {
+                        probeRequests += GeofenceProbeRequest(pkg, GeofenceProbeReason.DWELL_CONFIRMATION)
+                        rt.lastDwellProbeAtMs = nowMs
+                        val attemptIndex = if (newlyDue && !retryDue) 0 else rt.dwellProbeAttempts
+                        rt.dwellProbeAttempts = (attemptIndex + 1).coerceAtMost(DWELL_PROBE_BACKOFF_MS.size)
+                        rt.nextDwellProbeAtMs = safeAdd(nowMs, backoffDelay(DWELL_PROBE_BACKOFF_MS, attemptIndex))
+                    }
+                }
+            } else {
+                val hasOverdue = ownerEntries.any { isOverduePositiveDwell(it, nowMs) }
+                if (!hasOverdue) {
+                    rt.dwellProbeAttempts = 0
+                    rt.nextDwellProbeAtMs = null
+                }
+            }
+
+            val plan = samplingPlanFor(rt, ownerEntries, nowMs)
+            rt.lastPlan = plan
+            desiredSamplers[pkg] = GeofenceSamplerRequest(
+                ownerPackage = pkg,
+                plan = plan,
+                minUpdateIntervalMs = minOf(plan.intervalMs, GEOFENCE_PASSIVE_MIN_UPDATE_INTERVAL_MS),
+            )
+        }
+
+        return GeofenceStepOutcome(
+            deliveries = deliveries,
+            saved = saved,
+            removedKeys = removedKeys,
+            probeRequests = probeRequests.toList(),
+            desiredSamplers = desiredSamplers,
+            nextDeadlineElapsedMs = computeNextDeadlineElapsedMs(nowMs, envAvailable = true),
+            hasEntries = entries.isNotEmpty(),
+        )
+    }
+
+    private fun onGlobalRestored(nowMs: Long) {
+        globalBlocked = false
+        globalRecoveryAttempts = 0
+        globalRecoveryRetryAtMs = null
+        for (rt in runtimes.values) {
+            rt.minFixElapsedMs = maxOf(rt.minFixElapsedMs, nowMs)
+            rt.dwellProbeAttempts = 0
+            rt.nextDwellProbeAtMs = null
+        }
+    }
+
+    private fun samplingPlanFor(
+        rt: OwnerRuntime<L>,
+        ownerEntries: List<GeofenceRecord<P, F>>,
+        nowMs: Long,
+    ): GeofenceSamplingPlan {
+        val responsiveness = ownerEntries.minOf {
+            if (it.spec.notificationResponsiveness <= 0) {
+                GEOFENCE_DEFAULT_RESPONSIVENESS_MS
+            } else {
+                it.spec.notificationResponsiveness.toLong()
+            }
+        }
+        val prevPlan = rt.lastPlan
+        val maxLocationAgeMs = maxOf(
+            GEOFENCE_MIN_SAMPLING_LOCATION_AGE_MS,
+            (prevPlan?.intervalMs ?: GEOFENCE_DEFAULT_RESPONSIVENESS_MS) * 3L,
+        )
+        val fix = rt.lastFix?.takeIf {
+            val ageMs = nowMs - it.elapsedMs
+            ageMs in 0L..maxLocationAgeMs && it.hasAccuracy && it.accuracy.isFinite() && it.accuracy >= 0f
+        }
+        if (fix == null) {
+            return geofenceSamplingPlan(responsiveness, null, null, prevPlan?.priority)
+        }
+        val interval = ownerEntries.minOf { entry ->
+            val distance = distanceMeters(fix.latitude, fix.longitude, entry.spec.latitude, entry.spec.longitude)
+            geofenceIntervalForFix(entry.spec.notificationResponsiveness.toLong(), distance, fix.accuracy,
+                entry.spec.radius, entry.state, nowMs)
+        }
+        return GeofenceSamplingPlan(com.google.android.gms.location.Priority.PRIORITY_BALANCED_POWER_ACCURACY, interval)
+    }
+
+    private fun computeNextDeadlineElapsedMs(nowMs: Long, envAvailable: Boolean): Long? {
+        var earliest: Long? = null
+        fun consider(candidate: Long?) {
+            if (candidate == null) return
+            if (earliest == null || candidate < earliest!!) earliest = candidate
+        }
+
+        // 1. Finite expirations always apply, even while suspended.
+        for (entry in entries.values) {
+            if (entry.spec.expirationTime != Geofence.NEVER_EXPIRE) {
+                consider(entry.spec.expirationTime)
+            }
+        }
+
+        // 2. Global recovery deadline when microG permission or system location is unavailable.
+        if (!envAvailable) {
+            consider(globalRecoveryRetryAtMs)
+            return earliest
+        }
+
+        // 3. Per-owner recovery retries and armed positive dwell deadlines.
+        for ((pkg, rt) in runtimes) {
+            if (rt.blocked || rt.recoveryRetryAtMs != null) {
+                consider(rt.recoveryRetryAtMs)
+                continue
+            }
+            var hasUnprobedOverdue = false
+            for (entry in entries.values) {
+                if (entry.owner.packageName != pkg) continue
+                val dwellAt = positiveDwellDeadlineMs(entry) ?: continue
+                if (dwellAt > nowMs) {
+                    consider(dwellAt)
+                } else if (dwellAt > rt.lastDwellProbeAtMs) {
+                    hasUnprobedOverdue = true
+                }
+            }
+            if (hasUnprobedOverdue) {
+                consider(nowMs)
+            } else {
+                consider(rt.nextDwellProbeAtMs)
+            }
+        }
+        return earliest
+    }
+
+    private fun pruneExpired(nowMs: Long, removedKeys: MutableList<Pair<String, String>>) {
+        val expired = entries.values.filter { isExpired(it.spec, nowMs) }.map { it.key }
+        for (key in expired) {
+            if (entries.remove(key) != null) removedKeys += key
+        }
+        cleanupEmptyRuntimes()
+    }
+
+    private fun removeOwnerEntries(ownerPackage: String, removedKeys: MutableList<Pair<String, String>>) {
+        val matching = entries.values.filter { it.owner.packageName == ownerPackage }.map { it.key }
+        for (key in matching) {
+            if (entries.remove(key) != null) removedKeys += key
+        }
+    }
+
+    private fun cleanupEmptyRuntimes() {
+        val activePackages = entries.values.map { it.owner.packageName }.toSet()
+        runtimes.keys.retainAll(activePackages)
+    }
+
+    private fun shouldPreserveState(
+        previous: GeofenceRecord<P, F>?,
+        owner: GeofenceOwner,
+        destination: P,
+        spec: GeofenceSpec,
+        nowMs: Long,
+    ): Boolean {
+        if (previous == null) return false
+        if (isExpired(previous.spec, nowMs)) return false
+        return previous.owner.uid == owner.uid &&
+            previous.destination == destination &&
+            previous.spec.regionType == spec.regionType &&
+            previous.spec.latitude == spec.latitude &&
+            previous.spec.longitude == spec.longitude &&
+            previous.spec.radius == spec.radius &&
+            previous.spec.transitionTypes == spec.transitionTypes &&
+            previous.spec.loiteringDelay == spec.loiteringDelay
+    }
+
+    private fun positiveDwellDeadlineMs(entry: GeofenceRecord<P, F>): Long? {
+        if (entry.state.inside != true || entry.state.dwelled || !entry.state.dwellArmed) return null
+        if (entry.spec.transitionTypes and Geofence.GEOFENCE_TRANSITION_DWELL == 0) return null
+        if (entry.spec.loiteringDelay <= 0) return null
+        return safeAdd(entry.state.enteredAt, entry.spec.loiteringDelay.toLong())
+    }
+
+    private fun isOverduePositiveDwell(entry: GeofenceRecord<P, F>, nowMs: Long): Boolean {
+        val dwellAt = positiveDwellDeadlineMs(entry) ?: return false
+        return dwellAt <= nowMs
+    }
+
+    private fun isExpired(spec: GeofenceSpec, nowMs: Long): Boolean =
+        spec.expirationTime != Geofence.NEVER_EXPIRE && spec.expirationTime <= nowMs
+
+    private fun isValidSpec(spec: GeofenceSpec): Boolean =
+        spec.requestId.isNotBlank() &&
+            spec.requestId.length <= 100 &&
+            spec.latitude.isFinite() && spec.latitude in -90.0..90.0 &&
+            spec.longitude.isFinite() && spec.longitude in -180.0..180.0 &&
+            spec.radius.isFinite() && spec.radius > 0f &&
+            spec.transitionTypes and 7 != 0 &&
+            spec.transitionTypes and 7 == spec.transitionTypes &&
+            (spec.transitionTypes and Geofence.GEOFENCE_TRANSITION_DWELL == 0 || spec.loiteringDelay >= 0) &&
+            spec.regionType == 1
+
+    private fun isValidAndFreshFix(fix: GeofenceFix<L>, nowMs: Long): Boolean {
+        if (!fix.hasAccuracy || !fix.accuracy.isFinite() || fix.accuracy < 0f) return false
+        if (!fix.latitude.isFinite() || fix.latitude !in -90.0..90.0) return false
+        if (!fix.longitude.isFinite() || fix.longitude !in -180.0..180.0) return false
+        val ageMs = nowMs - fix.elapsedMs
+        return ageMs in 0L..GEOFENCE_MAX_FIX_AGE_MS
+    }
+}
+
+private fun backoffDelay(schedule: LongArray, attemptIndex: Int): Long =
+    schedule[attemptIndex.coerceIn(0, schedule.lastIndex)]
+
+private fun safeAdd(a: Long, b: Long): Long {
+    if (b > 0L && a > Long.MAX_VALUE - b) return Long.MAX_VALUE
+    if (b < 0L && a < Long.MIN_VALUE - b) return Long.MIN_VALUE
+    return a + b
+}
+
+internal fun haversineDistanceMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Float {
+    val earthRadiusM = 6_371_000.0
+    val dLat = Math.toRadians(lat2 - lat1)
+    val dLon = Math.toRadians(lon2 - lon1)
+    val a = sin(dLat / 2) * sin(dLat / 2) +
+        cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) *
+        sin(dLon / 2) * sin(dLon / 2)
+    val c = 2.0 * atan2(sqrt(a), sqrt((1.0 - a).coerceAtLeast(0.0)))
+    return (earthRadiusM * c).toFloat()
+}

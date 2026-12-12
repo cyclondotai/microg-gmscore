@@ -24,6 +24,7 @@ class GeofenceFixtureReceiver : BroadcastReceiver() {
 @RunWith(AndroidJUnit4::class)
 class GeofenceApiTest {
     @Test fun addEnterDwellExitAndRemoveCompleteThroughBinder() {
+        check(Build.VERSION.SDK_INT >= 21)
         check(Build.HARDWARE in listOf("ranchu","goldfish"))
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val initialized = CountDownLatch(1)

@@ -31,9 +31,11 @@ intent, ENTER/EXIT/DWELL, initial triggers, expiration and same-boot process rec
 Registration requires the owner's fine/background location permission and mutable,
 owner-created pending intent. Revoked permission removes registrations. Limits are
 100 fences and five pending intents per app, plus 500 fences overall. Requests use
-the existing fused manager, share one request per owner, release it after the last
-fence, and sample at a bounded interval. Accuracy uncertainty does not invent a
-boundary crossing. Apps must register again after reboot, as on Google Play services.
+the existing fused manager and share a balanced subscription per owner. Passive GPS
+fixes can satisfy that subscription. An uncertain boundary reading may trigger a
+short high-accuracy check. The last confirmed state survives ambiguous fixes and
+renewals of the same place. A positive dwell delay requires a fresh, confident
+reading at or after the deadline. Apps must register again after reboot.
 
 Per-app troubleshooting reads only the owner-selected package and existing recorded
 push state. Permission/configuration findings remain separate from real delivery,
@@ -51,6 +53,19 @@ Run host regression tests with the pinned location-source APK:
   :play-services-location-core:testDefaultDebugUnitTest \
   :play-services-core:testMapboxDefaultDebugUnitTest
 ```
+
+For the location harness alone, run the following from the repository root.
+
+```sh
+./gradlew -Pcyclon.locationSourceApk=/absolute/path/upstream.apk \
+  :play-services-location-core:testDefaultDebugUnitTest \
+  :play-services-location-core-provider:testDebugUnitTest
+```
+
+`GeofenceDeliveryTest` runs the location service implementation in Robolectric.
+It drives synthetic positions and elapsed time, checks the actual broadcast payloads
+and recreates the manager from its same-boot cache. The host tests do not exercise
+a separate Google SDK client process, real radio power, or Android suspend latency.
 
 Build the Android fixtures:
 
