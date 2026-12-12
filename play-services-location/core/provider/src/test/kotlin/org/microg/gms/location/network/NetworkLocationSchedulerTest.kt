@@ -51,6 +51,7 @@ class NetworkLocationSchedulerTest {
         var uptimeMs: Long = startElapsedMs
             private set
 
+        var wifiEnabled = true
         var cachedWifiResults: List<WifiDetails> = emptyList()
         var onExecuteScan: ((ScanPlan) -> Unit)? = null
 
@@ -142,6 +143,8 @@ class NetworkLocationSchedulerTest {
                 }
             },
             callbacks = object : NetworkLocationScheduler.Callbacks {
+                override fun isWifiScanEnabled() = wifiEnabled
+
                 override fun readCachedWifiResults(): List<WifiDetails> = cachedWifiResults
 
                 override fun executeScan(plan: ScanPlan) {
@@ -783,6 +786,27 @@ class NetworkLocationSchedulerTest {
             h.scheduler.updateDemand(ScanDemand(lowPowerIntervalMillis = 60_000L), forceNow = true)
             assertEquals("Failed-lookup scan must not be reused", WifiScanAction.ACTIVE_SCAN, h.executedScans.last().plan.wifiAction)
         }
+    }
+
+    @Test
+    fun switchingToCellOnlyDoesNotLetCachedWifiCancelTheOnlyScan() {
+        val h = FakeDeepSleepHarness(startElapsedMs = 100_000L)
+        h.scheduler.updateDemand(ScanDemand(lowPowerIntervalMillis = 60_000L))
+        h.scheduler.onWifiLocationResolved(100_000L, LocationSample(100_000L, 37.0, -122.0, 20f), false)
+        h.deepSleep(55_000L)
+        h.cachedWifiResults = homeWifis(h.elapsedMs)
+        h.scheduler.onWifiObservation(h.cachedWifiResults, passive = true)
+        h.wifiEnabled = false
+        // An outstanding Wi-Fi lookup completing after the switch must not postpone cell service.
+        h.scheduler.onWifiLocationResolved(h.elapsedMs, LocationSample(h.elapsedMs, 37.0, -122.0, 20f), true)
+        assertEquals(160_000L, h.activeAlarmTriggerAtElapsedMs)
+        h.deepSleep(5_000L)
+        val plan = h.executedScans.last().plan
+        assertEquals(2, h.executedScans.size)
+        assertTrue("Cell-only mode must still scan even when cached Wi-Fi is recent", plan.runCellScan)
+        assertEquals(WifiScanAction.DISABLED, plan.wifiAction)
+        assertTrue(plan.reusableWifiDetails.isEmpty())
+        assertEquals(0, h.scheduler.metrics().passiveWifiReuses)
     }
 
     @Test

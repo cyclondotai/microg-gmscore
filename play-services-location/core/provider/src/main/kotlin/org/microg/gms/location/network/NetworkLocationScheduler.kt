@@ -52,6 +52,9 @@ internal class NetworkLocationScheduler(
     }
 
     interface Callbacks {
+        // Read at dispatch time. Settings can change between an observation and the next alarm.
+        fun isWifiScanEnabled(): Boolean
+
         /**
          * Reads cached hardware Wi-Fi scan results (e.g., WifiScanner.getSingleScanResults or
          * WifiManager.scanResults) without starting an active radio scan.
@@ -105,6 +108,7 @@ internal class NetworkLocationScheduler(
     }
 
     enum class WifiScanAction {
+        DISABLED,
         ACTIVE_SCAN,
         REUSE_PASSIVE,
     }
@@ -415,7 +419,7 @@ internal class NetworkLocationScheduler(
             lastConsumedWifiElapsedMs = max(lastConsumedWifiElapsedMs, scanElapsedMs)
         }
         val exitedStationary = updateStationaryFromLocation(location, now)
-        if (fromPassivePush && demand.hasActiveRequest && scanElapsedMs > 0L) {
+        if (fromPassivePush && callbacks.isWifiScanEnabled() && demand.hasActiveRequest && scanElapsedMs > 0L) {
             val prevLow = lastLowPowerScanElapsedMs
             val prevHigh = lastHighPowerScanElapsedMs
             lastLowPowerScanElapsedMs = max(lastLowPowerScanElapsedMs, scanElapsedMs)
@@ -591,9 +595,12 @@ internal class NetworkLocationScheduler(
 
         val effectiveInterval = effectiveIntervalFor(lowPower)
         val maxReusableAgeMs = maxPassiveWifiAgeMs(lowPower, effectiveInterval)
-        val reusable = findReusablePassiveWifi(now, maxReusableAgeMs)
+        val wifiEnabled = callbacks.isWifiScanEnabled()
+        val reusable = if (wifiEnabled) findReusablePassiveWifi(now, maxReusableAgeMs) else null
 
-        val plan = if (reusable != null) {
+        val plan = if (!wifiEnabled) {
+            ScanPlan(lowPower = lowPower, wifiAction = WifiScanAction.DISABLED, runCellScan = true)
+        } else if (reusable != null) {
             lastConsumedWifiElapsedMs = max(lastConsumedWifiElapsedMs, reusable.newestElapsedMs)
             passiveWifiReuses++
             val wifiLocationRecent = lastResolvedWifiLocationElapsedMs != NO_SCAN &&

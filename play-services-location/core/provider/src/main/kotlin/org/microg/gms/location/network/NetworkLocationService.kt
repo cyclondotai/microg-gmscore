@@ -205,6 +205,8 @@ class NetworkLocationService : LifecycleService(), WifiDetailsCallback, CellDeta
                 }
             },
             callbacks = object : NetworkLocationScheduler.Callbacks {
+                override fun isWifiScanEnabled() = this@NetworkLocationService.isWifiScanEnabled()
+
                 override fun readCachedWifiResults(): List<WifiDetails> {
                     return wifiDetailsSource?.getCachedScanResults().orEmpty()
                 }
@@ -403,7 +405,7 @@ class NetworkLocationService : LifecycleService(), WifiDetailsCallback, CellDeta
         val lastWifiScanIsSufficientlyNewForMoving = lastWifiDetailsRealtimeMillis > nowElapsed - MAX_LOCAL_WIFI_SCAN_AGE_MS
         val movingWifiWasProducingRecentResults = (lastLocalMovingWifiLocationCandidate?.elapsedMillis ?: 0L) > nowElapsed - max(MAX_LOCAL_WIFI_AGE_MS, interval * 2)
         val movingWifiLocationWasAccurate = (lastLocalMovingWifiLocationCandidate?.accuracy ?: Float.MAX_VALUE) <= MOVING_WIFI_HIGH_POWER_ACCURACY
-        if (currentLocalMovingWifi != null &&
+        if (settings.wifiMoving && currentLocalMovingWifi != null &&
             movingWifiWasProducingRecentResults &&
             lastWifiScanIsSufficientlyNewForMoving &&
             (movingWifiLocationWasAccurate || lowPower) &&
@@ -419,7 +421,7 @@ class NetworkLocationService : LifecycleService(), WifiDetailsCallback, CellDeta
         }
 
         val workSource = synchronized(activeRequests) { activeRequests.minByOrNull { it.intervalMillis }?.workSource }
-        if (isWifiScanEnabled()) {
+        if (plan.wifiAction != WifiScanAction.DISABLED) {
             if (plan.wifiAction == WifiScanAction.REUSE_PASSIVE && plan.reusableWifiDetails.isNotEmpty()) {
                 val ageMs = plan.reusableWifiElapsedMs?.let { nowElapsed - it } ?: 0L
                 Log.d(TAG, "Reuse fresh passive wifi scan (${plan.reusableWifiDetails.size} APs, age=${ageMs}ms) for $workSource")
@@ -731,7 +733,7 @@ class NetworkLocationService : LifecycleService(), WifiDetailsCallback, CellDeta
         fromReuse: Boolean,
         fallbackCellWorkSource: WorkSource? = null,
     ) {
-        if (wifis.isEmpty()) {
+        if (wifis.isEmpty() || (!isWifiScanEnabled() && !settings.wifiMoving)) {
             if (fallbackCellWorkSource != null) startCellScan(fallbackCellWorkSource)
             return
         }
