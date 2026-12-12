@@ -201,6 +201,8 @@ internal fun getLocalReportingConditions(context: Context): LocalReportingCondit
     )
 }
 
+// The host GmsCore manifest declares AUTHENTICATE_ACCOUNTS. Library-only lint cannot see it.
+@android.annotation.SuppressLint("MissingPermission")
 private fun isHiddenCyclonDeviceAccount(context: Context, account: Account): Boolean {
     if (account.type != AuthConstants.DEFAULT_ACCOUNT_TYPE) return false
     val shown = runCatching {

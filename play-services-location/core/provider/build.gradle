@@ -1,3 +1,4 @@
+// Modified by Cyclon in 2026: Enable unit tests for network location scheduling and passive Wi-Fi reuse.
 /*
  * SPDX-FileCopyrightText: 2023 microG Project Team
  * SPDX-License-Identifier: Apache-2.0
@@ -7,6 +8,8 @@ apply plugin: 'com.android.library'
 apply plugin: 'kotlin-android'
 
 dependencies {
+    testImplementation "junit:junit:4.13.2"
+
     api project(':play-services-location')
     compileOnly project(':play-services-location-core-system-api')
     implementation project(':play-services-base-core')
@@ -45,6 +48,7 @@ android {
 
     sourceSets {
         main.java.srcDirs += 'src/main/kotlin'
+        test.java.srcDirs += 'src/test/kotlin'
     }
 
     compileOptions {

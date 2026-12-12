@@ -1,3 +1,4 @@
+// Modified by Cyclon in 2026: Publish batched cache snapshots.
 /*
  * SPDX-FileCopyrightText: 2023 microG Project Team
  * SPDX-License-Identifier: Apache-2.0
@@ -52,6 +53,12 @@ class IntentCacheManager<S : Service, T : Parcelable>(private val context: Conte
             }
         }
         content.add(entry)
+        updateIntent()
+    }
+
+    /** Publish a complete snapshot in one PendingIntent update, regardless of batch size. */
+    fun replaceAll(entries: List<T>) = runIfReady {
+        content = ArrayList(entries)
         updateIntent()
     }
 

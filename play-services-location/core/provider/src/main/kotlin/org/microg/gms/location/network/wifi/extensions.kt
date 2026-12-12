@@ -12,15 +12,21 @@ import android.os.Build.VERSION.SDK_INT
 import android.os.SystemClock
 import androidx.annotation.RequiresApi
 
-internal fun ScanResult.toWifiDetails(): WifiDetails = WifiDetails(
-    macAddress = BSSID,
-    ssid = SSID,
-    timestamp = if (SDK_INT >= 19) System.currentTimeMillis() - (SystemClock.elapsedRealtime() - (timestamp / 1000)) else null,
-    frequency = frequency,
-    channel = frequencyToChannel(frequency),
-    signalStrength = level,
-    open = setOf("WEP", "WPA", "PSK", "EAP", "IEEE8021X", "PEAP", "TLS", "TTLS").none { capabilities.contains(it) }
-)
+internal fun ScanResult.toWifiDetails(): WifiDetails {
+    val nowElapsed = SystemClock.elapsedRealtime()
+    val scanElapsed = if (SDK_INT >= 19 && timestamp > 0L) timestamp / 1000L else null
+    val wallTimestamp = scanElapsed?.let { System.currentTimeMillis() - (nowElapsed - it) }
+    return WifiDetails(
+        macAddress = BSSID,
+        ssid = SSID,
+        timestamp = wallTimestamp,
+        frequency = frequency,
+        channel = frequencyToChannel(frequency),
+        signalStrength = level,
+        open = setOf("WEP", "WPA", "PSK", "EAP", "IEEE8021X", "PEAP", "TLS", "TTLS").none { capabilities.contains(it) },
+        elapsedRealtimeMillis = scanElapsed,
+    )
+}
 
 @RequiresApi(31)
 internal fun WifiInfo.toWifiDetails(): WifiDetails? {
@@ -31,7 +37,8 @@ internal fun WifiInfo.toWifiDetails(): WifiDetails? {
         timestamp = System.currentTimeMillis(),
         frequency = frequency,
         signalStrength = rssi,
-        open = currentSecurityType == WifiInfo.SECURITY_TYPE_OPEN
+        open = currentSecurityType == WifiInfo.SECURITY_TYPE_OPEN,
+        elapsedRealtimeMillis = SystemClock.elapsedRealtime(),
     )
 }
 

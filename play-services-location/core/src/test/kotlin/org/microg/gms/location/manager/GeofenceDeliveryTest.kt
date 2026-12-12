@@ -1,0 +1,370 @@
+// SPDX-FileCopyrightText: 2026 Cyclon
+// SPDX-License-Identifier: Apache-2.0
+package org.microg.gms.location.manager
+
+import android.Manifest
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
+import android.location.Location
+import android.location.LocationManager as SystemLocationManager
+import android.os.Binder
+import android.os.SystemClock
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.lifecycleScope
+import com.google.android.gms.common.api.Status
+import com.google.android.gms.common.api.internal.IStatusCallback
+import com.google.android.gms.location.*
+import com.google.android.gms.location.internal.ClientIdentity
+import com.google.android.gms.location.internal.IGoogleLocationManagerService
+import com.google.android.gms.location.internal.RemoveGeofencingRequest
+import kotlinx.coroutines.launch
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.microg.gms.utils.IntentCacheManager
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.shadows.ShadowPendingIntent
+import org.robolectric.shadows.ShadowLooper.idleMainLooper
+import org.robolectric.shadows.ShadowSystemClock
+import java.time.Duration
+
+/** Exercise the service, fused request filtering, and broadcast payload without a device or a live fix. */
+@RunWith(RobolectricTestRunner::class)
+@Config(manifest = Config.NONE, sdk = [35], shadows = [CachePendingIntentShadow::class])
+class GeofenceDeliveryTest : LifecycleOwner {
+    private val app get() = RuntimeEnvironment.getApplication()
+    override val lifecycle by lazy { LifecycleRegistry(this) }
+    private lateinit var manager: LocationManager
+    private lateinit var client: LocationManagerInstance
+    private val action = "test.geofence"
+    private val receiver by lazy {
+        PendingIntent.getBroadcast(app, 12, Intent(action).setPackage(app.packageName), PendingIntent.FLAG_MUTABLE).also {
+            shadowOf(it).setCreatorUid(Binder.getCallingUid())
+            shadowOf(it).setCreatorPackage(app.packageName)
+        }
+    }
+
+    @Before fun start() {
+        val permissions = arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_BACKGROUND_LOCATION, Manifest.permission.WAKE_LOCK)
+        val info = app.packageManager.getPackageInfo(app.packageName, 0)
+        info.requestedPermissions = permissions
+        info.requestedPermissionsFlags = IntArray(permissions.size) { PackageInfo.REQUESTED_PERMISSION_GRANTED }
+        shadowOf(app.packageManager).installPackage(info)
+        shadowOf(app).grantPermissions(*permissions)
+        lifecycle.currentState = Lifecycle.State.STARTED
+        createService()
+    }
+
+    private fun createService() {
+        manager = LocationManager(app, lifecycle)
+        client = LocationManagerInstance(app, manager, app.packageName, lifecycle)
+        manager.geofenceManager.start()
+        idleMainLooper()
+        deliverCacheIntents()
+    }
+
+    private fun deliverCacheIntents() {
+        // Robolectric records the cache service intent without starting the Android service.
+        while (true) {
+            val intent = shadowOf(app).nextStartedService ?: break
+            if (IntentCacheManager.isCache(intent)) manager.handleCacheIntent(intent)
+        }
+        idleMainLooper()
+    }
+
+    @After fun stop() {
+        manager.geofenceManager.stop()
+        lifecycle.currentState = Lifecycle.State.DESTROYED
+        app.deleteDatabase("geoapps.db")
+    }
+
+    private fun success(call: (IStatusCallback) -> Unit) {
+        val codes = mutableListOf<Int>()
+        call(object : IStatusCallback.Stub() {
+            override fun onResult(status: Status) { codes.add(status.statusCode) }
+        })
+        idleMainLooper()
+        assertEquals(listOf(0), codes)
+    }
+
+    private fun fix(latitude: Double, seconds: Long = 6, uncertainty: Float = 5f) {
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(seconds))
+        manager.injectLocation(Location("gps").apply {
+            this.latitude = latitude
+            longitude = 10.0
+            accuracy = uncertainty
+            elapsedRealtimeNanos = SystemClock.elapsedRealtimeNanos()
+            time = System.currentTimeMillis()
+        })
+        idleMainLooper()
+    }
+
+    private fun events() = shadowOf(app).broadcastIntents.filter { it.action == action }.map { GeofencingEvent.fromIntent(it)!! }
+
+    @Test fun modernCallbacksRouteGroupedEventsWithoutRepeatingArrivalOnRefresh() {
+        val stub = IGoogleLocationManagerService.Stub::class.java
+        for ((name, code) in mapOf("addGeofencesWithCallback" to 97, "removeGeofencesWithCallback" to 98)) {
+            assertEquals(code, stub.getDeclaredField("TRANSACTION_$name").apply { isAccessible = true }.getInt(null))
+        }
+        assertTrue(FEATURES.any { it.name == "geofences_with_callback" && it.version >= 1 })
+        val request = GeofencingRequest.Builder().setInitialTrigger(GeofencingRequest.INITIAL_TRIGGER_ENTER)
+            .addGeofences(listOf("a", "b").map { id ->
+                Geofence.Builder().setRequestId(id).setCircularRegion(45.0, 10.0, 100f)
+                    .setTransitionTypes(Geofence.GEOFENCE_TRANSITION_ENTER or Geofence.GEOFENCE_TRANSITION_EXIT)
+                    .setNotificationResponsiveness(60_000).setExpirationDuration(Geofence.NEVER_EXPIRE).build()
+            }).build()
+        fun register() = success { client.addGeofencesWithCallback(request, receiver, it) }
+        register()
+        fix(45.01)
+        fix(45.0)
+        assertEquals(setOf("a", "b"), events().single().triggeringGeofences!!.map { it.requestId }.toSet())
+        register()
+        fix(45.0)
+        success { client.removeGeofencesWithCallback(RemoveGeofencingRequest.byGeofenceIds(listOf("a")), it) }
+        fix(45.01)
+        assertEquals(listOf(1, 2), events().map { it.geofenceTransition })
+        assertEquals("b", events().last().triggeringGeofences!!.single().requestId)
+        success { client.removeGeofencesWithCallback(RemoveGeofencingRequest.byPendingIntent(receiver), it) }
+        fix(45.0)
+        assertEquals(2, events().size)
+    }
+
+    @Test fun allHundredFencesSurviveSameBootServiceRecovery() {
+        val request = GeofencingRequest.Builder().setInitialTrigger(GeofencingRequest.INITIAL_TRIGGER_ENTER)
+            .addGeofences((1..100).map { id ->
+                Geofence.Builder().setRequestId("place$id").setCircularRegion(45.0, 10.0, 100f)
+                    .setTransitionTypes(Geofence.GEOFENCE_TRANSITION_ENTER or Geofence.GEOFENCE_TRANSITION_EXIT)
+                    .setExpirationDuration(Geofence.NEVER_EXPIRE).build()
+            }).build()
+        CachePendingIntentShadow.writes = 0
+        success { client.addGeofencesWithCallback(request, receiver, it) }
+        assertEquals(1, CachePendingIntentShadow.writes)
+        fix(45.0)
+        assertEquals(100, events().single().triggeringGeofences!!.size)
+        assertEquals(2, CachePendingIntentShadow.writes)
+        manager.geofenceManager.stop()
+        createService()
+        fix(45.0)
+        fix(45.01)
+        assertEquals(listOf(1, 2), events().map { it.geofenceTransition })
+        assertEquals((1..100).map { "place$it" }.toSet(), events().last().triggeringGeofences!!.map { it.requestId }.toSet())
+    }
+
+    private val second = "org.example.second"
+    private fun installSecondClient(): Pair<LocationManagerInstance, PendingIntent> {
+        val info = app.packageManager.getPackageInfo(app.packageName, PackageManager.GET_PERMISSIONS)
+        shadowOf(app.packageManager).installPackage(PackageInfo().apply {
+            packageName = second
+            applicationInfo = ApplicationInfo(app.applicationInfo).apply { packageName = second }
+            requestedPermissions = info.requestedPermissions
+            requestedPermissionsFlags = info.requestedPermissionsFlags
+        })
+        val otherClient = LocationManagerInstance(app, manager, second, lifecycle)
+        val otherReceiver = PendingIntent.getBroadcast(app, 13, Intent(action).setPackage(second), PendingIntent.FLAG_MUTABLE)
+        shadowOf(otherReceiver).setCreatorPackage(second)
+        shadowOf(otherReceiver).setCreatorUid(Binder.getCallingUid())
+        return otherClient to otherReceiver
+    }
+
+    @Test fun recoveryAndRemovalKeepSameNamedPlacesSeparateAcrossOwners() {
+        val (otherClient, otherReceiver) = installSecondClient()
+        val request = GeofencingRequest.Builder().setInitialTrigger(1)
+            .addGeofence(Geofence.Builder().setRequestId("home").setCircularRegion(45.0, 10.0, 100f)
+                .setTransitionTypes(3).setExpirationDuration(Geofence.NEVER_EXPIRE).build()).build()
+        success { client.addGeofencesWithCallback(request, receiver, it) }
+        success { otherClient.addGeofencesWithCallback(request, otherReceiver, it) }
+        fix(45.0)
+        assertEquals(listOf(1, 1), events().map { it.geofenceTransition })
+        manager.geofenceManager.stop()
+        createService()
+        success { client.removeGeofencesWithCallback(RemoveGeofencingRequest.byGeofenceIds(listOf("home")), it) }
+        fix(45.01)
+        assertEquals(listOf(1, 1, 2), events().map { it.geofenceTransition })
+        assertEquals(second, shadowOf(app).broadcastIntents.last { it.action == action }.`package`)
+    }
+
+    @Test fun pendingIntentRecoveryKeepsTheDeliveryBaseline() {
+        success { client.registerLocationUpdates(receiver,
+            LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY, 60_000L)
+                .setMinUpdateIntervalMillis(5_000L).setMinUpdateDistanceMeters(20f)
+                .setGranularity(Granularity.GRANULARITY_FINE).build(), it) }
+        deliverCacheIntents()
+        fix(45.0)
+        val cache = PendingIntent.getService(app, LocationRequestManager.CACHE_TYPE,
+            Intent(app, LocationManagerService::class.java).setAction("org.microg.gms.ACTION_INTENT_CACHE_MANAGER"),
+            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_NO_CREATE)
+        requireNotNull(cache).send()
+        manager.geofenceManager.stop()
+        createService()
+        fix(45.01, 1)
+        fix(45.00001, 5)
+        fix(45.02, 1)
+        val delivered = shadowOf(app).broadcastIntents.filter { it.action == action }
+            .map { LocationResult.extractResult(it)!!.lastLocation!!.latitude }
+        assertEquals(listOf(45.0, 45.02), delivered)
+    }
+
+    @Test fun balancedMonitorUsesPassiveGpsAndWaitsForFreshDwellEvidence() {
+        val system = shadowOf(app.getSystemService(SystemLocationManager::class.java))
+        val fence = Geofence.Builder().setRequestId("stop").setCircularRegion(45.0, 10.0, 100f)
+            .setTransitionTypes(7).setLoiteringDelay(15_000).setNotificationResponsiveness(60_000)
+            .setExpirationDuration(Geofence.NEVER_EXPIRE).build()
+        val request = GeofencingRequest.Builder().setInitialTrigger(5).addGeofence(fence).build()
+        success { client.addGeofencesWithCallback(request, receiver, it) }
+        assertTrue(system.getLocationRequests("gps").isEmpty())
+        assertEquals(1, system.getLocationRequests("passive").size)
+        fun passiveFix() {
+            system.simulateLocation(Location("gps").apply {
+                latitude = 45.0
+                longitude = 10.0
+                accuracy = 5f
+                elapsedRealtimeNanos = SystemClock.elapsedRealtimeNanos()
+                time = System.currentTimeMillis()
+            })
+            idleMainLooper()
+        }
+        passiveFix()
+        shadowOf(android.os.Looper.getMainLooper()).idleFor(Duration.ofSeconds(16))
+        assertEquals(listOf(1), events().map { it.geofenceTransition })
+        passiveFix()
+        assertEquals(listOf(1, 4), events().map { it.geofenceTransition })
+        assertTrue(system.getLocationRequests("gps").isEmpty())
+        success { client.removeGeofencesWithCallback(RemoveGeofencingRequest.byPendingIntent(receiver), it) }
+        assertTrue(system.getLocationRequests("passive").isEmpty())
+    }
+
+    @Test fun ambiguousBoundaryRequestsOneShortProbeThenReturnsToBalanced() {
+        val system = shadowOf(app.getSystemService(SystemLocationManager::class.java))
+        val request = GeofencingRequest.Builder().setInitialTrigger(1)
+            .addGeofence(Geofence.Builder().setRequestId("door").setCircularRegion(45.0, 10.0, 100f)
+                .setTransitionTypes(3).setExpirationDuration(Geofence.NEVER_EXPIRE).build()).build()
+        success { client.addGeofencesWithCallback(request, receiver, it) }
+        fix(45.01)
+        fix(45.00090, uncertainty = 30f) // About 100 m from the center.
+        assertTrue(events().isEmpty())
+        val probe = system.getLocationRequests("gps").single()
+        assertTrue(probe.durationMillis in 1..10_000L)
+        // A fresh confirmation should be usable even inside the regular sampler's minimum interval.
+        fix(45.00072, seconds = 1, uncertainty = 30f) // About 80 m from the center.
+        assertEquals(listOf(1), events().map { it.geofenceTransition })
+        assertTrue(system.getLocationRequests("gps").isEmpty())
+        fix(45.00090, uncertainty = 30f)
+        assertTrue(system.getLocationRequests("gps").isEmpty())
+        fix(45.01)
+        assertEquals(listOf(1, 2), events().map { it.geofenceTransition })
+    }
+
+    @Test fun disablingLocationSuspendsSamplingUntilAFreshFixAfterRecovery() {
+        val system = shadowOf(app.getSystemService(SystemLocationManager::class.java))
+        fun setEnabled(enabled: Boolean) {
+            system.setLocationEnabled(enabled)
+            app.sendBroadcast(Intent(SystemLocationManager.MODE_CHANGED_ACTION))
+            idleMainLooper()
+        }
+        val request = GeofencingRequest.Builder().setInitialTrigger(1)
+            .addGeofence(Geofence.Builder().setRequestId("gate").setCircularRegion(45.0, 10.0, 100f)
+                .setTransitionTypes(3).setExpirationDuration(Geofence.NEVER_EXPIRE).build()).build()
+        success { client.addGeofencesWithCallback(request, receiver, it) }
+        fix(45.0)
+        setEnabled(false)
+        assertTrue(system.getLocationRequests("passive").isEmpty())
+        fix(45.01)
+        assertEquals(listOf(1), events().map { it.geofenceTransition })
+        setEnabled(true)
+        assertEquals(listOf(1), events().map { it.geofenceTransition })
+        fix(45.01)
+        assertEquals(listOf(1, 2), events().map { it.geofenceTransition })
+    }
+
+    @Test fun revokedPermissionRemovesRegistrationEvenAfterRegrant() {
+        val (otherClient, otherReceiver) = installSecondClient()
+        val request = GeofencingRequest.Builder().setInitialTrigger(1)
+            .addGeofence(Geofence.Builder().setRequestId("gate").setCircularRegion(45.0, 10.0, 100f)
+                .setTransitionTypes(3).setExpirationDuration(Geofence.NEVER_EXPIRE).build()).build()
+        success { otherClient.addGeofencesWithCallback(request, otherReceiver, it) }
+        fix(45.0)
+        fun refreshPermissions(granted: Boolean) {
+            val permission = Manifest.permission.ACCESS_BACKGROUND_LOCATION
+            // The service reads the registering package's grants, separate from the process grants.
+            val info = app.packageManager.getPackageInfo(second, PackageManager.GET_PERMISSIONS)
+            val index = requireNotNull(info.requestedPermissions).indexOf(permission)
+            requireNotNull(info.requestedPermissionsFlags)[index] = if (granted) PackageInfo.REQUESTED_PERMISSION_GRANTED else 0
+            shadowOf(app.packageManager).installPackage(info)
+            assertEquals(granted, app.packageManager.checkPermission(permission, second) == PackageManager.PERMISSION_GRANTED)
+            app.sendBroadcast(Intent(SystemLocationManager.MODE_CHANGED_ACTION))
+            idleMainLooper()
+        }
+        refreshPermissions(false)
+        refreshPermissions(true)
+        fix(45.01)
+        assertEquals(listOf(1), events().map { it.geofenceTransition })
+        assertTrue(shadowOf(app.getSystemService(SystemLocationManager::class.java)).getLocationRequests("passive").isEmpty())
+    }
+
+    @Test fun oneShotCannotConfirmItselfWithTheSameCachedFix() {
+        fix(45.0)
+        val owner = ClientIdentity(app.packageName).apply { uid = Binder.getCallingUid() }
+        val results = mutableListOf<Double?>()
+        fun probe() = lifecycleScope.launch { results.add(manager.confirmGeofenceLocation(owner, 10_000)?.latitude) }
+        probe()
+        idleMainLooper()
+        assertTrue(results.isEmpty())
+        fix(45.01, 1)
+        assertEquals(listOf(45.01), results)
+        probe()
+        shadowOf(android.os.Looper.getMainLooper()).idleFor(Duration.ofSeconds(11))
+        fix(45.0)
+        assertEquals(listOf(45.01, null), results)
+    }
+
+    @Test fun intervalAndMovementAreRelativeToLastDeliveredFix() {
+        val seen = mutableListOf<Double>()
+        val callback = object : ILocationCallback.Stub() {
+            override fun onLocationResult(result: LocationResult) { seen.add(result.lastLocation!!.latitude) }
+            override fun onLocationAvailability(availability: LocationAvailability?) = Unit
+            override fun cancel() = Unit
+        }
+        success { client.registerLocationUpdates(null, Binder(), callback,
+            LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY, 60_000L)
+                .setMinUpdateIntervalMillis(5_000L).setMinUpdateDistanceMeters(20f)
+                .setGranularity(Granularity.GRANULARITY_FINE).build(), it) }
+        fix(45.0)
+        fix(45.01, 1)
+        fix(45.00001, 5)
+        fix(45.02, 1)
+        assertEquals(listOf(45.0, 45.02), seen)
+    }
+}
+
+// Robolectric 4.16 returns early for FLAG_NO_CREATE even when FLAG_UPDATE_CURRENT
+// is also set. Model Android's update of an existing service token in two steps.
+@Implements(PendingIntent::class)
+class CachePendingIntentShadow : ShadowPendingIntent() {
+    companion object {
+        var writes = 0
+
+        @JvmStatic
+        @Implementation(methodName = "getService")
+        fun service(context: Context, code: Int, intent: Intent, flags: Int): PendingIntent? {
+            val existing = getService(context, code, intent, flags)
+            if (existing == null || flags and PendingIntent.FLAG_NO_CREATE == 0 ||
+                flags and PendingIntent.FLAG_UPDATE_CURRENT == 0) return existing
+            if (code == GeofenceManager.CACHE_TYPE) writes++
+            return getService(context, code, intent, flags and PendingIntent.FLAG_NO_CREATE.inv())
+        }
+    }
+}

@@ -52,6 +52,10 @@ class LocationRequestManager(private val context: Context, override val lifecycl
         private set
     var intervalMillis: Long = Long.MAX_VALUE
         private set
+    var hasGeofenceSampler: Boolean = false
+        private set
+    var geofencesOnly: Boolean = false
+        private set
     var hasFastBinderRequest: Boolean = false
         private set
     var hasNonOneShotFastRequest: Boolean = false
@@ -125,6 +129,8 @@ class LocationRequestManager(private val context: Context, override val lifecycl
             try {
                 val startedHolder = holder?.update(callback, request, isCurrentLocation, isInternalSampler)
                     ?: LocationRequestHolder(context, clientIdentity, request, callback, null, isCurrentLocation, isInternalSampler).start().also {
+                    // A confirmation may start in the very same millisecond as the ambiguous fix.
+                    if (isInternalSampler && request.maxUpdateAgeMillis == 0L) return@also
                     var effectiveGranularity = it.effectiveGranularity
                     if (effectiveGranularity == GRANULARITY_FINE && database.getForceCoarse(it.clientIdentity.packageName) && !clientIdentity.isSelfUser()) effectiveGranularity = GRANULARITY_COARSE
                     val lastLocation = lastLocationCapsule.getLocation(effectiveGranularity, request.maxUpdateAgeMillis)
@@ -134,6 +140,8 @@ class LocationRequestManager(private val context: Context, override val lifecycl
                 binder.linkToDeath(this, 0)
             } catch (e: Exception) {
                 holder?.cancel()
+                // The geofence owner must be able to retry a sampler that never started.
+                if (isInternalSampler) throw e
             }
             recalculateRequests()
         }
@@ -157,11 +165,11 @@ class LocationRequestManager(private val context: Context, override val lifecycl
         lock.withLock {
             try {
                 pendingIntentRequests[pendingIntent] = LocationRequestHolder(context, clientIdentity, request, null, pendingIntent).start().also {
-                    cacheManager.add(it.asParcelable()) { it.pendingIntent == pendingIntent }
                     var effectiveGranularity = it.effectiveGranularity
                     if (effectiveGranularity == GRANULARITY_FINE && database.getForceCoarse(it.clientIdentity.packageName) && !clientIdentity.isSelfUser()) effectiveGranularity = GRANULARITY_COARSE
                     val lastLocation = lastLocationCapsule.getLocation(effectiveGranularity, request.maxUpdateAgeMillis)
                     if (lastLocation != null) it.processNewLocation(lastLocation)
+                    cacheManager.add(it.asParcelable()) { it.pendingIntent == pendingIntent }
                 }
             } catch (e: Exception) {
                 // Ignore
@@ -232,6 +240,8 @@ class LocationRequestManager(private val context: Context, override val lifecycl
         val newGranularity = merged.maxOfOrNull { it.effectiveGranularity } ?: GRANULARITY_PERMISSION_LEVEL
         val newPriority = merged.minOfOrNull { it.effectivePriority } ?: PRIORITY_PASSIVE
         val newIntervalMillis = merged.minOfOrNull { it.intervalMillis } ?: Long.MAX_VALUE
+        val newHasGeofenceSampler = merged.any { it.isInternalSampler && !it.isOneShot }
+        val newGeofencesOnly = newHasGeofenceSampler && merged.all { (it.isInternalSampler && !it.isOneShot) || it.effectivePriority == PRIORITY_PASSIVE }
         val newHasFastBinder = binderRequests.values.any {
             !it.isOneShot &&
                 !it.isInternalSampler &&
@@ -273,6 +283,7 @@ class LocationRequestManager(private val context: Context, override val lifecycl
         val deadlineChanged = newNearestDeadline != nearestFiniteDeadlineMs
         nearestFiniteDeadlineMs = newNearestDeadline
         val changed = newPriority != priority || newGranularity != granularity || newIntervalMillis != intervalMillis ||
+            newHasGeofenceSampler != hasGeofenceSampler || newGeofencesOnly != geofencesOnly ||
             newHasFastBinder != hasFastBinderRequest || newHasNonOneShotFast != hasNonOneShotFastRequest ||
             newHasOneShot != hasOneShotRequest ||
             newOneShotDeadline != oneShotDeadlineElapsedMs || newOneShotMaxUpdateAge != oneShotMaxUpdateAgeMillis ||
@@ -282,6 +293,8 @@ class LocationRequestManager(private val context: Context, override val lifecycl
             priority = newPriority
             granularity = newGranularity
             intervalMillis = newIntervalMillis
+            hasGeofenceSampler = newHasGeofenceSampler
+            geofencesOnly = newGeofencesOnly
             hasFastBinderRequest = newHasFastBinder
             hasNonOneShotFastRequest = newHasNonOneShotFast
             hasOneShotRequest = newHasOneShot
@@ -382,7 +395,7 @@ class LocationRequestManager(private val context: Context, override val lifecycl
     private suspend fun nextCheckDelayMillis(): Long = lock.withLock {
         val merged = binderRequests.values + pendingIntentRequests.values
         val nearestFinite = merged.filter { it.hasFiniteDuration }.minOfOrNull { it.timePendingMillis }
-        val screenOn = runCatching { context.getSystemService<PowerManager>()?.isInteractive }.getOrNull() ?: true
+        val screenOn = runCatching { context.getSystemService<PowerManager>()?.screenInteractive() }.getOrNull() ?: true
         highAccuracyCheckDelayMs(screenOn, nearestFinite)
     }
 
@@ -634,6 +647,8 @@ class LocationRequestManager(private val context: Context, override val lifecycl
                 val result = LocationResult.create(listOf(returnedLocation))
                 callback?.onLocationResult(result)
                 pendingIntent?.send(context, 0, Intent().apply { putExtra(LocationResult.EXTRA_LOCATION_RESULT, result) })
+                // Only a successful delivery advances the baseline for interval and distance checks.
+                lastLocation = Location(location)
                 if (request.maxUpdates != Int.MAX_VALUE) updates++
                 check()
                 return true

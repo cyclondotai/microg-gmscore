@@ -3,300 +3,795 @@
 package org.microg.gms.location.manager
 
 import android.Manifest
+import android.app.AlarmManager
 import android.app.AppOpsManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.location.Location
-import android.os.*
+import android.os.Binder
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.PowerManager
+import android.os.SystemClock
+import androidx.core.content.ContextCompat
+import androidx.core.location.LocationManagerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.lifecycleScope
-import androidx.core.content.ContextCompat
 import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.internal.safeparcel.SafeParcelableSerializer
-import com.google.android.gms.location.*
-import com.google.android.gms.location.internal.*
-import kotlinx.coroutines.*
+import com.google.android.gms.location.GeofenceStatusCodes
+import com.google.android.gms.location.GeofencingEvent
+import com.google.android.gms.location.GeofencingRequest
+import com.google.android.gms.location.Granularity
+import com.google.android.gms.location.ILocationCallback
+import com.google.android.gms.location.LocationAvailability
+import com.google.android.gms.location.LocationRequest
+import com.google.android.gms.location.LocationResult
+import com.google.android.gms.location.internal.ClientIdentity
+import com.google.android.gms.location.internal.ParcelableGeofence
+import com.google.android.gms.location.internal.RemoveGeofencingRequest
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
 import org.microg.gms.utils.IntentCacheManager
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+import android.location.LocationManager as SystemLocationManager
 
-/** App-scoped registration, fused sampling and same-boot recovery through the existing intent cache. */
-internal class GeofenceManager(private val context: Context, private val locations: LocationManager,
-    override val lifecycle: Lifecycle) : LifecycleOwner {
-    private data class Entry(val owner: ClientIdentity, val intent: PendingIntent, val fence: ParcelableGeofence,
-        val initial: Int, var state: GeofenceState = GeofenceState())
-    private val entries = mutableMapOf<Pair<String, String>, Entry>()
+/** App-scoped registration, fused sampling, suspend-safe deadlines, and same-boot recovery. */
+internal class GeofenceManager(
+    private val context: Context,
+    private val locations: LocationManager,
+    override val lifecycle: Lifecycle,
+) : LifecycleOwner {
+    private val engine = GeofenceLifecycleEngine<PendingIntent, Location, ParcelableGeofence> { lat1, lon1, lat2, lon2 ->
+        val distances = FloatArray(1)
+        Location.distanceBetween(lat1, lon1, lat2, lon2, distances)
+        distances[0]
+    }
+    private val ownerIdentities = mutableMapOf<String, ClientIdentity>()
     private val bindings = mutableMapOf<String, IBinder>()
-    private val bindingPlans = mutableMapOf<String, GeofenceSamplingPlan>()
+    private val bindingRequests = mutableMapOf<String, GeofenceSamplerRequest>()
     private val cache by lazy { IntentCacheManager.create<LocationManagerService, Bundle>(context, CACHE_TYPE) }
+    private val mainHandler by lazy { Handler(context.mainLooper) }
+    private val alarmManager by lazy { context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager }
+    private val appOpsManager by lazy { context.getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager }
+    private val osWakeLock: PowerManager.WakeLock? by lazy {
+        runCatching {
+            (context.getSystemService(Context.POWER_SERVICE) as? PowerManager)
+                ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "microg:geofence-delivery")
+                ?.apply { setReferenceCounted(false) }
+        }.getOrNull()
+    }
+    private val wakeGate = WakeLeaseGate(object : WakeLockAdapter {
+        override fun acquire(timeoutMs: Long) {
+            runCatching { osWakeLock?.acquire(timeoutMs) }
+        }
+
+        override fun release() {
+            runCatching {
+                if (osWakeLock?.isHeld == true) osWakeLock?.release()
+            }
+        }
+    })
+
     private val ready = CompletableDeferred<Unit>()
     private val lock = Mutex()
-    private var started = false
+    private val deliveryLock = Mutex()
+    @Volatile private var started = false
     private var holdingService = false
-    private var ticker: Job? = null
-    private var tickerNextFireAtMs: Long = Long.MAX_VALUE
-    private val lastLocations = mutableMapOf<String, Location>()
+    private var receiversRegistered = false
+    private var appOpsWatching = false
+    private var scheduledAlarmAtMs: Long? = null
+    private var deadlineFallbackJob: Job? = null
+
+    @Volatile
+    private var watchedPackages: Set<String> = emptySet()
+
+    private val probesInFlight = mutableMapOf<String, Job>()
+
+    private val deadlineAlarmListener = if (Build.VERSION.SDK_INT >= 24) {
+        AlarmManager.OnAlarmListener {
+            scheduledAlarmAtMs = null
+            launchWithWake { handleDeadline() }
+        }
+    } else {
+        null
+    }
+
+    private val locationStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (watchedPackages.isEmpty()) return
+            launchWithWake { handleEnvironmentChanged() }
+        }
+    }
+
+    private val packageStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_PACKAGE_REMOVED &&
+                intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)
+            ) {
+                return
+            }
+            val pkg = intent?.data?.schemeSpecificPart
+            if (pkg != null && pkg !in watchedPackages) return
+            launchWithWake { handleEnvironmentChanged() }
+        }
+    }
+
+    private val appOpsListener = AppOpsManager.OnOpChangedListener { _, packageName ->
+        if (watchedPackages.isEmpty()) return@OnOpChangedListener
+        if (packageName != null && packageName !in watchedPackages) return@OnOpChangedListener
+        launchWithWake { handleEnvironmentChanged() }
+    }
+
     fun start() {
         if (started) return
         started = true
+        registerSystemWatchers()
         cache
     }
-    private fun nextTickerDelayMs(now: Long): Long {
-        val deadlines = mutableListOf<Long>()
-        for (entry in entries.values) {
-            if (entry.fence.expirationTime != -1L) deadlines += entry.fence.expirationTime
-            if (entry.state.inside == true && !entry.state.dwelled && entry.state.dwellArmed &&
-                entry.fence.transitionTypes and 4 != 0) {
-                val loc = lastLocations[entry.owner.packageName]
-                val freshForDwell = loc != null && (now - loc.elapsedRealtimeNanos / 1_000_000) in 0..120_000L && loc.hasAccuracy()
-                if (freshForDwell) {
-                    val dwellAt = entry.state.enteredAt + entry.fence.loiteringDelay.coerceAtLeast(0)
-                    // Avoid 1 Hz spinning when an overdue dwell could not transition on an ambiguous fix.
-                    deadlines += if (dwellAt <= now) now + 10_000L else dwellAt
-                }
+
+    fun stop() {
+        cancelDeadline()
+        unregisterSystemWatchers()
+        probesInFlight.values.toList().forEach { it.cancel() }
+        probesInFlight.clear()
+        bindings.clear()
+        bindingRequests.clear()
+        wakeGate.releaseAll()
+        started = false
+    }
+
+    private fun registerSystemWatchers() {
+        if (!receiversRegistered) {
+            val locationFilter = IntentFilter().apply {
+                addAction(SystemLocationManager.MODE_CHANGED_ACTION)
+                addAction(SystemLocationManager.PROVIDERS_CHANGED_ACTION)
+            }
+            val packageFilter = IntentFilter().apply {
+                addAction(Intent.ACTION_PACKAGE_REMOVED)
+                addAction(Intent.ACTION_PACKAGE_DATA_CLEARED)
+                addDataScheme("package")
+            }
+            runCatching {
+                ContextCompat.registerReceiver(
+                    context,
+                    locationStateReceiver,
+                    locationFilter,
+                    ContextCompat.RECEIVER_NOT_EXPORTED,
+                )
+                ContextCompat.registerReceiver(
+                    context,
+                    packageStateReceiver,
+                    packageFilter,
+                    ContextCompat.RECEIVER_NOT_EXPORTED,
+                )
+                receiversRegistered = true
+            }.onFailure {
+                runCatching { context.unregisterReceiver(locationStateReceiver) }
+                runCatching { context.unregisterReceiver(packageStateReceiver) }
             }
         }
-        return geofenceNextTickerDelayMs(now, deadlines)
-    }
-    private fun ensureTicker(fromTicker: Boolean = false) {
-        val now = SystemClock.elapsedRealtime()
-        val desiredDelay = nextTickerDelayMs(now)
-        val desiredFireAt = now + desiredDelay
-        if (ticker?.isActive == true && (fromTicker || desiredFireAt >= tickerNextFireAtMs - 500L)) return
-        ticker?.cancel()
-        tickerNextFireAtMs = desiredFireAt
-        ticker = lifecycleScope.launchWhenStarted {
-            while (isActive) {
-                val waitMs = lock.withLock {
-                    val t = SystemClock.elapsedRealtime()
-                    val d = nextTickerDelayMs(t)
-                    tickerNextFireAtMs = t + d
-                    d
-                }
-                delay(waitMs)
-                lock.withLock {
-                    val t = SystemClock.elapsedRealtime()
-                    val blocked = entries.values.map { it.owner }.distinctBy { it.packageName }.filterNot { permitted(it) }.map { it.packageName }.toSet()
-                    val ownAllowed = ownPermission()
-                    val expired = entries.filter { !ownAllowed || it.value.owner.packageName in blocked ||
-                        (it.value.fence.expirationTime != -1L && it.value.fence.expirationTime <= t) }.keys
-                    expired.toList().forEach { removeEntry(it) }
-                    for ((owner, location) in lastLocations.toMap()) {
-                        if (t - location.elapsedRealtimeNanos / 1_000_000 <= 120_000) evaluate(owner, location, t)
-                    }
-                    refreshBindings(fromTicker = true)
-                }
+        if (!appOpsWatching) {
+            runCatching {
+                appOpsManager?.startWatchingMode(AppOpsManager.OPSTR_FINE_LOCATION, null, appOpsListener)
+                appOpsWatching = true
             }
         }
     }
-    fun stop() { ticker?.cancel(); ticker = null; tickerNextFireAtMs = Long.MAX_VALUE; started = false }
-    private fun ownPermission() = listOf(Manifest.permission.ACCESS_FINE_LOCATION)
-        .plus(if (Build.VERSION.SDK_INT >= 29) listOf(Manifest.permission.ACCESS_BACKGROUND_LOCATION) else emptyList())
-        .all { ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED }
-    private fun permitted(owner: ClientIdentity): Boolean {
+
+    private fun unregisterSystemWatchers() {
+        if (receiversRegistered) {
+            receiversRegistered = false
+            runCatching { context.unregisterReceiver(locationStateReceiver) }
+            runCatching { context.unregisterReceiver(packageStateReceiver) }
+        }
+        if (appOpsWatching) {
+            appOpsWatching = false
+            runCatching { appOpsManager?.stopWatchingMode(appOpsListener) }
+        }
+    }
+
+    private fun ownPermission(): Boolean {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            return false
+        }
+        if (Build.VERSION.SDK_INT >= 29 &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_BACKGROUND_LOCATION) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return false
+        }
+        return true
+    }
+
+    private fun isLocationEnabled(): Boolean {
+        val system = context.getSystemService(Context.LOCATION_SERVICE) as? SystemLocationManager ?: return true
+        return runCatching { LocationManagerCompat.isLocationEnabled(system) }.getOrDefault(true)
+    }
+
+    private fun ownerAccess(owner: GeofenceOwner): GeofenceOwnerAccess {
         val pm = context.packageManager
-        if (runCatching { pm.getApplicationInfo(owner.packageName, 0).uid }.getOrNull() != owner.uid) return false
-        if (pm.checkPermission(Manifest.permission.ACCESS_FINE_LOCATION, owner.packageName) != PackageManager.PERMISSION_GRANTED) return false
-        if (Build.VERSION.SDK_INT >= 29 && pm.checkPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION, owner.packageName) != PackageManager.PERMISSION_GRANTED) return false
-        return try {
-            val ops = context.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
-            ops.checkOpNoThrow(AppOpsManager.OPSTR_FINE_LOCATION, owner.uid, owner.packageName) == AppOpsManager.MODE_ALLOWED
-        } catch (_: Exception) { false }
+        val installedUid = try {
+            pm.getApplicationInfo(owner.packageName, 0).uid
+        } catch (_: PackageManager.NameNotFoundException) {
+            return GeofenceOwnerAccess.REMOVED
+        } catch (_: RuntimeException) {
+            return GeofenceOwnerAccess.BLOCKED
+        }
+        if (installedUid != owner.uid) return GeofenceOwnerAccess.REMOVED
+        if (pm.checkPermission(Manifest.permission.ACCESS_FINE_LOCATION, owner.packageName) != PackageManager.PERMISSION_GRANTED) {
+            return GeofenceOwnerAccess.REMOVED
+        }
+        if (Build.VERSION.SDK_INT >= 29 &&
+            pm.checkPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION, owner.packageName) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return GeofenceOwnerAccess.REMOVED
+        }
+        val appOpAllowed = try {
+            val ops = appOpsManager ?: return GeofenceOwnerAccess.ALLOWED
+            val mode = if (Build.VERSION.SDK_INT >= 29) {
+                ops.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_FINE_LOCATION, owner.uid, owner.packageName)
+            } else {
+                @Suppress("DEPRECATION")
+                ops.checkOpNoThrow(AppOpsManager.OPSTR_FINE_LOCATION, owner.uid, owner.packageName)
+            }
+            mode == AppOpsManager.MODE_ALLOWED
+        } catch (_: Exception) {
+            false
+        }
+        return if (appOpAllowed) GeofenceOwnerAccess.ALLOWED else GeofenceOwnerAccess.BLOCKED
     }
+
+    private fun currentEnvironment(): GeofenceEnvironment {
+        val available = ownPermission() && isLocationEnabled()
+        return object : GeofenceEnvironment {
+            override val ownAvailable: Boolean = available
+            // A batch can restore hundreds of entries for the same package.
+            private val access = mutableMapOf<GeofenceOwner, GeofenceOwnerAccess>()
+            override fun ownerAccess(owner: GeofenceOwner) = access.getOrPut(owner) {
+                this@GeofenceManager.ownerAccess(owner)
+            }
+        }
+    }
+
     suspend fun add(owner: ClientIdentity, request: GeofencingRequest?, intent: PendingIntent?): Int {
         start()
         withTimeout(5_000) { ready.await() }
-        if (!permitted(owner)) return GeofenceStatusCodes.GEOFENCE_INSUFFICIENT_LOCATION_PERMISSION
-        if (!ownPermission()) return GeofenceStatusCodes.GEOFENCE_NOT_AVAILABLE
-        if (intent == null || intent.creatorUid != owner.uid || intent.creatorPackage != owner.packageName) return CommonStatusCodes.DEVELOPER_ERROR
-        if (Build.VERSION.SDK_INT >= 31 && intent.isImmutable) return CommonStatusCodes.DEVELOPER_ERROR
+        val ownerKey = GeofenceOwner(owner.packageName, owner.uid)
+        val env = currentEnvironment()
+        if (env.ownerAccess(ownerKey) != GeofenceOwnerAccess.ALLOWED) {
+            return GeofenceStatusCodes.GEOFENCE_INSUFFICIENT_LOCATION_PERMISSION
+        }
+        if (!env.ownAvailable) {
+            return GeofenceStatusCodes.GEOFENCE_NOT_AVAILABLE
+        }
+        if (intent == null || intent.creatorUid != owner.uid || intent.creatorPackage != owner.packageName) {
+            return CommonStatusCodes.DEVELOPER_ERROR
+        }
+        if (Build.VERSION.SDK_INT >= 31 && intent.isImmutable) {
+            return CommonStatusCodes.DEVELOPER_ERROR
+        }
         val fences = request?.geofences?.map { it as? ParcelableGeofence ?: return CommonStatusCodes.DEVELOPER_ERROR }
             ?: return CommonStatusCodes.DEVELOPER_ERROR
-        if (fences.size > 100) return GeofenceStatusCodes.GEOFENCE_TOO_MANY_GEOFENCES
-        if (fences.isEmpty() || fences.any {
-                it.requestId.isNullOrBlank() || it.requestId.length > 100 || !it.latitude.isFinite() || it.latitude !in -90.0..90.0 ||
-                    !it.longitude.isFinite() || it.longitude !in -180.0..180.0 || !it.radius.isFinite() || it.radius <= 0 ||
-                    it.transitionTypes and 7 == 0 || it.transitionTypes and 7 != it.transitionTypes ||
-                    (it.transitionTypes and 4 != 0 && it.loiteringDelay < 0) || it.regionType != 1
-            }) return CommonStatusCodes.DEVELOPER_ERROR
-        return lock.withLock {
-            val ownerEntries = entries.values.filter { it.owner.packageName == owner.packageName }
-            val replacement = fences.map { it.requestId }.toSet()
-            if (ownerEntries.count { it.fence.requestId !in replacement } + replacement.size > 100 ||
-                entries.size - ownerEntries.count { it.fence.requestId in replacement } + replacement.size > 500) return@withLock GeofenceStatusCodes.GEOFENCE_TOO_MANY_GEOFENCES
-            if ((ownerEntries.filter { it.fence.requestId !in replacement }.map { it.intent } + intent).toSet().size > 5) return@withLock GeofenceStatusCodes.GEOFENCE_TOO_MANY_PENDING_INTENTS
-            val before = replacement.associateWith { entries[owner.packageName to it] }
-            try {
-                for (fence in fences) {
-                    val key = owner.packageName to fence.requestId
-                    entries[key] = Entry(owner, intent, fence, request!!.initialTrigger)
-                    save(entries.getValue(key))
+        val specPairs = fences.map { it.toSpec() to it }
+
+        var probes: List<GeofenceProbeRequest> = emptyList()
+        val status = lock.withLock {
+            val now = SystemClock.elapsedRealtime()
+            val freshEnv = currentEnvironment()
+            when (val result = engine.add(ownerKey, intent, specPairs, request.initialTrigger, now, freshEnv)) {
+                is GeofenceAddResult.Rejected -> {
+                    result.outcome?.let {
+                        persistChanges(it)
+                        applyRuntimeState(it, throwOnBindError = false)
+                    }
+                    when (result.error) {
+                        GeofenceAddError.INSUFFICIENT_LOCATION_PERMISSION ->
+                            GeofenceStatusCodes.GEOFENCE_INSUFFICIENT_LOCATION_PERMISSION
+                        GeofenceAddError.NOT_AVAILABLE -> GeofenceStatusCodes.GEOFENCE_NOT_AVAILABLE
+                        GeofenceAddError.TOO_MANY_GEOFENCES -> GeofenceStatusCodes.GEOFENCE_TOO_MANY_GEOFENCES
+                        GeofenceAddError.TOO_MANY_PENDING_INTENTS -> GeofenceStatusCodes.GEOFENCE_TOO_MANY_PENDING_INTENTS
+                        GeofenceAddError.DEVELOPER_ERROR -> CommonStatusCodes.DEVELOPER_ERROR
+                    }
                 }
-                refreshBindings()
-                CommonStatusCodes.SUCCESS
-            } catch (_: Exception) {
-                // A failed registration must not leave newly admitted fences behind.
-                for ((id, previous) in before) {
-                    removeEntry(owner.packageName to id)
-                    if (previous != null) { entries[owner.packageName to id] = previous; save(previous) }
+
+                is GeofenceAddResult.Accepted -> {
+                    val previousIdentity = ownerIdentities[owner.packageName]
+                    ownerIdentities[owner.packageName] = owner
+                    try {
+                        persistChanges(result.outcome)
+                        applyRuntimeState(result.outcome, throwOnBindError = true)
+                        probes = result.outcome.probeRequests
+                        CommonStatusCodes.SUCCESS
+                    } catch (_: Exception) {
+                        // A failed registration must not leave newly admitted fences behind.
+                        val rolledBack = engine.rollbackAdd(owner.packageName, result.previousEntries, SystemClock.elapsedRealtime(), freshEnv)
+                        if (previousIdentity != null && engine.hasOwner(owner.packageName)) {
+                            ownerIdentities[owner.packageName] = previousIdentity
+                        }
+                        persistChanges(rolledBack)
+                        runCatching { applyRuntimeState(rolledBack, throwOnBindError = false) }
+                        GeofenceStatusCodes.GEOFENCE_NOT_AVAILABLE
+                    }
                 }
-                runCatching { refreshBindings() }
-                GeofenceStatusCodes.GEOFENCE_NOT_AVAILABLE
             }
         }
+        dispatchProbes(probes)
+        return status
     }
+
     suspend fun remove(owner: ClientIdentity, request: RemoveGeofencingRequest?): Int {
-        start(); withTimeout(5_000) { ready.await() }
+        start()
+        withTimeout(5_000) { ready.await() }
         if (request == null) return CommonStatusCodes.DEVELOPER_ERROR
         if (request.pendingIntent?.let { it.creatorUid != owner.uid } == true) return CommonStatusCodes.DEVELOPER_ERROR
-        return lock.withLock {
-            entries.filter { it.value.owner.packageName == owner.packageName && it.value.owner.uid == owner.uid &&
-                (it.value.fence.requestId in request.geofenceIds.orEmpty() || it.value.intent == request.pendingIntent) }.keys.toList().forEach { removeEntry(it) }
-            refreshBindings(); CommonStatusCodes.SUCCESS
+        val probes = lock.withLock {
+            val outcome = engine.remove(
+                owner = GeofenceOwner(owner.packageName, owner.uid),
+                requestIds = request.geofenceIds.orEmpty().toSet(),
+                destination = request.pendingIntent,
+                nowMs = SystemClock.elapsedRealtime(),
+                env = currentEnvironment(),
+            )
+            persistChanges(outcome)
+            applyRuntimeState(outcome, throwOnBindError = false)
+            outcome.probeRequests
         }
+        dispatchProbes(probes)
+        return CommonStatusCodes.SUCCESS
     }
+
     suspend fun removeAll(owner: ClientIdentity): Int {
-        start(); withTimeout(5_000) { ready.await() }
-        return lock.withLock {
-            entries.filter { it.value.owner.packageName == owner.packageName && it.value.owner.uid == owner.uid }.keys.toList().forEach { removeEntry(it) }
-            refreshBindings(); CommonStatusCodes.SUCCESS
+        start()
+        withTimeout(5_000) { ready.await() }
+        val probes = lock.withLock {
+            val outcome = engine.removeAll(
+                owner = GeofenceOwner(owner.packageName, owner.uid),
+                nowMs = SystemClock.elapsedRealtime(),
+                env = currentEnvironment(),
+            )
+            persistChanges(outcome)
+            applyRuntimeState(outcome, throwOnBindError = false)
+            outcome.probeRequests
         }
+        dispatchProbes(probes)
+        return CommonStatusCodes.SUCCESS
     }
-    private fun save(entry: Entry) {
-        val bundle = Bundle().apply {
-            putString("owner", entry.owner.packageName); putInt("uid", entry.owner.uid)
-            putParcelable("intent", entry.intent); putParcelable("fence", entry.fence); putInt("initial", entry.initial)
-            putInt("inside", when(entry.state.inside) { true -> 1; false -> 0; null -> -1 })
-            putLong("entered", entry.state.enteredAt); putBoolean("dwelled", entry.state.dwelled)
-            putBoolean("armed", entry.state.dwellArmed)
-        }
-        cache.add(bundle) { it.getString("owner") == entry.owner.packageName && it.getParcelable<ParcelableGeofence>("fence")?.requestId == entry.fence.requestId }
+
+    /** Delivers a location obtained from an external confirmation probe through the normal ordered path. */
+    internal suspend fun onProbeLocation(ownerPackage: String, location: Location) {
+        evaluateLocations(ownerPackage, listOf(location))
     }
-    private fun removeEntry(key: Pair<String, String>) {
-        entries.remove(key)
-        cache.removeIf { it.getString("owner") == key.first && it.getParcelable<ParcelableGeofence>("fence")?.requestId == key.second }
-    }
+
     fun handleCacheIntent(intent: Intent) {
         cache.processIntent(intent)
-        lifecycleScope.launchWhenStarted {
-            lock.withLock {
+        launchWithWake {
+            val outcome = lock.withLock {
+                val now = SystemClock.elapsedRealtime()
+                val env = currentEnvironment()
+                var pruneCache = cache.getEntries().size > 500
                 for (row in cache.getEntries().take(500)) {
                     runCatching {
                         row.classLoader = ParcelableGeofence::class.java.classLoader
-                        val owner = ClientIdentity(requireNotNull(row.getString("owner"))).apply { uid = row.getInt("uid"); pid = 0 }
+                        val pkg = requireNotNull(row.getString("owner"))
+                        val uid = row.getInt("uid")
+                        val ownerIdentity = ClientIdentity(pkg).apply {
+                            this.uid = uid
+                            this.pid = 0
+                            this.attributionTag = row.getString("attr")
+                        }
                         val pending = requireNotNull(row.getParcelable<PendingIntent>("intent"))
                         val fence = requireNotNull(row.getParcelable<ParcelableGeofence>("fence"))
-                        if (ownPermission() && permitted(owner) && pending.creatorUid == owner.uid && pending.creatorPackage == owner.packageName && (fence.expirationTime == -1L || fence.expirationTime > SystemClock.elapsedRealtime())) {
-                            entries.putIfAbsent(owner.packageName to fence.requestId, Entry(owner, pending, fence, row.getInt("initial"),
-                                GeofenceState(when(row.getInt("inside", -1)) { 1 -> true; 0 -> false; else -> null }, row.getLong("entered"), row.getBoolean("dwelled"), row.getBoolean("armed"))))
-                        } else cache.remove(row)
-                    }.onFailure { cache.remove(row) }
+                        val state = GeofenceState(
+                            inside = when (row.getInt("inside", -1)) {
+                                1 -> true
+                                0 -> false
+                                else -> null
+                            },
+                            enteredAt = row.getLong("entered"),
+                            dwelled = row.getBoolean("dwelled"),
+                            dwellArmed = row.getBoolean("armed"),
+                        )
+                        if (pending.creatorUid == uid && pending.creatorPackage == pkg) {
+                            val record = GeofenceRecord(
+                                owner = GeofenceOwner(pkg, uid),
+                                destination = pending,
+                                spec = fence.toSpec(),
+                                initialTrigger = row.getInt("initial"),
+                                payload = fence,
+                                state = state,
+                            )
+                            if (engine.restoreEntry(record, now, env)) {
+                                if (pkg !in ownerIdentities) ownerIdentities[pkg] = ownerIdentity
+                            } else {
+                                pruneCache = true
+                            }
+                        } else {
+                            pruneCache = true
+                        }
+                    }.onFailure { pruneCache = true }
                 }
-                refreshBindings()
+                val reconciled = engine.reconcile(now, env)
+                persistChanges(reconciled, pruneCache)
+                applyRuntimeState(reconciled, throwOnBindError = false)
                 ready.complete(Unit)
+                reconciled
             }
+            dispatchProbes(outcome.probeRequests)
         }
     }
-    private fun samplingPlanFor(ownerPackage: String, ownerEntries: List<Entry>): GeofenceSamplingPlan {
-        val responsiveness = ownerEntries.minOf {
-            if (it.fence.notificationResponsiveness <= 0) 60_000L else it.fence.notificationResponsiveness.toLong()
+
+    private suspend fun evaluateLocations(ownerPackage: String, locationsBatch: List<Location>) {
+        if (locationsBatch.isEmpty()) return
+        val outcome = lock.withLock {
+            val now = SystemClock.elapsedRealtime()
+            val fixes = locationsBatch.map { loc ->
+                GeofenceFix(
+                    latitude = loc.latitude,
+                    longitude = loc.longitude,
+                    accuracy = loc.accuracy,
+                    hasAccuracy = loc.hasAccuracy(),
+                    elapsedMs = loc.elapsedRealtimeNanos / 1_000_000L,
+                    raw = loc,
+                )
+            }
+            val result = engine.onLocationBatch(ownerPackage, fixes, now, currentEnvironment())
+            persistChanges(result)
+            applyRuntimeState(result, throwOnBindError = false)
+            result
         }
-        val prevPlan = bindingPlans[ownerPackage]
-        val maxLocationAgeMs = maxOf(300_000L, (prevPlan?.intervalMs ?: 60_000L) * 3L)
-        val location = lastLocations[ownerPackage]?.takeIf {
-            val ageMs = SystemClock.elapsedRealtime() - it.elapsedRealtimeNanos / 1_000_000
-            ageMs in 0..maxLocationAgeMs && it.hasAccuracy()
-        }
-        if (location == null) return geofenceSamplingPlan(responsiveness, null, null, prevPlan?.priority)
-        val distances = FloatArray(1)
-        val minEdge = ownerEntries.minOfOrNull { entry ->
-            Location.distanceBetween(location.latitude, location.longitude, entry.fence.latitude, entry.fence.longitude, distances)
-            kotlin.math.abs(distances[0] - entry.fence.radius)
-        }
-        return geofenceSamplingPlan(responsiveness, minEdge, location.accuracy, prevPlan?.priority)
+        deliverAll(outcome.deliveries)
+        dispatchProbes(outcome.probeRequests)
     }
-    private suspend fun refreshBindings(fromTicker: Boolean = false) {
-        if (entries.isNotEmpty()) ensureTicker(fromTicker) else { ticker?.cancel(); ticker = null; tickerNextFireAtMs = Long.MAX_VALUE }
-        val owners = entries.values.map { it.owner }.distinctBy { it.packageName }
-        for (name in bindings.keys.filter { name -> owners.none { it.packageName == name } }.toList()) {
-            locations.removeBinderRequest(bindings.remove(name)!!); lastLocations.remove(name); bindingPlans.remove(name)
+
+    private suspend fun handleAvailability(ownerPackage: String, available: Boolean) {
+        val outcome = lock.withLock {
+            val result = engine.onLocationAvailabilityChanged(
+                ownerPackage = ownerPackage,
+                available = available,
+                nowMs = SystemClock.elapsedRealtime(),
+                env = currentEnvironment(),
+            )
+            persistChanges(result)
+            applyRuntimeState(result, throwOnBindError = false)
+            result
         }
-        for (owner in owners) {
-            val ownerEntries = entries.values.filter { it.owner.packageName == owner.packageName }
-            val plan = samplingPlanFor(owner.packageName, ownerEntries)
-            if (bindings.containsKey(owner.packageName) && bindingPlans[owner.packageName] == plan) continue
-            bindings.remove(owner.packageName)?.let { locations.removeBinderRequest(it) }
+        dispatchProbes(outcome.probeRequests)
+    }
+
+    private suspend fun handleSamplerCancelled(ownerPackage: String, binder: IBinder) {
+        val outcome = lock.withLock {
+            // Removing a superseded sampling request also cancels its callback. Only react to the active one.
+            if (bindings[ownerPackage] !== binder) return@withLock null
+            probesInFlight.remove(ownerPackage)?.cancel()
+            bindings.remove(ownerPackage)
+            bindingRequests.remove(ownerPackage)
+            val result = engine.onSamplerCancelled(ownerPackage, SystemClock.elapsedRealtime(), currentEnvironment())
+            persistChanges(result)
+            applyRuntimeState(result, throwOnBindError = false)
+            result
+        }
+        if (outcome != null) {
+            dispatchProbes(outcome.probeRequests)
+        }
+    }
+
+    private suspend fun handleDeadline() {
+        val outcome = lock.withLock {
+            val result = engine.onDeadline(SystemClock.elapsedRealtime(), currentEnvironment())
+            persistChanges(result)
+            applyRuntimeState(result, throwOnBindError = false)
+            result
+        }
+        dispatchProbes(outcome.probeRequests)
+    }
+
+    private suspend fun handleEnvironmentChanged() {
+        val outcome = lock.withLock {
+            val result = engine.onEnvironmentChanged(SystemClock.elapsedRealtime(), currentEnvironment())
+            persistChanges(result)
+            applyRuntimeState(result, throwOnBindError = false)
+            result
+        }
+        dispatchProbes(outcome.probeRequests)
+    }
+
+    private fun persistChanges(outcome: GeofenceStepOutcome<PendingIntent, Location, ParcelableGeofence>, prune: Boolean = false) {
+        if (!prune && outcome.saved.isEmpty() && outcome.removedKeys.isEmpty()) return
+        cache.replaceAll(engine.allRecords().map { record ->
+            Bundle().apply {
+                putString("owner", record.owner.packageName)
+                putInt("uid", record.owner.uid)
+                ownerIdentities[record.owner.packageName]?.attributionTag?.let { putString("attr", it) }
+                putParcelable("intent", record.destination)
+                putParcelable("fence", record.payload)
+                putInt("initial", record.initialTrigger)
+                putInt(
+                    "inside",
+                    when (record.state.inside) {
+                        true -> 1
+                        false -> 0
+                        null -> -1
+                    },
+                )
+                putLong("entered", record.state.enteredAt)
+                putBoolean("dwelled", record.state.dwelled)
+                putBoolean("armed", record.state.dwellArmed)
+            }
+        })
+    }
+
+    private suspend fun applyRuntimeState(
+        outcome: GeofenceStepOutcome<PendingIntent, Location, ParcelableGeofence>,
+        throwOnBindError: Boolean,
+    ) {
+        var nextDeadline = outcome.nextDeadlineElapsedMs
+        val desiredSamplers = outcome.desiredSamplers
+
+        // Unbind owners that are removed, suspended, or waiting for recovery backoff.
+        for (pkg in bindings.keys.filter { it !in desiredSamplers }.toList()) {
+            probesInFlight.remove(pkg)?.cancel()
+            bindings.remove(pkg)?.let { locations.removeBinderRequest(it) }
+            bindingRequests.remove(pkg)
+        }
+
+        for ((pkg, desired) in desiredSamplers) {
+            if (bindings.containsKey(pkg) && bindingRequests[pkg] == desired) continue
+            bindings.remove(pkg)?.let { locations.removeBinderRequest(it) }
+            bindingRequests.remove(pkg)
+            val ownerIdentity = ownerIdentities[pkg] ?: continue
             val binder = Binder()
             val callback = object : ILocationCallback.Stub() {
                 override fun onLocationResult(result: LocationResult?) {
-                    val location = result?.lastLocation ?: return
-                    lifecycleScope.launchWhenStarted { lock.withLock {
-                        lastLocations[owner.packageName] = location
-                        evaluate(owner.packageName, location, SystemClock.elapsedRealtime())
-                        refreshBindings()
-                    } }
+                    val batch = result?.locations?.takeIf { it.isNotEmpty() }
+                        ?: result?.lastLocation?.let { listOf(it) }
+                        ?: return
+                    launchWithWake { evaluateLocations(pkg, batch) }
                 }
-                override fun onLocationAvailability(availability: LocationAvailability?) = Unit
-                override fun cancel() { lifecycleScope.launchWhenStarted { lock.withLock {
-                    // Removing a superseded sampling request also cancels its callback. Only
-                    // cancellation of the current request may discard this owner's fences.
-                    if (bindings[owner.packageName] !== binder) return@withLock
-                    entries.filter { it.value.owner.packageName == owner.packageName }.keys.toList().forEach { removeEntry(it) }
-                    refreshBindings()
-                } } }
+
+                override fun onLocationAvailability(availability: LocationAvailability?) {
+                    val available = availability?.isLocationAvailable ?: return
+                    launchWithWake { handleAvailability(pkg, available) }
+                }
+
+                override fun cancel() {
+                    launchWithWake { handleSamplerCancelled(pkg, binder) }
+                }
             }
             try {
                 locations.addBinderRequest(
-                    owner,
+                    ownerIdentity,
                     binder,
                     callback,
-                    LocationRequest.Builder(plan.priority, plan.intervalMs)
+                    LocationRequest.Builder(desired.plan.priority, desired.plan.intervalMs)
+                        .setMinUpdateIntervalMillis(desired.minUpdateIntervalMs)
                         .setGranularity(Granularity.GRANULARITY_FINE)
                         .setMaxUpdateAgeMillis(0)
                         .build(),
                     isInternalSampler = true,
                 )
-                bindings[owner.packageName] = binder
-                bindingPlans[owner.packageName] = plan
-            } catch (e: Exception) { locations.removeBinderRequest(binder); throw e }
+                bindings[pkg] = binder
+                bindingRequests[pkg] = desired
+            } catch (e: Exception) {
+                runCatching { locations.removeBinderRequest(binder) }
+                if (throwOnBindError) throw e
+                val retryOutcome = engine.onSamplerBindFailed(pkg, SystemClock.elapsedRealtime(), currentEnvironment())
+                persistChanges(retryOutcome)
+                nextDeadline = retryOutcome.nextDeadlineElapsedMs
+            }
         }
+
+        ownerIdentities.keys.retainAll { engine.hasOwner(it) }
+        watchedPackages = ownerIdentities.keys.toSet()
+        scheduleDeadline(nextDeadline)
+
         // Registrations outlive the registering client's Binder connection. Starting the existing
         // service also permits same-boot intent-cache recovery after process recreation.
-        if (entries.isNotEmpty() && !holdingService) {
+        if (outcome.hasEntries && !holdingService) {
             context.startService(Intent(context, GoogleLocationManagerService::class.java))
             holdingService = true
-        } else if (entries.isEmpty() && holdingService) {
+        } else if (!outcome.hasEntries && holdingService) {
             context.stopService(Intent(context, GoogleLocationManagerService::class.java))
             holdingService = false
         }
     }
-    private fun evaluate(owner: String, location: Location, now: Long) {
-        val grouped = mutableMapOf<Pair<PendingIntent, Int>, MutableList<ParcelableGeofence>>()
-        val candidates = entries.filter { it.value.owner.packageName == owner }.toMap()
-        if (!ownPermission() || candidates.values.firstOrNull()?.let { !permitted(it.owner) } == true) {
-            candidates.keys.forEach { removeEntry(it) }; return
+
+    private fun cancelDeadline() {
+        deadlineFallbackJob?.cancel()
+        deadlineFallbackJob = null
+        scheduledAlarmAtMs = null
+        val listener = deadlineAlarmListener
+        if (Build.VERSION.SDK_INT >= 24 && listener != null) {
+            runCatching { alarmManager?.cancel(listener) }
         }
-        for ((key, entry) in candidates) {
-            if (entry.fence.expirationTime != -1L && entry.fence.expirationTime <= now) { removeEntry(key); continue }
-            if (now - location.elapsedRealtimeNanos/1_000_000 !in 0..120_000 || !location.hasAccuracy()) continue
-            val distances = FloatArray(1)
-            Location.distanceBetween(location.latitude, location.longitude, entry.fence.latitude, entry.fence.longitude, distances)
-            val step = geofenceStep(entry.state, distances[0], location.accuracy, entry.fence.radius, now,
-                entry.fence.transitionTypes, entry.initial, entry.fence.loiteringDelay)
-            if (step.state != entry.state) { entry.state = step.state; save(entry) }
-            for (transition in step.transitions) grouped.getOrPut(entry.intent to transition) { mutableListOf() }.add(entry.fence)
+    }
+
+    private fun scheduleDeadline(deadlineElapsedMs: Long?) {
+        if (deadlineElapsedMs == null) {
+            cancelDeadline()
+            return
         }
-        for ((destination, fences) in grouped) {
-            val event = Intent().putExtra(GeofencingEvent.EXTRA_TRANSITION, destination.second)
-                .putExtra(GeofencingEvent.EXTRA_TRIGGERING_LOCATION, location)
-                .putExtra(GeofencingEvent.EXTRA_GEOFENCE_LIST, ArrayList(fences.map { SafeParcelableSerializer.serializeToBytes(it) }))
-            try { destination.first.send(context, 0, event) } catch (_: PendingIntent.CanceledException) {
-                entries.filter { it.value.intent == destination.first }.keys.toList().forEach { removeEntry(it) }
+        val now = SystemClock.elapsedRealtime()
+        val targetMs = maxOf(deadlineElapsedMs, now)
+        val existing = scheduledAlarmAtMs
+        if (existing != null && existing >= now && abs(targetMs - existing) <= 500L) {
+            return
+        }
+        cancelDeadline()
+        val delayMs = (targetMs - now).coerceAtLeast(0L)
+        if (delayMs == 0L) {
+            scheduledAlarmAtMs = targetMs
+            mainHandler.post {
+                if (!started || scheduledAlarmAtMs != targetMs) return@post
+                scheduledAlarmAtMs = null
+                launchWithWake { handleDeadline() }
+            }
+            return
+        }
+        val listener = deadlineAlarmListener
+        val manager = alarmManager
+        val windowMs = minOf(delayMs / 4L, 5_000L).coerceAtLeast(1_000L)
+        val scheduled = if (Build.VERSION.SDK_INT >= 24 && listener != null && manager != null) {
+            runCatching {
+                manager.setWindow(
+                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                    targetMs,
+                    windowMs,
+                    "microg:geofence-deadline",
+                    listener,
+                    mainHandler,
+                )
+                scheduledAlarmAtMs = targetMs
+                true
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+        if (!scheduled) {
+            scheduledAlarmAtMs = targetMs
+            deadlineFallbackJob = lifecycleScope.launchWhenStarted {
+                delay(delayMs)
+                scheduledAlarmAtMs = null
+                handleDeadline()
             }
         }
     }
-    companion object { const val CACHE_TYPE = 0x43594746 }
+
+    private fun launchWithWake(block: suspend () -> Unit) {
+        if (!started) return
+        val leaseId = wakeGate.acquire(SystemClock.elapsedRealtime())
+        val timeoutRunnable = Runnable { wakeGate.release(leaseId, SystemClock.elapsedRealtime()) }
+        mainHandler.postDelayed(timeoutRunnable, GEOFENCE_DELIVERY_WAKE_TIMEOUT_MS)
+        val job = lifecycleScope.launchWhenStarted {
+            try {
+                block()
+            } finally {
+                mainHandler.removeCallbacks(timeoutRunnable)
+                wakeGate.release(leaseId, SystemClock.elapsedRealtime())
+            }
+        }
+        job.invokeOnCompletion {
+            mainHandler.removeCallbacks(timeoutRunnable)
+            wakeGate.release(leaseId, SystemClock.elapsedRealtime())
+        }
+    }
+
+    private suspend fun deliverAll(deliveries: List<GeofenceDelivery<PendingIntent, Location, ParcelableGeofence>>) {
+        if (deliveries.isEmpty()) return
+        val dispatchLease = wakeGate.acquire(SystemClock.elapsedRealtime())
+        val canceledDestinations = mutableListOf<PendingIntent>()
+        try {
+            deliveryLock.withLock {
+                for (delivery in deliveries) {
+                    val event = Intent()
+                        .putExtra(GeofencingEvent.EXTRA_TRANSITION, delivery.transitionType)
+                        .putExtra(GeofencingEvent.EXTRA_TRIGGERING_LOCATION, delivery.triggeringLocation)
+                        .putExtra(
+                            GeofencingEvent.EXTRA_GEOFENCE_LIST,
+                            ArrayList(delivery.fences.map { SafeParcelableSerializer.serializeToBytes(it) }),
+                        )
+                    val deliveryLease = wakeGate.acquire(SystemClock.elapsedRealtime(), GEOFENCE_DELIVERY_WAKE_TIMEOUT_MS)
+                    val released = AtomicBoolean(false)
+                    val timeoutRunnable = Runnable {
+                        if (released.compareAndSet(false, true)) {
+                            wakeGate.release(deliveryLease, SystemClock.elapsedRealtime())
+                        }
+                    }
+                    mainHandler.postDelayed(timeoutRunnable, GEOFENCE_DELIVERY_WAKE_TIMEOUT_MS)
+                    val onFinished = PendingIntent.OnFinished { _, _, _, _, _ ->
+                        mainHandler.removeCallbacks(timeoutRunnable)
+                        if (released.compareAndSet(false, true)) {
+                            wakeGate.release(deliveryLease, SystemClock.elapsedRealtime())
+                        }
+                    }
+                    try {
+                        delivery.destination.send(context, 0, event, onFinished, mainHandler)
+                    } catch (_: PendingIntent.CanceledException) {
+                        mainHandler.removeCallbacks(timeoutRunnable)
+                        if (released.compareAndSet(false, true)) {
+                            wakeGate.release(deliveryLease, SystemClock.elapsedRealtime())
+                        }
+                        canceledDestinations += delivery.destination
+                    } catch (_: Exception) {
+                        mainHandler.removeCallbacks(timeoutRunnable)
+                        if (released.compareAndSet(false, true)) {
+                            wakeGate.release(deliveryLease, SystemClock.elapsedRealtime())
+                        }
+                    }
+                }
+            }
+        } finally {
+            wakeGate.release(dispatchLease, SystemClock.elapsedRealtime())
+        }
+
+        if (canceledDestinations.isNotEmpty()) {
+            val outcome = lock.withLock {
+                val now = SystemClock.elapsedRealtime()
+                val env = currentEnvironment()
+                var latest: GeofenceStepOutcome<PendingIntent, Location, ParcelableGeofence>? = null
+                for (dest in canceledDestinations.distinct()) {
+                    val step = engine.onDestinationCanceled(dest, now, env)
+                    persistChanges(step)
+                    latest = step
+                }
+                latest?.also { applyRuntimeState(it, throwOnBindError = false) }
+            }
+            if (outcome != null) {
+                dispatchProbes(outcome.probeRequests)
+            }
+        }
+    }
+
+    private suspend fun dispatchProbes(probes: List<GeofenceProbeRequest>) {
+        for (probe in probes) {
+            val pkg = probe.ownerPackage
+            lock.withLock {
+                val identity = ownerIdentities[pkg] ?: return@withLock
+                if (!started || pkg !in bindings || probesInFlight[pkg]?.isActive == true) return@withLock
+                val job = lifecycleScope.launch(start = CoroutineStart.LAZY) {
+                    val fix = try {
+                        locations.confirmGeofenceLocation(identity, GEOFENCE_CONFIRMATION_DURATION_MS,
+                            highAccuracy = probe.reason == GeofenceProbeReason.AMBIGUOUS)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null // The balanced subscription remains active after a failed confirmation.
+                    }
+                    if (fix != null) onProbeLocation(pkg, fix)
+                }
+                probesInFlight[pkg] = job
+                job.start()
+            }
+        }
+    }
+
+    private fun ParcelableGeofence.toSpec(): GeofenceSpec = GeofenceSpec(
+        requestId = requestId.orEmpty(),
+        latitude = latitude,
+        longitude = longitude,
+        radius = radius,
+        expirationTime = expirationTime,
+        transitionTypes = transitionTypes,
+        notificationResponsiveness = notificationResponsiveness,
+        loiteringDelay = loiteringDelay,
+        regionType = regionType,
+    )
+
+    companion object {
+        const val CACHE_TYPE = 0x43594746
+    }
 }

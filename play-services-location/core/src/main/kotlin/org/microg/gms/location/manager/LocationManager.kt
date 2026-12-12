@@ -63,6 +63,14 @@ class LocationManager(private val context: Context, override val lifecycle: Life
     val database by lazy { LocationAppsDatabase(context) }
     private val requestManager by lazy { LocationRequestManager(context, lifecycle, postProcessor, database) { updateLocationRequests() } }
     private val gpsLocationListener by lazy { LocationListenerCompat { updateGpsLocation(it) } }
+    private var listeningPassively = false
+    private val passiveGpsListener = LocationListenerCompat { location ->
+        // Reuse GPS fixes paid for by another app without counting them as our own GPS acquisitions.
+        if (location.provider == GPS_PROVIDER && listeningPassively) {
+            lastLocationCapsule.updateFineLocation(location)
+            sendNewLocation()
+        }
+    }
     private val networkLocationListener by lazy { LocationListenerCompat { updateNetworkLocation(it) } }
     private val settings by lazy { LocationSettings(context) }
     private val powerManager by lazy { context.getSystemService<PowerManager>() }
@@ -81,6 +89,7 @@ class LocationManager(private val context: Context, override val lifecycle: Life
     private var currentGpsWorkSource: WorkSource? = null
     private var currentGpsDurationDeadlineMs: Long? = null
     private var currentNetworkInterval: Long = -1
+    private var currentNetworkGeofencesOnly = false
     private var currentNetworkLowPower: Boolean? = null
     private var currentNetworkWorkSource: WorkSource? = null
     private var gpsPolicyJob: Job? = null
@@ -251,6 +260,7 @@ class LocationManager(private val context: Context, override val lifecycle: Life
             cancelGpsPolicyEvaluation()
             syncSignificantMotion(false)
             powerPolicy.reset()
+            listeningPassively = false
             currentGpsInterval = -1
             currentGpsWorkSource = null
             currentGpsDurationDeadlineMs = null
@@ -275,6 +285,7 @@ class LocationManager(private val context: Context, override val lifecycle: Life
 
         val locationManager = context.getSystemService<SystemLocationManager>() ?: return
         try {
+            LocationManagerCompat.removeUpdates(locationManager, passiveGpsListener)
             if (boundToSystemNetworkLocation) {
                 if (SDK_INT >= 31) locationManager.removeUpdates(networkLocationListener)
                 else LocationManagerCompat.removeUpdates(locationManager, networkLocationListener)
@@ -409,7 +420,7 @@ class LocationManager(private val context: Context, override val lifecycle: Life
             deviceOrientationManager.isActive -> DEVICE_ORIENTATION_INTERVAL
             else -> Long.MAX_VALUE
         }
-        val screenOn = runCatching { powerManager?.isInteractive }.getOrNull() ?: true
+        val screenOn = runCatching { powerManager?.screenInteractive() }.getOrNull() ?: true
         val deviceIdle = if (SDK_INT >= 23) runCatching { powerManager?.isDeviceIdleMode }.getOrNull() == true else false
         var lastKnownGpsToProcess: Location? = null
         var lastKnownNetworkToProcess: Location? = null
@@ -448,6 +459,16 @@ class LocationManager(private val context: Context, override val lifecycle: Life
 
             val locationManager = context.getSystemService<SystemLocationManager>()
             if (locationManager != null) {
+                val passive = requestManager.hasGeofenceSampler && gpsInterval == Long.MAX_VALUE
+                if (passive != listeningPassively) {
+                    runCatching {
+                        locationManager.requestSystemProviderUpdates(
+                            PASSIVE_PROVIDER, if (passive) 5_000L else Long.MAX_VALUE,
+                            QUALITY_LOW_POWER, passiveGpsListener,
+                        )
+                        listeningPassively = passive
+                    }.onFailure { Log.w(TAG, "Could not update passive GPS subscription", it) }
+                }
                 val desiredGpsWorkSource = if (gpsInterval == Long.MAX_VALUE) null else WorkSource(requestManager.gpsWorkSource)
                 val desiredDeadlineMs = if (gpsInterval == Long.MAX_VALUE || gpsDurationLimit == null) null else now + gpsDurationLimit
                 val deadlineChanged = when {
@@ -497,7 +518,7 @@ class LocationManager(private val context: Context, override val lifecycle: Life
             }
 
             val networkChanged = currentNetworkInterval != networkInterval ||
-                currentNetworkLowPower != lowPower ||
+                currentNetworkLowPower != lowPower || currentNetworkGeofencesOnly != requestManager.geofencesOnly ||
                 desiredNetworkWorkSource != currentNetworkWorkSource
             if (context.hasNetworkLocationServiceBuiltIn() && networkChanged) {
                 val intent = Intent(ACTION_NETWORK_LOCATION_SERVICE)
@@ -506,11 +527,13 @@ class LocationManager(private val context: Context, override val lifecycle: Life
                 intent.putExtra(EXTRA_ENABLE, networkInterval != Long.MAX_VALUE)
                 intent.putExtra(EXTRA_INTERVAL_MILLIS, networkInterval)
                 intent.putExtra(EXTRA_LOW_POWER, lowPower)
+                intent.putExtra(EXTRA_GEOFENCES_ONLY, requestManager.geofencesOnly)
                 intent.putExtra(EXTRA_WORK_SOURCE, desiredNetworkWorkSource ?: WorkSource())
                 runCatching {
                     context.startService(intent)
                     currentNetworkInterval = networkInterval
                     currentNetworkLowPower = lowPower
+                    currentNetworkGeofencesOnly = requestManager.geofencesOnly
                     currentNetworkWorkSource = desiredNetworkWorkSource
                 }.onFailure {
                     Log.w(TAG, "Failed to update built-in network location service: ${it.message}")
@@ -537,6 +560,7 @@ class LocationManager(private val context: Context, override val lifecycle: Life
                     )
                     currentNetworkInterval = networkInterval
                     currentNetworkLowPower = lowPower
+                    currentNetworkGeofencesOnly = requestManager.geofencesOnly
                     currentNetworkWorkSource = desiredNetworkWorkSource
                 } catch (e: Exception) {
                     // Ignore
@@ -644,7 +668,7 @@ class LocationManager(private val context: Context, override val lifecycle: Life
     private fun updateGpsLocation(location: Location) {
         if (location.provider != GPS_PROVIDER) return
         val now = SystemClock.elapsedRealtime()
-        val screenOn = runCatching { powerManager?.isInteractive }.getOrNull() ?: true
+        val screenOn = runCatching { powerManager?.screenInteractive() }.getOrNull() ?: true
         lastGpsLocation = location
         synchronized(policyLock) {
             powerPolicy.onGpsFix(location.toFixSample(), now, rawGpsDemandInterval(), screenOn)
@@ -713,7 +737,7 @@ class LocationManager(private val context: Context, override val lifecycle: Life
 
     fun dump(writer: PrintWriter) {
         val now = SystemClock.elapsedRealtime()
-        val screenOn = runCatching { powerManager?.isInteractive }.getOrNull()
+        val screenOn = runCatching { powerManager?.screenInteractive() }.getOrNull()
         val doze = if (SDK_INT >= 23) runCatching { powerManager?.isDeviceIdleMode }.getOrNull() else false
         val policyText = synchronized(policyLock) { "${powerPolicy.summary(now)} sigMotionArmed=$significantMotionArmed" }
         writer.println("Location availability: ${lastLocationCapsule.locationAvailability}")
@@ -748,3 +772,7 @@ class LocationManager(private val context: Context, override val lifecycle: Life
         const val BALANCE_LOW_POWER_INTERVAL = 30_000L
     }
 }
+
+
+@Suppress("DEPRECATION")
+internal fun PowerManager.screenInteractive(): Boolean = if (SDK_INT >= 20) isInteractive else isScreenOn

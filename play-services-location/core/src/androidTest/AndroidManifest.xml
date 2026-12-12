@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <!-- Only the modern emulator fixture bundles OkHttp and AndroidX Startup. Keep the library minimum unchanged. -->
+    <uses-sdk tools:overrideLibrary="okhttp.okhttp3,androidx.startup" />
     <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
     <application><receiver android:name="org.microg.gms.location.manager.GeofenceFixtureReceiver" android:exported="false" /></application>
 </manifest>

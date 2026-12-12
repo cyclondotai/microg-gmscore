@@ -1,0 +1,1118 @@
+/* SPDX-FileCopyrightText: 2026 Cyclon
+ * SPDX-License-Identifier: Apache-2.0 */
+package org.microg.gms.location.manager
+
+import com.google.android.gms.location.Geofence
+import com.google.android.gms.location.Priority
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class GeofenceLifecycleTest {
+
+    private data class TestLocation(
+        val id: String,
+        val latitude: Double,
+        val longitude: Double,
+        val accuracy: Float,
+        val elapsedMs: Long,
+        val hasAccuracy: Boolean = true,
+    )
+
+    private class FakeWakeLock : WakeLockAdapter {
+        var held = false
+            private set
+        var acquireCount = 0
+            private set
+        var releaseCount = 0
+            private set
+        var lastTimeoutMs: Long = 0L
+            private set
+
+        override fun acquire(timeoutMs: Long) {
+            acquireCount++
+            lastTimeoutMs = timeoutMs
+            held = true
+        }
+
+        override fun release() {
+            assertTrue("WakeLock released while not held", held)
+            releaseCount++
+            held = false
+        }
+    }
+
+    private class FakeEnvironment : GeofenceEnvironment {
+        override var ownAvailable: Boolean = true
+        val accessByOwner = mutableMapOf<GeofenceOwner, GeofenceOwnerAccess>()
+
+        override fun ownerAccess(owner: GeofenceOwner): GeofenceOwnerAccess =
+            accessByOwner[owner] ?: GeofenceOwnerAccess.ALLOWED
+    }
+
+    private class Harness {
+        var nowMs: Long = 10_000L
+        val env = FakeEnvironment()
+        val wakeLock = FakeWakeLock()
+        val wakeGate = WakeLeaseGate(wakeLock)
+        val engine = GeofenceLifecycleEngine<String, TestLocation, String>()
+
+        var scheduledDeadlineMs: Long? = null
+        var activeSamplers: Map<String, GeofenceSamplerRequest> = emptyMap()
+        val deliveries = mutableListOf<GeofenceDelivery<String, TestLocation, String>>()
+        val probes = mutableListOf<GeofenceProbeRequest>()
+        val removedHistory = mutableListOf<Pair<String, String>>()
+        val savedHistory = mutableListOf<GeofenceRecord<String, String>>()
+        var holdingService = false
+
+        fun apply(outcome: GeofenceStepOutcome<String, TestLocation, String>): GeofenceStepOutcome<String, TestLocation, String> {
+            deliveries += outcome.deliveries
+            probes += outcome.probeRequests
+            removedHistory += outcome.removedKeys
+            savedHistory += outcome.saved
+            activeSamplers = outcome.desiredSamplers
+            scheduledDeadlineMs = outcome.nextDeadlineElapsedMs
+            holdingService = outcome.hasEntries
+            return outcome
+        }
+
+        fun addFence(
+            owner: GeofenceOwner = OWNER_A,
+            destination: String = "pi-a",
+            spec: GeofenceSpec,
+            initialTrigger: Int = INITIAL_ENTER_DWELL,
+        ): GeofenceAddResult<String, TestLocation, String> {
+            val result = engine.add(owner, destination, listOf(spec to spec.requestId), initialTrigger, nowMs, env)
+            when (result) {
+                is GeofenceAddResult.Accepted -> apply(result.outcome)
+                is GeofenceAddResult.Rejected -> result.outcome?.let { apply(it) }
+            }
+            return result
+        }
+
+        fun addFences(
+            owner: GeofenceOwner = OWNER_A,
+            destination: String = "pi-a",
+            specs: List<GeofenceSpec>,
+            initialTrigger: Int = INITIAL_ENTER_DWELL,
+        ): GeofenceAddResult<String, TestLocation, String> {
+            val result = engine.add(owner, destination, specs.map { it to it.requestId }, initialTrigger, nowMs, env)
+            when (result) {
+                is GeofenceAddResult.Accepted -> apply(result.outcome)
+                is GeofenceAddResult.Rejected -> result.outcome?.let { apply(it) }
+            }
+            return result
+        }
+
+        fun removeByIds(owner: GeofenceOwner = OWNER_A, vararg ids: String) =
+            apply(engine.remove(owner, ids.toSet(), null, nowMs, env))
+
+        fun removeByDestination(owner: GeofenceOwner = OWNER_A, destination: String) =
+            apply(engine.remove(owner, emptySet(), destination, nowMs, env))
+
+        fun removeAll(owner: GeofenceOwner = OWNER_A) =
+            apply(engine.removeAll(owner, nowMs, env))
+
+        fun sendFix(
+            ownerPackage: String = OWNER_A.packageName,
+            latitude: Double,
+            longitude: Double,
+            accuracy: Float = 5f,
+            elapsedMs: Long = nowMs,
+            id: String = "fix-$elapsedMs",
+            hasAccuracy: Boolean = true,
+        ): GeofenceStepOutcome<String, TestLocation, String> {
+            val loc = TestLocation(id, latitude, longitude, accuracy, elapsedMs, hasAccuracy)
+            val fix = GeofenceFix(latitude, longitude, accuracy, hasAccuracy, elapsedMs, loc)
+            return apply(engine.onLocationBatch(ownerPackage, listOf(fix), nowMs, env))
+        }
+
+        fun sendBatch(
+            ownerPackage: String = OWNER_A.packageName,
+            locations: List<TestLocation>,
+        ): GeofenceStepOutcome<String, TestLocation, String> {
+            val fixes = locations.map { loc ->
+                GeofenceFix(loc.latitude, loc.longitude, loc.accuracy, loc.hasAccuracy, loc.elapsedMs, loc)
+            }
+            return apply(engine.onLocationBatch(ownerPackage, fixes, nowMs, env))
+        }
+
+        fun fireDeadline(): GeofenceStepOutcome<String, TestLocation, String> {
+            val target = requireNotNull(scheduledDeadlineMs) { "No deadline scheduled" }
+            if (target > nowMs) nowMs = target
+            val outcome = apply(engine.onDeadline(nowMs, env))
+            val next = outcome.nextDeadlineElapsedMs
+            assertTrue(
+                "onDeadline($nowMs) must not return a non-advancing deadline (got $next)",
+                next == null || next > nowMs,
+            )
+            return outcome
+        }
+
+        fun notifyEnvironmentChanged(): GeofenceStepOutcome<String, TestLocation, String> =
+            apply(engine.onEnvironmentChanged(nowMs, env))
+
+        fun cancelSampler(ownerPackage: String = OWNER_A.packageName): GeofenceStepOutcome<String, TestLocation, String> =
+            apply(engine.onSamplerCancelled(ownerPackage, nowMs, env))
+    }
+
+    // region CYC-4881: Preserve state on unchanged re-registration
+
+    @Test
+    fun unchangedReRegistrationWhileInsidePreservesStateAndDwellTimeline() {
+        val h = Harness()
+        val initialSpec = fenceSpec(
+            id = "home",
+            lat = HOME_LAT,
+            lon = HOME_LON,
+            radius = 100f,
+            loiteringDelay = 30_000,
+            responsiveness = 60_000,
+            expirationTime = h.nowMs + 120_000L,
+        )
+        assertTrue(h.addFence(spec = initialSpec) is GeofenceAddResult.Accepted)
+
+        h.nowMs = 11_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON, accuracy = 5f)
+        assertEquals(listOf(ENTER), h.deliveries.map { it.transitionType })
+        assertEquals(41_000L, h.scheduledDeadlineMs)
+
+        // Refresh the same fence while inside (extending expiry and tightening responsiveness).
+        h.nowMs = 25_000L
+        val refreshedSpec = initialSpec.copy(
+            notificationResponsiveness = 10_000,
+            expirationTime = h.nowMs + 300_000L,
+        )
+        assertTrue(h.addFence(spec = refreshedSpec) is GeofenceAddResult.Accepted)
+
+        // Subsequent inside fix before original dwell deadline must NOT re-fire ENTER or reset enteredAt.
+        h.nowMs = 30_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON, accuracy = 5f)
+        assertEquals(listOf(ENTER), h.deliveries.map { it.transitionType })
+        assertEquals(11_000L, h.engine.getRecord(OWNER_A.packageName, "home")?.state?.enteredAt)
+        assertEquals(41_000L, h.scheduledDeadlineMs)
+
+        // Fresh post-deadline fix confirms dwell on the ORIGINAL 11_000 + 30_000 = 41_000 timeline!
+        h.nowMs = 41_500L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON, accuracy = 5f)
+        assertEquals(listOf(ENTER, DWELL), h.deliveries.map { it.transitionType })
+    }
+
+    @Test
+    fun unchangedReRegistrationAfterDwellDoesNotDuplicateEnterOrDwell() {
+        val h = Harness()
+        val spec = fenceSpec(id = "home", loiteringDelay = 10_000)
+        h.addFence(spec = spec)
+
+        h.nowMs = 11_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+        h.nowMs = 22_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+        assertEquals(listOf(ENTER, DWELL), h.deliveries.map { it.transitionType })
+
+        // Refresh unchanged fence while already dwelled.
+        h.nowMs = 30_000L
+        h.addFence(spec = spec.copy(expirationTime = h.nowMs + 600_000L))
+        h.nowMs = 35_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+        assertEquals(listOf(ENTER, DWELL), h.deliveries.map { it.transitionType })
+    }
+
+    @Test
+    fun unchangedReRegistrationWhileOutsideAvoidsDuplicateInitialExitAndDeliversRealEntry() {
+        val h = Harness()
+        val spec = fenceSpec(id = "office", loiteringDelay = 15_000)
+        h.addFence(spec = spec, initialTrigger = INITIAL_ALL)
+
+        h.nowMs = 11_000L
+        h.sendFix(latitude = FAR_LAT, longitude = HOME_LON)
+        assertEquals(listOf(EXIT), h.deliveries.map { it.transitionType })
+
+        // Refresh unchanged registration while outside -> no duplicate initial EXIT.
+        h.nowMs = 15_000L
+        h.addFence(spec = spec.copy(expirationTime = h.nowMs + 300_000L), initialTrigger = INITIAL_ALL)
+        h.nowMs = 20_000L
+        h.sendFix(latitude = FAR_LAT, longitude = HOME_LON)
+        assertEquals(listOf(EXIT), h.deliveries.map { it.transitionType })
+
+        // Real entry emits ENTER once.
+        h.nowMs = 25_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+        assertEquals(listOf(EXIT, ENTER), h.deliveries.map { it.transitionType })
+    }
+
+    @Test
+    fun changedLocationReplacementResetsStateAndEvaluatesNewPlace() {
+        val h = Harness()
+        val placeA = fenceSpec(id = "target", lat = HOME_LAT, lon = HOME_LON, radius = 100f, loiteringDelay = 30_000)
+        h.addFence(spec = placeA)
+
+        h.nowMs = 11_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+        assertEquals(listOf(ENTER), h.deliveries.map { it.transitionType })
+
+        // Replace same requestId with a DIFFERENT place (FAR_LAT) where the user currently is after moving.
+        h.nowMs = 20_000L
+        val placeB = placeA.copy(latitude = FAR_LAT)
+        h.addFence(spec = placeB)
+        assertNull(h.engine.getRecord(OWNER_A.packageName, "target")?.state?.inside)
+
+        // Fresh fix at placeB triggers initial ENTER for the new place (not treated as previous placeA).
+        h.nowMs = 25_000L
+        h.sendFix(latitude = FAR_LAT, longitude = HOME_LON)
+        assertEquals(listOf(ENTER, ENTER), h.deliveries.map { it.transitionType })
+        assertEquals(25_000L, h.engine.getRecord(OWNER_A.packageName, "target")?.state?.enteredAt)
+    }
+
+    @Test
+    fun removalFollowedByReAddResetsStateAndDeliversInitialEvent() {
+        val h = Harness()
+        val spec = fenceSpec(id = "home", loiteringDelay = 30_000)
+        h.addFence(spec = spec)
+
+        h.nowMs = 11_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+        assertEquals(listOf(ENTER), h.deliveries.map { it.transitionType })
+
+        // Explicit removal deletes state completely.
+        h.nowMs = 15_000L
+        h.removeByIds(OWNER_A, "home")
+        assertFalse(h.engine.hasEntries())
+        assertFalse(h.holdingService)
+        assertNull(h.scheduledDeadlineMs)
+
+        // Re-adding the exact same fence starts fresh and emits initial ENTER again.
+        h.nowMs = 20_000L
+        h.addFence(spec = spec)
+        h.nowMs = 21_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+        assertEquals(listOf(ENTER, ENTER), h.deliveries.map { it.transitionType })
+    }
+
+    @Test
+    fun exitFollowedByReEntryDeliversExactlyOneReEnterAndRearmsDwell() {
+        val h = Harness()
+        val spec = fenceSpec(id = "home", loiteringDelay = 20_000)
+        h.addFence(spec = spec)
+
+        h.nowMs = 11_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+        h.nowMs = 31_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+        assertEquals(listOf(ENTER, DWELL), h.deliveries.map { it.transitionType })
+
+        // Real exit.
+        h.nowMs = 40_000L
+        h.sendFix(latitude = FAR_LAT, longitude = HOME_LON)
+        assertEquals(listOf(ENTER, DWELL, EXIT), h.deliveries.map { it.transitionType })
+
+        // Real re-entry emits exactly one ENTER and re-arms dwell for 50_000 + 20_000 = 70_000.
+        h.nowMs = 50_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+        assertEquals(listOf(ENTER, DWELL, EXIT, ENTER), h.deliveries.map { it.transitionType })
+        assertEquals(70_000L, h.scheduledDeadlineMs)
+
+        // Refresh while re-entered must not emit a second ENTER.
+        h.nowMs = 55_000L
+        h.addFence(spec = spec)
+        h.nowMs = 60_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+        assertEquals(listOf(ENTER, DWELL, EXIT, ENTER), h.deliveries.map { it.transitionType })
+
+        // Confirm dwell after re-entry deadline.
+        h.nowMs = 71_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+        assertEquals(listOf(ENTER, DWELL, EXIT, ENTER, DWELL), h.deliveries.map { it.transitionType })
+    }
+
+    @Test
+    fun reAddingAfterExpiryStartsFresh() {
+        val h = Harness()
+        val expiring = fenceSpec(id = "temp", expirationTime = 20_000L, loiteringDelay = 30_000)
+        h.addFence(spec = expiring)
+
+        h.nowMs = 11_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+        assertEquals(listOf(ENTER), h.deliveries.map { it.transitionType })
+
+        // Advance past expiration without firing alarm first; add() prunes expired entry before replacement.
+        h.nowMs = 25_000L
+        val renewed = expiring.copy(expirationTime = 100_000L)
+        h.addFence(spec = renewed)
+        assertNull(h.engine.getRecord(OWNER_A.packageName, "temp")?.state?.inside)
+
+        h.nowMs = 26_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+        assertEquals(listOf(ENTER, ENTER), h.deliveries.map { it.transitionType })
+    }
+
+    // endregion
+
+    // region CYC-4882: Positive dwell confirmation, stale fixes & chronological batches
+
+    @Test
+    fun positiveDwellDoesNotFireOnGapWithoutFreshFixAndRequestsProbe() {
+        val h = Harness()
+        val spec = fenceSpec(id = "dwell-gap", loiteringDelay = 30_000)
+        h.addFence(spec = spec)
+
+        h.nowMs = 11_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+        assertEquals(listOf(ENTER), h.deliveries.map { it.transitionType })
+        assertEquals(41_000L, h.scheduledDeadlineMs)
+
+        // No location fix arrives during the entire 30s dwell window!
+        // Deadline wakes at 41_000 -> MUST request dwell confirmation probe, MUST NOT emit DWELL.
+        val wake1 = h.fireDeadline()
+        assertEquals(41_000L, h.nowMs)
+        assertTrue(wake1.deliveries.isEmpty())
+        assertEquals(
+            listOf(GeofenceProbeRequest(OWNER_A.packageName, GeofenceProbeReason.DWELL_CONFIRMATION)),
+            wake1.probeRequests,
+        )
+        assertEquals(listOf(ENTER), h.deliveries.map { it.transitionType })
+        // Bounded retry backoff: first retry at +15s = 56_000.
+        assertEquals(56_000L, h.scheduledDeadlineMs)
+
+        // Still no fix at 56_000 -> second probe, backs off to +30s = 86_000, still no false DWELL.
+        val wake2 = h.fireDeadline()
+        assertEquals(56_000L, h.nowMs)
+        assertTrue(wake2.deliveries.isEmpty())
+        assertEquals(1, wake2.probeRequests.size)
+        assertEquals(86_000L, h.scheduledDeadlineMs)
+    }
+
+    @Test
+    fun positiveDwellConfirmsOnceOnFreshOrderedPostDeadlineFix() {
+        val h = Harness()
+        val spec = fenceSpec(id = "dwell-ok", loiteringDelay = 30_000)
+        h.addFence(spec = spec)
+
+        h.nowMs = 11_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON, id = "enter-fix")
+        h.fireDeadline() // 41_000: requests probe, no dwell yet.
+        assertEquals(listOf(ENTER), h.deliveries.map { it.transitionType })
+
+        // Fresh confident post-deadline fix at 42_000 confirms DWELL with the fresh fix as triggering location.
+        h.nowMs = 42_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON, id = "dwell-fix")
+        assertEquals(listOf(ENTER, DWELL), h.deliveries.map { it.transitionType })
+        assertEquals("dwell-fix", h.deliveries.last().triggeringLocation.id)
+        // Permanent fence with completed dwell -> no periodic ticker or alarm scheduled!
+        assertNull(h.scheduledDeadlineMs)
+
+        // Further inside fixes do not duplicate DWELL.
+        h.nowMs = 60_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON, id = "later-fix")
+        assertEquals(listOf(ENTER, DWELL), h.deliveries.map { it.transitionType })
+    }
+
+    @Test
+    fun positiveDwellRejectsStalePreDeadlineTooOldFutureAndOutOfOrderFixes() {
+        val h = Harness()
+        val spec = fenceSpec(id = "dwell-stale", loiteringDelay = 30_000)
+        h.addFence(spec = spec)
+
+        h.nowMs = 10_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON, elapsedMs = 10_000L)
+        assertEquals(listOf(ENTER), h.deliveries.map { it.transitionType })
+        assertEquals(40_000L, h.scheduledDeadlineMs)
+
+        // Clock is past dwell deadline (45_000), but fix timestamp (35_000) is BEFORE dwell deadline (40_000).
+        h.nowMs = 45_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON, elapsedMs = 35_000L)
+        assertEquals(listOf(ENTER), h.deliveries.map { it.transitionType })
+
+        // Duplicate timestamp (35_000) and out-of-order older timestamp (30_000) are rejected.
+        h.sendFix(latitude = FAR_LAT, longitude = HOME_LON, elapsedMs = 35_000L)
+        h.sendFix(latitude = FAR_LAT, longitude = HOME_LON, elapsedMs = 30_000L)
+        assertEquals(listOf(ENTER), h.deliveries.map { it.transitionType })
+        assertEquals(true, h.engine.getRecord(OWNER_A.packageName, "dwell-stale")?.state?.inside)
+
+        // Future-dated fix (elapsedMs > nowMs) is rejected.
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON, elapsedMs = 50_000L)
+        assertEquals(listOf(ENTER), h.deliveries.map { it.transitionType })
+
+        // Too-old fix (> 120_000ms old) even with elapsedMs >= 40_000 is rejected.
+        h.nowMs = 200_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON, elapsedMs = 45_000L)
+        assertEquals(listOf(ENTER), h.deliveries.map { it.transitionType })
+
+        // Finally a fresh, ordered, post-deadline fix confirms DWELL once.
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON, elapsedMs = 199_000L, id = "fresh-confirm")
+        assertEquals(listOf(ENTER, DWELL), h.deliveries.map { it.transitionType })
+        assertEquals("fresh-confirm", h.deliveries.last().triggeringLocation.id)
+    }
+
+    @Test
+    fun positiveDwellDoesNotConfirmOnAmbiguousFixAndAvoidsAlarmSpin() {
+        val h = Harness()
+        val spec = fenceSpec(id = "dwell-ambig", radius = 100f, loiteringDelay = 30_000)
+        h.addFence(spec = spec)
+
+        h.nowMs = 10_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON, accuracy = 5f)
+        h.fireDeadline() // 40_000 -> probe 1, next retry 55_000.
+        assertEquals(55_000L, h.scheduledDeadlineMs)
+
+        // Ambiguous post-deadline fix: ~90m away with 30m accuracy straddles the 100m radius.
+        h.nowMs = 42_000L
+        h.sendFix(latitude = BOUNDARY_90M_LAT, longitude = HOME_LON, accuracy = 30f)
+        assertEquals(listOf(ENTER), h.deliveries.map { it.transitionType })
+        // Must preserve backoff (55_000) instead of resetting to immediate spin!
+        assertEquals(55_000L, h.scheduledDeadlineMs)
+
+        // Confident post-deadline inside fix resolves dwell cleanly.
+        h.nowMs = 44_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON, accuracy = 5f)
+        assertEquals(listOf(ENTER, DWELL), h.deliveries.map { it.transitionType })
+        assertNull(h.scheduledDeadlineMs)
+    }
+
+    @Test
+    fun exitBeforePositiveDwellDeadlineCancelsDwellAndClearsAlarm() {
+        val h = Harness()
+        val spec = fenceSpec(id = "dwell-exit", loiteringDelay = 30_000)
+        h.addFence(spec = spec)
+
+        h.nowMs = 10_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+        assertEquals(40_000L, h.scheduledDeadlineMs)
+
+        // Exit at 25_000 cancels pending dwell and removes the dwell deadline.
+        h.nowMs = 25_000L
+        h.sendFix(latitude = FAR_LAT, longitude = HOME_LON)
+        assertEquals(listOf(ENTER, EXIT), h.deliveries.map { it.transitionType })
+        assertNull(h.scheduledDeadlineMs)
+    }
+
+    @Test
+    fun chronologicalBatchProcessingOrdersUnsortedFixesAndPreventsFalseDwell() {
+        val h = Harness()
+        val spec = fenceSpec(id = "batch-fence", loiteringDelay = 30_000)
+        h.addFence(spec = spec)
+
+        h.nowMs = 10_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON, elapsedMs = 10_000L)
+        assertEquals(listOf(ENTER), h.deliveries.map { it.transitionType })
+
+        // Deliver an UNSORTED batch: newer inside fix (42s) listed before older outside fix (25s).
+        // Chronological order MUST process 25s EXIT first, then 42s ENTER (re-arming dwell to 72s),
+        // rather than taking lastLocation or firing a false DWELL!
+        h.nowMs = 43_000L
+        h.sendBatch(
+            locations = listOf(
+                TestLocation("reenter-42s", HOME_LAT, HOME_LON, 5f, 42_000L),
+                TestLocation("exit-25s", FAR_LAT, HOME_LON, 5f, 25_000L),
+            ),
+        )
+        assertEquals(listOf(ENTER, EXIT, ENTER), h.deliveries.map { it.transitionType })
+        assertEquals("exit-25s", h.deliveries[1].triggeringLocation.id)
+        assertEquals("reenter-42s", h.deliveries[2].triggeringLocation.id)
+        assertEquals(42_000L, h.engine.getRecord(OWNER_A.packageName, "batch-fence")?.state?.enteredAt)
+        assertEquals(72_000L, h.scheduledDeadlineMs)
+    }
+
+    @Test
+    fun chronologicalBatchProducesOrderedDeliveriesWithPerFixTriggeringLocation() {
+        val h = Harness()
+        val spec = fenceSpec(id = "batch-dwell-exit", loiteringDelay = 20_000)
+        h.addFence(spec = spec)
+
+        h.nowMs = 10_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON, elapsedMs = 10_000L)
+
+        // Batch crosses dwell at 31s then exits at 35s.
+        h.nowMs = 36_000L
+        h.sendBatch(
+            locations = listOf(
+                TestLocation("exit-35s", FAR_LAT, HOME_LON, 5f, 35_000L),
+                TestLocation("dwell-31s", HOME_LAT, HOME_LON, 5f, 31_000L),
+            ),
+        )
+        assertEquals(listOf(ENTER, DWELL, EXIT), h.deliveries.map { it.transitionType })
+        assertEquals("dwell-31s", h.deliveries[1].triggeringLocation.id)
+        assertEquals("exit-35s", h.deliveries[2].triggeringLocation.id)
+    }
+
+    @Test
+    fun zeroDwellStillEmitsEnterAndDwellImmediatelyOnEnteringFix() {
+        val h = Harness()
+        val spec = fenceSpec(id = "zero-dwell", loiteringDelay = 0)
+        h.addFence(spec = spec, initialTrigger = INITIAL_ENTER_DWELL)
+
+        h.nowMs = 11_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+        assertEquals(listOf(ENTER, DWELL), h.deliveries.map { it.transitionType })
+        assertNull(h.scheduledDeadlineMs)
+    }
+
+    // endregion
+
+    // region CYC-4884: Temporary unavailability, permission withdrawal & recovery
+
+    @Test
+    fun temporaryGlobalUnavailabilityPreservesRegistrationsAndRecoversWithoutDuplicateInitial() {
+        val h = Harness()
+        val spec = fenceSpec(id = "home", loiteringDelay = 30_000)
+        h.addFence(spec = spec)
+
+        h.nowMs = 11_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+        assertEquals(listOf(ENTER), h.deliveries.map { it.transitionType })
+        assertTrue(OWNER_A.packageName in h.activeSamplers)
+
+        // System location toggled off (temporary unavailability).
+        h.nowMs = 20_000L
+        h.env.ownAvailable = false
+        h.notifyEnvironmentChanged()
+
+        // Registration MUST survive; sampler is unbound; service remains held; recovery deadline scheduled.
+        assertNotNull(h.engine.getRecord(OWNER_A.packageName, "home"))
+        assertTrue(h.activeSamplers.isEmpty())
+        assertTrue(h.holdingService)
+        assertEquals(35_000L, h.scheduledDeadlineMs)
+
+        // Any fix arriving while unavailable is dropped without delivery or destroying entry.
+        h.nowMs = 45_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+        assertEquals(listOf(ENTER), h.deliveries.map { it.transitionType })
+        assertNotNull(h.engine.getRecord(OWNER_A.packageName, "home"))
+
+        // System location toggled back ON at 50_000 -> sampler re-binds, RECOVERY probe requested.
+        h.nowMs = 50_000L
+        h.env.ownAvailable = true
+        val restored = h.notifyEnvironmentChanged()
+        assertTrue(OWNER_A.packageName in h.activeSamplers)
+        assertTrue(GeofenceProbeRequest(OWNER_A.packageName, GeofenceProbeReason.RECOVERY) in restored.probeRequests)
+
+        // Fresh post-restoration inside fix confirms pending dwell WITHOUT duplicating initial ENTER!
+        h.nowMs = 51_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+        assertEquals(listOf(ENTER, DWELL), h.deliveries.map { it.transitionType })
+    }
+
+    @Test
+    fun appOpDenialStopsSamplingBlocksDeliveryAndReEvaluatesOnRestoration() {
+        val h = Harness()
+        val spec = fenceSpec(id = "home", loiteringDelay = 10_000)
+        h.addFence(spec = spec)
+
+        h.nowMs = 11_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+        h.nowMs = 22_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+        assertEquals(listOf(ENTER, DWELL), h.deliveries.map { it.transitionType })
+
+        // Temporarily deny AppOps for OWNER_A.
+        h.nowMs = 30_000L
+        h.env.accessByOwner[OWNER_A] = GeofenceOwnerAccess.BLOCKED
+        h.notifyEnvironmentChanged()
+
+        // Sampler unbound immediately, registration preserved, new add() rejected with permission error.
+        assertFalse(OWNER_A.packageName in h.activeSamplers)
+        assertNotNull(h.engine.getRecord(OWNER_A.packageName, "home"))
+        val rejected = h.addFence(spec = fenceSpec(id = "second"))
+        assertTrue(rejected is GeofenceAddResult.Rejected)
+        assertEquals(
+            GeofenceAddError.INSUFFICIENT_LOCATION_PERMISSION,
+            (rejected as GeofenceAddResult.Rejected).error,
+        )
+
+        // Stray fix while AppOps denies location must deliver NOTHING (not even EXIT).
+        h.nowMs = 35_000L
+        h.sendFix(latitude = FAR_LAT, longitude = HOME_LON)
+        assertEquals(listOf(ENTER, DWELL), h.deliveries.map { it.transitionType })
+
+        // Restore AppOps at 45_000 (picked up via recovery deadline!).
+        h.env.accessByOwner[OWNER_A] = GeofenceOwnerAccess.ALLOWED
+        val recovered = h.fireDeadline()
+        assertEquals(45_000L, h.nowMs)
+        assertTrue(OWNER_A.packageName in h.activeSamplers)
+        assertTrue(GeofenceProbeRequest(OWNER_A.packageName, GeofenceProbeReason.RECOVERY) in recovered.probeRequests)
+
+        // Fresh post-restoration fix still inside -> NO duplicate initial ENTER, NO duplicate DWELL!
+        h.nowMs = 46_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+        assertEquals(listOf(ENTER, DWELL), h.deliveries.map { it.transitionType })
+    }
+
+    @Test
+    fun appOpRestorationAfterMovementEmitsGenuineExitNotDuplicateInitial() {
+        val h = Harness()
+        val spec = fenceSpec(id = "home", loiteringDelay = 30_000)
+        h.addFence(spec = spec)
+
+        h.nowMs = 11_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+        assertEquals(listOf(ENTER), h.deliveries.map { it.transitionType })
+
+        // Block AppOps while inside; user leaves during the blocked period.
+        h.nowMs = 15_000L
+        h.env.accessByOwner[OWNER_A] = GeofenceOwnerAccess.BLOCKED
+        h.notifyEnvironmentChanged()
+
+        // Restore AppOps at 50_000; fresh fix is now OUTSIDE -> emits genuine EXIT, no false DWELL!
+        h.nowMs = 50_000L
+        h.env.accessByOwner[OWNER_A] = GeofenceOwnerAccess.ALLOWED
+        h.notifyEnvironmentChanged()
+
+        h.nowMs = 51_000L
+        h.sendFix(latitude = FAR_LAT, longitude = HOME_LON)
+        assertEquals(listOf(ENTER, EXIT), h.deliveries.map { it.transitionType })
+    }
+
+    @Test
+    fun appOpRestorationRejectsStalePreRestorationFix() {
+        val h = Harness()
+        val spec = fenceSpec(id = "home", loiteringDelay = 30_000)
+        h.addFence(spec = spec)
+
+        h.nowMs = 11_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+
+        h.nowMs = 20_000L
+        h.env.accessByOwner[OWNER_A] = GeofenceOwnerAccess.BLOCKED
+        h.notifyEnvironmentChanged()
+
+        // Restore at 50_000.
+        h.nowMs = 50_000L
+        h.env.accessByOwner[OWNER_A] = GeofenceOwnerAccess.ALLOWED
+        h.notifyEnvironmentChanged()
+
+        // Pre-restoration fix (elapsedMs = 45_000 < 50_000) must be ignored!
+        h.nowMs = 51_000L
+        h.sendFix(latitude = FAR_LAT, longitude = HOME_LON, elapsedMs = 45_000L)
+        assertEquals(listOf(ENTER), h.deliveries.map { it.transitionType })
+
+        // Post-restoration fix (elapsedMs = 51_000 >= 50_000) is evaluated cleanly!
+        h.sendFix(latitude = FAR_LAT, longitude = HOME_LON, elapsedMs = 51_000L)
+        assertEquals(listOf(ENTER, EXIT), h.deliveries.map { it.transitionType })
+    }
+
+    @Test
+    fun transientSamplerCancellationDoesNotDestroyRegistrationsAndRecoversWithBackoff() {
+        val h = Harness()
+        val spec = fenceSpec(id = "home", loiteringDelay = 30_000)
+        h.addFence(spec = spec)
+
+        h.nowMs = 11_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+        assertEquals(listOf(ENTER), h.deliveries.map { it.transitionType })
+
+        // LocationRequestManager cancels our sampler transiently while owner is still permitted.
+        h.nowMs = 15_000L
+        h.cancelSampler(OWNER_A.packageName)
+
+        // Entry MUST NOT be destroyed! Sampler pauses for 5s backoff to avoid spin loops.
+        assertNotNull(h.engine.getRecord(OWNER_A.packageName, "home"))
+        assertFalse(OWNER_A.packageName in h.activeSamplers)
+        assertEquals(20_000L, h.scheduledDeadlineMs)
+
+        // Backoff deadline fires at 20_000 -> sampler re-binds!
+        h.fireDeadline()
+        assertEquals(20_000L, h.nowMs)
+        assertTrue(OWNER_A.packageName in h.activeSamplers)
+
+        // A second immediate cancellation backs off to +15s = 35_000.
+        h.cancelSampler(OWNER_A.packageName)
+        assertFalse(OWNER_A.packageName in h.activeSamplers)
+        assertEquals(35_000L, h.scheduledDeadlineMs)
+
+        // Recovers at 35_000 and delivers subsequent EXIT cleanly.
+        h.fireDeadline()
+        assertTrue(OWNER_A.packageName in h.activeSamplers)
+        h.nowMs = 36_000L
+        h.sendFix(latitude = FAR_LAT, longitude = HOME_LON)
+        assertEquals(listOf(ENTER, EXIT), h.deliveries.map { it.transitionType })
+    }
+
+    @Test
+    fun uninstalledOwnerPendingIntentCancellationAndExpiryStillRemovePermanently() {
+        val h = Harness()
+        val fence1 = fenceSpec(id = "f1", expirationTime = 25_000L)
+        val fence2 = fenceSpec(id = "f2", expirationTime = Geofence.NEVER_EXPIRE)
+        val fenceB = fenceSpec(id = "fb", expirationTime = Geofence.NEVER_EXPIRE)
+        h.addFence(owner = OWNER_A, destination = "pi-1", spec = fence1)
+        h.addFence(owner = OWNER_A, destination = "pi-2", spec = fence2)
+        h.addFence(owner = OWNER_B, destination = "pi-b", spec = fenceB)
+
+        // Block OWNER_A: expiry at 25_000 MUST STILL remove f1 while f2 stays preserved!
+        h.nowMs = 15_000L
+        h.env.accessByOwner[OWNER_A] = GeofenceOwnerAccess.BLOCKED
+        h.notifyEnvironmentChanged()
+        assertEquals(25_000L, h.scheduledDeadlineMs)
+
+        h.fireDeadline() // 25_000
+        assertNull(h.engine.getRecord(OWNER_A.packageName, "f1"))
+        assertNotNull(h.engine.getRecord(OWNER_A.packageName, "f2"))
+        assertTrue((OWNER_A.packageName to "f1") in h.removedHistory)
+
+        // PendingIntent.CanceledException for pi-2 removes only f2, leaving OWNER_B intact.
+        h.apply(h.engine.onDestinationCanceled("pi-2", h.nowMs, h.env))
+        assertNull(h.engine.getRecord(OWNER_A.packageName, "f2"))
+        assertNotNull(h.engine.getRecord(OWNER_B.packageName, "fb"))
+
+        // Uninstalling OWNER_B permanently removes fb.
+        h.env.accessByOwner[OWNER_B] = GeofenceOwnerAccess.REMOVED
+        h.notifyEnvironmentChanged()
+        assertFalse(h.engine.hasEntries())
+        assertFalse(h.holdingService)
+        assertNull(h.scheduledDeadlineMs)
+    }
+
+    @Test
+    fun cacheRestorePreservesBlockedEntriesAndDiscardsExpiredOrUninstalled() {
+        val h = Harness()
+        h.nowMs = 50_000L
+        h.env.accessByOwner[OWNER_A] = GeofenceOwnerAccess.BLOCKED
+        h.env.accessByOwner[OWNER_B] = GeofenceOwnerAccess.REMOVED
+
+        val blockedActive = GeofenceRecord(
+            owner = OWNER_A,
+            destination = "pi-a",
+            spec = fenceSpec(id = "active", expirationTime = 200_000L),
+            initialTrigger = INITIAL_ENTER_DWELL,
+            payload = "active",
+            state = GeofenceState(inside = true, enteredAt = 10_000L, dwelled = false, dwellArmed = true),
+        )
+        val expired = GeofenceRecord(
+            owner = OWNER_A,
+            destination = "pi-a",
+            spec = fenceSpec(id = "expired", expirationTime = 40_000L),
+            initialTrigger = INITIAL_ENTER_DWELL,
+            payload = "expired",
+        )
+        val uninstalled = GeofenceRecord(
+            owner = OWNER_B,
+            destination = "pi-b",
+            spec = fenceSpec(id = "gone", expirationTime = Geofence.NEVER_EXPIRE),
+            initialTrigger = INITIAL_ENTER_DWELL,
+            payload = "gone",
+        )
+
+        assertTrue(h.engine.restoreEntry(blockedActive, h.nowMs, h.env))
+        assertFalse(h.engine.restoreEntry(expired, h.nowMs, h.env))
+        assertFalse(h.engine.restoreEntry(uninstalled, h.nowMs, h.env))
+
+        h.apply(h.engine.reconcile(h.nowMs, h.env))
+        assertNotNull(h.engine.getRecord(OWNER_A.packageName, "active"))
+        assertTrue(h.activeSamplers.isEmpty()) // Blocked -> not sampling yet.
+        assertEquals(65_000L, h.scheduledDeadlineMs) // Recovery scheduled.
+
+        // Restore permission -> recovers persisted state without duplicate initial ENTER.
+        h.nowMs = 60_000L
+        h.env.accessByOwner[OWNER_A] = GeofenceOwnerAccess.ALLOWED
+        h.notifyEnvironmentChanged()
+        assertTrue(OWNER_A.packageName in h.activeSamplers)
+
+        h.nowMs = 61_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+        assertEquals(listOf(DWELL), h.deliveries.map { it.transitionType })
+    }
+
+    // endregion
+
+    // region CYC-4049: Earliest deadlines, passive 5s floor, and bounded wake locks
+
+    @Test
+    fun earliestDeadlineSchedulingHasNoPeriodicIdleTickerAndTracksMinimumDeadline() {
+        val h = Harness()
+        val permanent = fenceSpec(
+            id = "perm",
+            transitionTypes = ENTER or EXIT,
+            expirationTime = Geofence.NEVER_EXPIRE,
+        )
+        h.addFence(spec = permanent)
+
+        // Steady-state permanent fence with no pending dwell -> ZERO periodic ticker alarms!
+        assertNull(h.scheduledDeadlineMs)
+
+        // Add a fence expiring at 120_000 -> deadline becomes 120_000.
+        h.addFence(spec = fenceSpec(id = "exp-later", expirationTime = 120_000L, loiteringDelay = 30_000))
+        assertEquals(120_000L, h.scheduledDeadlineMs)
+
+        // Enter exp-later at 15_000 -> positive dwell at 45_000 is earlier than 120_000!
+        h.nowMs = 15_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+        assertEquals(45_000L, h.scheduledDeadlineMs)
+
+        // Add an even earlier expiration at 30_000 -> deadline tightens immediately to 30_000!
+        h.nowMs = 16_000L
+        h.addFence(spec = fenceSpec(id = "exp-soon", expirationTime = 30_000L))
+        assertEquals(30_000L, h.scheduledDeadlineMs)
+
+        // Firing 30_000 expires exp-soon and advances deadline directly to 45_000!
+        h.fireDeadline()
+        assertNull(h.engine.getRecord(OWNER_A.packageName, "exp-soon"))
+        assertEquals(45_000L, h.scheduledDeadlineMs)
+
+        // Confirming dwell at 46_000 advances deadline directly to 120_000!
+        h.nowMs = 46_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+        assertEquals(120_000L, h.scheduledDeadlineMs)
+
+        // Firing 120_000 expires exp-later -> only permanent fence left -> deadline returns to null!
+        h.fireDeadline()
+        assertNull(h.engine.getRecord(OWNER_A.packageName, "exp-later"))
+        assertNull(h.scheduledDeadlineMs)
+    }
+
+    @Test
+    fun passiveIntermediateUpdatesAllowedAtFiveSecondMinimum() {
+        val h = Harness()
+        val spec = fenceSpec(
+            id = "far-fence",
+            lat = HOME_LAT,
+            lon = HOME_LON,
+            radius = 100f,
+            responsiveness = 60_000,
+        )
+        h.addFence(spec = spec)
+
+        // Send a fix 5 km away so geofenceSamplingPlan selects BALANCED at 120s.
+        h.nowMs = 12_000L
+        h.sendFix(latitude = VERY_FAR_LAT, longitude = HOME_LON, accuracy = 15f)
+        val sampler = requireNotNull(h.activeSamplers[OWNER_A.packageName])
+        assertEquals(Priority.PRIORITY_BALANCED_POWER_ACCURACY, sampler.plan.priority)
+        assertEquals(120_000L, sampler.plan.intervalMs)
+        assertEquals(GEOFENCE_PASSIVE_MIN_UPDATE_INTERVAL_MS, sampler.minUpdateIntervalMs)
+    }
+
+    @Test
+    fun wakeLeaseGateHoldsContinuouslyAcrossOverlappingDeliveriesAndReleasesReliably() {
+        val wakeLock = FakeWakeLock()
+        val gate = WakeLeaseGate(wakeLock, defaultTimeoutMs = 10_000L)
+
+        // Work lease acquired on location result.
+        val workLease = gate.acquire(nowMs = 1_000L, timeoutMs = 10_000L)
+        assertTrue(wakeLock.held)
+        assertEquals(1, gate.activeCount())
+
+        // Two PendingIntent deliveries acquire their own leases before work lease completes.
+        val delivery1 = gate.acquire(nowMs = 1_100L, timeoutMs = 10_000L)
+        val delivery2 = gate.acquire(nowMs = 1_150L, timeoutMs = 5_000L)
+        // Shorter nested lease must NOT shorten the OS wake-lock timeout below delivery1's remaining expiry (9_950ms).
+        assertEquals(9_950L, wakeLock.lastTimeoutMs)
+
+        // Work completes; wake lock MUST remain held while PendingIntent sends are in flight.
+        gate.release(workLease, nowMs = 1_200L)
+        assertTrue(wakeLock.held)
+        assertEquals(2, gate.activeCount())
+
+        // delivery2 fails immediately with CanceledException -> releases its lease; delivery1 still holds wake.
+        gate.release(delivery2, nowMs = 1_210L)
+        assertTrue(wakeLock.held)
+        assertEquals(1, gate.activeCount())
+
+        // delivery1 finishes via onSendFinished -> wake lock releases immediately!
+        gate.release(delivery1, nowMs = 1_500L)
+        assertFalse(wakeLock.held)
+        assertEquals(0, gate.activeCount())
+        assertEquals(1, wakeLock.releaseCount)
+
+        // Duplicate release calls are idempotent and never double-release.
+        gate.release(delivery1, nowMs = 1_600L)
+        gate.release(workLease, nowMs = 1_600L)
+        assertFalse(wakeLock.held)
+        assertEquals(1, wakeLock.releaseCount)
+    }
+
+    @Test
+    fun wakeLeaseGateBoundsHungDeliveryAndHandlesStopCleanup() {
+        val wakeLock = FakeWakeLock()
+        val gate = WakeLeaseGate(wakeLock, defaultTimeoutMs = 10_000L)
+
+        // Hung delivery never calls onSendFinished -> expires deterministically at +10s bound.
+        gate.acquire(nowMs = 1_000L, timeoutMs = 10_000L)
+        gate.pruneExpired(nowMs = 10_999L)
+        assertTrue(wakeLock.held)
+        gate.pruneExpired(nowMs = 11_000L)
+        assertFalse(wakeLock.held)
+        assertEquals(0, gate.activeCount())
+
+        // stop() releaseAll() immediately releases any active leases.
+        gate.acquire(nowMs = 20_000L, timeoutMs = 10_000L)
+        gate.acquire(nowMs = 20_100L, timeoutMs = 10_000L)
+        assertTrue(wakeLock.held)
+        gate.releaseAll()
+        assertFalse(wakeLock.held)
+        assertEquals(0, gate.activeCount())
+        // Idempotent second releaseAll().
+        gate.releaseAll()
+        assertFalse(wakeLock.held)
+    }
+
+    // endregion
+
+    // region Validation, caps & atomic rollback
+
+    @Test
+    fun enforcesLimitsPrunesExpiredFirstAndSupportsAtomicRollback() {
+        val h = Harness()
+
+        // Fill 100 fences where one expires at 15_000.
+        val hundred = (0 until 100).map { i ->
+            fenceSpec(
+                id = "cap-$i",
+                expirationTime = if (i == 0) 15_000L else Geofence.NEVER_EXPIRE,
+            )
+        }
+        assertTrue(h.addFences(specs = hundred) is GeofenceAddResult.Accepted)
+
+        // At 12_000, adding a 101st fails with TOO_MANY_GEOFENCES.
+        h.nowMs = 12_000L
+        val overflow = h.addFence(spec = fenceSpec(id = "cap-100"))
+        assertEquals(
+            GeofenceAddError.TOO_MANY_GEOFENCES,
+            (overflow as GeofenceAddResult.Rejected).error,
+        )
+
+        // At 16_000, cap-0 is expired; add() prunes it first so cap-100 succeeds!
+        h.nowMs = 16_000L
+        val accepted = h.addFence(spec = fenceSpec(id = "cap-100"))
+        assertTrue(accepted is GeofenceAddResult.Accepted)
+        assertNull(h.engine.getRecord(OWNER_A.packageName, "cap-0"))
+        assertNotNull(h.engine.getRecord(OWNER_A.packageName, "cap-100"))
+
+        // Atomic rollback restores previous state cleanly if binding fails during add().
+        val beforeRollback = h.engine.getRecord(OWNER_A.packageName, "cap-1")!!
+        val replaced = h.addFence(spec = fenceSpec(id = "cap-1", lat = FAR_LAT)) as GeofenceAddResult.Accepted
+        assertEquals(FAR_LAT, h.engine.getRecord(OWNER_A.packageName, "cap-1")?.spec?.latitude)
+        h.apply(h.engine.rollbackAdd(OWNER_A.packageName, replaced.previousEntries, h.nowMs, h.env))
+        assertEquals(beforeRollback, h.engine.getRecord(OWNER_A.packageName, "cap-1"))
+    }
+
+    @Test
+    fun groupsSameDestinationTransitionsAndIsolatesBlockedOwnerFromHealthyOwner() {
+        val h = Harness()
+        // OWNER_A has two fences sharing pi-a1 and one on pi-a2; OWNER_B has one on pi-b.
+        h.addFences(
+            owner = OWNER_A,
+            destination = "pi-a1",
+            specs = listOf(fenceSpec(id = "a1", loiteringDelay = 30_000), fenceSpec(id = "a2", loiteringDelay = 30_000)),
+        )
+        h.addFence(owner = OWNER_A, destination = "pi-a2", spec = fenceSpec(id = "a3", loiteringDelay = 30_000))
+        h.addFence(owner = OWNER_B, destination = "pi-b", spec = fenceSpec(id = "b1", loiteringDelay = 20_000))
+
+        h.nowMs = 11_000L
+        h.sendFix(ownerPackage = OWNER_A.packageName, latitude = HOME_LAT, longitude = HOME_LON)
+        assertEquals(2, h.deliveries.size)
+        assertEquals("pi-a1", h.deliveries[0].destination)
+        assertEquals(listOf("a1", "a2"), h.deliveries[0].fences)
+        assertEquals("pi-a2", h.deliveries[1].destination)
+        assertEquals(listOf("a3"), h.deliveries[1].fences)
+
+        // Block OWNER_A only; OWNER_B must stay bound and continue delivering transitions normally.
+        h.nowMs = 15_000L
+        h.env.accessByOwner[OWNER_A] = GeofenceOwnerAccess.BLOCKED
+        h.notifyEnvironmentChanged()
+        assertFalse(OWNER_A.packageName in h.activeSamplers)
+        assertTrue(OWNER_B.packageName in h.activeSamplers)
+
+        h.nowMs = 16_000L
+        h.sendFix(ownerPackage = OWNER_B.packageName, latitude = HOME_LAT, longitude = HOME_LON)
+        assertEquals(3, h.deliveries.size)
+        assertEquals("pi-b", h.deliveries[2].destination)
+        assertEquals(ENTER, h.deliveries[2].transitionType)
+    }
+
+    @Test
+    fun locationAvailabilityTransitionPreservesEntriesAndRequestsRecoveryProbe() {
+        val h = Harness()
+        h.addFence(spec = fenceSpec(id = "home", loiteringDelay = 30_000))
+
+        h.nowMs = 11_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+        assertEquals(listOf(ENTER), h.deliveries.map { it.transitionType })
+
+        // Location temporarily unavailable -> keep entry & sampler, clear cached fix.
+        h.nowMs = 20_000L
+        h.apply(h.engine.onLocationAvailabilityChanged(OWNER_A.packageName, false, h.nowMs, h.env))
+        assertNotNull(h.engine.getRecord(OWNER_A.packageName, "home"))
+        assertTrue(OWNER_A.packageName in h.activeSamplers)
+
+        // Location available again -> requests RECOVERY probe and re-evaluates without duplicate initial ENTER.
+        h.nowMs = 45_000L
+        val restored = h.apply(h.engine.onLocationAvailabilityChanged(OWNER_A.packageName, true, h.nowMs, h.env))
+        assertTrue(GeofenceProbeRequest(OWNER_A.packageName, GeofenceProbeReason.RECOVERY) in restored.probeRequests)
+
+        h.nowMs = 46_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+        assertEquals(listOf(ENTER, DWELL), h.deliveries.map { it.transitionType })
+    }
+
+    @Test
+    fun secondPositiveDwellDeadlineWakesOnTimeWhileFirstDwellIsOverdue() {
+        val h = Harness()
+        // Fence A at HOME_LAT (dwell 30s) and Fence B at HOME_LAT (dwell 35s).
+        h.addFence(spec = fenceSpec(id = "dwell-a", loiteringDelay = 30_000))
+        h.addFence(spec = fenceSpec(id = "dwell-b", loiteringDelay = 35_000))
+
+        h.nowMs = 10_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+        // Earliest dwell deadline is Fence A at 40_000.
+        assertEquals(40_000L, h.scheduledDeadlineMs)
+
+        // At 40_000, Fence A becomes overdue and sets retry at 55_000,
+        // BUT Fence B's deadline at 45_000 is earlier so alarm MUST target 45_000!
+        val wakeA = h.fireDeadline()
+        assertEquals(40_000L, h.nowMs)
+        assertEquals(1, wakeA.probeRequests.size)
+        assertEquals(45_000L, h.scheduledDeadlineMs)
+
+        // At 45_000, Fence B newly hits its deadline and triggers a probe!
+        val wakeB = h.fireDeadline()
+        assertEquals(45_000L, h.nowMs)
+        assertEquals(
+            listOf(GeofenceProbeRequest(OWNER_A.packageName, GeofenceProbeReason.DWELL_CONFIRMATION)),
+            wakeB.probeRequests,
+        )
+        assertTrue(wakeB.deliveries.isEmpty())
+    }
+
+    // endregion
+
+    companion object {
+        private const val ENTER = Geofence.GEOFENCE_TRANSITION_ENTER
+        private const val EXIT = Geofence.GEOFENCE_TRANSITION_EXIT
+        private const val DWELL = Geofence.GEOFENCE_TRANSITION_DWELL
+        private const val INITIAL_ENTER_DWELL = ENTER or DWELL
+        private const val INITIAL_ALL = ENTER or EXIT or DWELL
+
+        private const val HOME_LAT = 37.0
+        private const val HOME_LON = -122.0
+        // ~90m north of HOME_LAT (1 degree lat ≈ 111.195 km).
+        private const val BOUNDARY_90M_LAT = 37.00081
+        // ~1.1 km north of HOME_LAT.
+        private const val FAR_LAT = 37.01
+        // ~5.5 km north of HOME_LAT.
+        private const val VERY_FAR_LAT = 37.05
+
+        private val OWNER_A = GeofenceOwner("com.example.alpha", 10100)
+        private val OWNER_B = GeofenceOwner("com.example.beta", 10200)
+
+        private fun fenceSpec(
+            id: String,
+            lat: Double = HOME_LAT,
+            lon: Double = HOME_LON,
+            radius: Float = 100f,
+            expirationTime: Long = Geofence.NEVER_EXPIRE,
+            transitionTypes: Int = ENTER or EXIT or DWELL,
+            responsiveness: Int = 5_000,
+            loiteringDelay: Int = 30_000,
+        ): GeofenceSpec = GeofenceSpec(
+            requestId = id,
+            latitude = lat,
+            longitude = lon,
+            radius = radius,
+            expirationTime = expirationTime,
+            transitionTypes = transitionTypes,
+            notificationResponsiveness = responsiveness,
+            loiteringDelay = loiteringDelay,
+        )
+    }
+}
