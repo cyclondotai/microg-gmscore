@@ -33,6 +33,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ServiceController
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowBinder
 import java.io.FileDescriptor
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
@@ -48,8 +49,7 @@ private const val GMS_CALLBACKS_DESCRIPTOR = "com.google.android.gms.common.inte
 private const val TRANSACTION_POST_INIT_WITH_CONNECTION_INFO = IBinder.FIRST_CALL_TRANSACTION + 2
 
 /**
- * Session lifetime through the real broker: each client's session lives as long as the client process that asked for
- * it, and is retired once when that process dies or the broker could not deliver it.
+ * Session lifetime through the real broker, including reconnects from clients that stay alive.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE, sdk = [35])
@@ -260,6 +260,128 @@ class RecaptchaBaseServiceLifetimeTest {
         assertEquals(0, otherHandle.closeCount.get())
         other.execute("synthetic-nonce")
         assertEquals(CommonStatusCodes.SUCCESS, (nextReply(other.callbacks) as Reply.Execute).status.statusCode)
+    }
+
+    @Test
+    fun liveClientReconnectsBoundSessionsDeathLinksAndInitializedHandles() {
+        val client = Client()
+        repeat(100) {
+            client.connect().init()
+            assertEquals(CommonStatusCodes.SUCCESS, (nextReply(client.callbacks) as Reply.Init).status.statusCode)
+            val retained = minOf(it + 1, MAX_IDLE_SESSIONS_PER_UID)
+            assertEquals(retained, service.openSessionCount)
+            assertEquals(retained, client.process.linkedRecipients)
+            assertEquals(retained, guard.handles.count { handle -> handle.closeCount.get() == 0 })
+        }
+        client.process.dieAndWait()
+        assertEquals(0, service.openSessionCount)
+        guard.handles.forEach { assertEquals(1, it.closeCount.get()) }
+    }
+
+    @Test
+    fun olderEndpointCanExecuteAgainAfterEvictionAndDoesNotReopenAfterDeath() {
+        val (older, first) = initialized()
+        repeat(MAX_IDLE_SESSIONS_PER_UID) { Client().connect() }
+        assertEquals(1, first.closeCount.get())
+        assertEquals(0, older.process.linkedRecipients)
+        older.execute("later")
+        assertEquals(CommonStatusCodes.SUCCESS, (nextReply(older.callbacks) as Reply.Execute).status.statusCode)
+        assertTrue(first.inputs.isEmpty())
+        assertEquals(listOf("com.example.app" to mapOf("token" to "later")), guard.results)
+        assertEquals(1, older.process.linkedRecipients)
+        assertEquals(MAX_IDLE_SESSIONS_PER_UID, service.openSessionCount)
+
+        repeat(MAX_IDLE_SESSIONS_PER_UID) { Client().connect() }
+        older.process.dieAndWait()
+        older.init()
+        assertEquals(CommonStatusCodes.INTERNAL_ERROR, (nextReply(older.callbacks) as Reply.Init).status.statusCode)
+        assertEquals(1, guard.opens.size)
+        assertEquals(0, older.process.linkedRecipients)
+    }
+
+    @Test
+    fun reconnectsPreserveAnOpenInProgressThenTrimAfterCompletion() {
+        val opening = AtomicReference<Continuation<Unit>>()
+        guard.openBehavior = {
+            suspendCoroutine<Unit> { opening.set(it) }
+            FakeHandle { syntheticGuardResult("active") }.also { guard.handles += it }
+        }
+        val active = Client().connect()
+        active.init()
+        shadowOf(Looper.getMainLooper()).idle()
+        repeat(3 * MAX_IDLE_SESSIONS_PER_UID) { Client().connect() }
+        assertEquals(1, active.process.linkedRecipients)
+        assertEquals(0, active.callbacks.count.get())
+        assertEquals(MAX_IDLE_SESSIONS_PER_UID + 1, service.openSessionCount)
+
+        opening.get().resume(Unit)
+        assertEquals(CommonStatusCodes.SUCCESS, (nextReply(active.callbacks) as Reply.Init).status.statusCode)
+        assertEquals(MAX_IDLE_SESSIONS_PER_UID, service.openSessionCount)
+        val handle = guard.handles.single()
+        active.execute("still-connected")
+        assertEquals(CommonStatusCodes.SUCCESS, (nextReply(active.callbacks) as Reply.Execute).status.statusCode)
+        assertEquals(listOf(mapOf("token" to "still-connected")), handle.inputs)
+        assertEquals(1, handle.closeCount.get())
+        assertEquals(2, active.callbacks.count.get())
+    }
+
+    @Test
+    fun simultaneousOpensCanExceedIdleLimitAndCloseExactlyOnceAfterTheySettle() {
+        val pending = LinkedBlockingQueue<Continuation<Unit>>()
+        guard.openBehavior = {
+            suspendCoroutine<Unit> { pending.add(it) }
+            FakeHandle { syntheticGuardResult("opened") }.also { guard.handles += it }
+        }
+        val clients = List(MAX_IDLE_SESSIONS_PER_UID * 2) { Client().connect().also { it.init() } }
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(clients.size, pending.size)
+        assertEquals(clients.size, service.openSessionCount)
+        while (pending.isNotEmpty()) pending.remove().resume(Unit)
+        clients.forEach {
+            assertEquals(CommonStatusCodes.SUCCESS, (nextReply(it.callbacks) as Reply.Init).status.statusCode)
+            assertEquals(1, it.callbacks.count.get())
+        }
+        assertEquals(MAX_IDLE_SESSIONS_PER_UID, service.openSessionCount)
+        assertEquals(MAX_IDLE_SESSIONS_PER_UID, clients.sumOf { it.process.linkedRecipients })
+        assertEquals(MAX_IDLE_SESSIONS_PER_UID, guard.handles.count { it.closeCount.get() == 0 })
+        destroyService()
+        guard.handles.forEach { assertEquals(1, it.closeCount.get()) }
+        clients.forEach { assertEquals(0, it.process.linkedRecipients) }
+        // A previously evicted endpoint cannot recreate a live session after service teardown.
+        clients.first().execute("late")
+        assertEquals(CommonStatusCodes.INTERNAL_ERROR, (nextReply(clients.first().callbacks) as Reply.Execute).status.statusCode)
+        assertEquals(0, service.openSessionCount)
+        assertTrue(guard.results.isEmpty())
+    }
+
+    @Test
+    fun recentlyUsedSessionKeepsItsHandleAndOtherUidsKeepTheirOwnBudget() {
+        val (other, otherHandle) = initialized()
+        val originalUid = Binder.getCallingUid()
+        try {
+            ShadowBinder.setCallingUid(originalUid + 1)
+            shadowOf(service.packageManager).setPackagesForUid(Binder.getCallingUid(), "com.example.app")
+            val active = Client().connect()
+            val (oldest, oldestHandle) = initialized()
+            repeat(MAX_IDLE_SESSIONS_PER_UID - 2) { Client().connect() }
+            active.init()
+            assertEquals(CommonStatusCodes.SUCCESS, (nextReply(active.callbacks) as Reply.Init).status.statusCode)
+            val handle = guard.handles.last()
+            Client().connect()
+            assertEquals(MAX_IDLE_SESSIONS_PER_UID + 1, service.openSessionCount)
+            assertEquals(0, oldest.process.linkedRecipients)
+            assertEquals(1, oldestHandle.closeCount.get())
+            assertEquals(0, handle.closeCount.get())
+            active.execute("recent")
+            assertEquals(CommonStatusCodes.SUCCESS, (nextReply(active.callbacks) as Reply.Execute).status.statusCode)
+            assertEquals(listOf(mapOf("token" to "recent")), handle.inputs)
+        } finally {
+            ShadowBinder.setCallingUid(originalUid)
+        }
+        assertEquals(0, otherHandle.closeCount.get())
+        other.execute("other")
+        assertEquals(CommonStatusCodes.SUCCESS, (nextReply(other.callbacks) as Reply.Execute).status.statusCode)
+        assertEquals(listOf(mapOf("token" to "other")), otherHandle.inputs)
     }
 
     @Test

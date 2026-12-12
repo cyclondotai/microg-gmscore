@@ -30,6 +30,9 @@ import org.microg.gms.utils.warnOnTransactionIssues
 
 private const val TAG = "RecaptchaBase"
 
+// The broker has no per-connection close. Bound retained state, without a timer or a limit on active sessions.
+internal const val MAX_IDLE_SESSIONS_PER_UID = 8
+
 /** Features Play services advertises for reCAPTCHA Base; the client SDK checks these exact names. */
 internal val RECAPTCHA_BASE_FEATURES = arrayOf(
     Feature("INIT", 1),
@@ -49,15 +52,49 @@ class RecaptchaBaseService : BaseService(TAG, GmsService.RECAPTCHABASE) {
     // the service owns its scope and connections and closes them in onDestroy instead.
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val connections = HashSet<Connection>()
+    private val idleByUid = HashMap<Int, LinkedHashSet<Connection>>()
     private var destroyed = false
 
     /**
-     * One session handed out by the broker, owned by the client that asked for it. [client] is the broker callback binder
-     * that client sent with getService. Holding it keeps the client's callback object alive, so the client dropping its
-     * own reference cannot end the link: its death notification means the process hosting it died. The session is then
-     * closed. A client in this process never dies before the service, so its sessions close in onDestroy.
+     * The SDK can keep this endpoint indefinitely, even after its idle session leaves the cache. A later request then
+     * gets a fresh session for the same verified identity. A dead client's session stays closed. Only eviction clears
+     * [current]. Access to current and the dispatch counts is guarded by [connections].
      */
-    private inner class Connection(val session: RecaptchaBaseSession, val client: IBinder) : IBinder.DeathRecipient {
+    private inner class Endpoint(val uid: Int, val packageName: String, val client: IBinder) {
+        var current: Connection? = null
+
+        // Serialize creation only for this endpoint. Do not link a death recipient under the registry lock.
+        @Synchronized
+        fun acquire(): Connection {
+            synchronized(connections) {
+                current?.let {
+                    removeIdle(it)
+                    it.dispatches++
+                    return it
+                }
+            }
+            val connection = Connection(this)
+            synchronized(connections) { current = connection }
+            register(connection)
+            return connection
+        }
+
+        fun dispatch(request: (RecaptchaBaseSession) -> Unit) {
+            val connection = acquire()
+            try {
+                request(connection.session)
+            } finally {
+                checkIdle(connection, endDispatch = true)
+            }
+        }
+    }
+
+    private inner class Connection(val endpoint: Endpoint) : IBinder.DeathRecipient {
+        val client get() = endpoint.client
+        val session = RecaptchaBaseSession(endpoint.packageName, guard, scope, onIdle = { checkIdle(this) })
+        // A pin covers delivery and the interval between selecting a session and recording the asynchronous request.
+        var dispatches = 1
+
         override fun binderDied() {
             retire(this)
         }
@@ -82,21 +119,48 @@ class RecaptchaBaseService : BaseService(TAG, GmsService.RECAPTCHABASE) {
             callback.onPostInitComplete(CommonStatusCodes.DEVELOPER_ERROR, null, null)
             return
         }
-        val session = RecaptchaBaseSession(packageName, guard, scope)
-        val connection = Connection(session, callback.asBinder())
-        // A connection that cannot be registered (service destroyed, client already dead) is closed: its requests fail.
-        register(connection)
+        val endpoint = Endpoint(callingUid, packageName, callback.asBinder())
+        val connection = endpoint.acquire()
         try {
             callback.onPostInitCompleteWithConnectionInfo(
                 CommonStatusCodes.SUCCESS,
-                RecaptchaBaseServiceImpl(session, callingUid),
+                RecaptchaBaseServiceImpl(endpoint::dispatch, callingUid),
                 ConnectionInfo().apply { features = RECAPTCHA_BASE_FEATURES }
             )
         } catch (e: Exception) {
             // The client never received this session, so nothing else can use or close it.
             retire(connection)
             throw e
+        } finally {
+            checkIdle(connection, endDispatch = true)
         }
+    }
+
+    /** Called with the registry lock held. A busy connection never occupies an idle slot. */
+    private fun removeIdle(connection: Connection) {
+        val uid = connection.endpoint.uid
+        val idle = idleByUid[uid] ?: return
+        idle.remove(connection)
+        if (idle.isEmpty()) idleByUid.remove(uid)
+    }
+
+    /** Dispatch and async work can finish in either order. Only the last one returns the session to the idle set. */
+    private fun checkIdle(connection: Connection, endDispatch: Boolean = false) {
+        val evicted = synchronized(connections) {
+            if (endDispatch) connection.dispatches--
+            if (connection !in connections || connection.dispatches != 0 || connection.session.inFlightCount != 0) return
+            val idle = idleByUid.getOrPut(connection.endpoint.uid) { LinkedHashSet() }
+            idle.add(connection)
+            if (idle.size <= MAX_IDLE_SESSIONS_PER_UID) return
+            idle.first().also {
+                idle.remove(it)
+                connections.remove(it)
+                it.endpoint.current = null
+            }
+        }
+        // A racing request may already have created a new session. Only unlink and close the evicted generation.
+        evicted.unlink()
+        evicted.session.close()
     }
 
     private fun register(connection: Connection) {
@@ -119,8 +183,10 @@ class RecaptchaBaseService : BaseService(TAG, GmsService.RECAPTCHABASE) {
 
     /** Removes [connection] and closes its session, once: client death, delivery failure and onDestroy each try. */
     private fun retire(connection: Connection) {
-        val removed = synchronized(connections) { connections.remove(connection) }
-        if (!removed) return
+        synchronized(connections) {
+            if (!connections.remove(connection)) return
+            removeIdle(connection)
+        }
         connection.unlink()
         connection.session.close()
     }
@@ -128,6 +194,7 @@ class RecaptchaBaseService : BaseService(TAG, GmsService.RECAPTCHABASE) {
     override fun onDestroy() {
         val open = synchronized(connections) {
             destroyed = true
+            idleByUid.clear()
             connections.toList().also { connections.clear() }
         }
         open.forEach {
@@ -144,21 +211,27 @@ class RecaptchaBaseService : BaseService(TAG, GmsService.RECAPTCHABASE) {
  * binder is refused with a [SecurityException] before any request is read into the session.
  */
 internal class RecaptchaBaseServiceImpl(
-    private val session: RecaptchaBaseSession,
+    private val dispatch: ((RecaptchaBaseSession) -> Unit) -> Unit,
     private val boundUid: Int,
     private val callingUid: () -> Int = Binder::getCallingUid,
 ) : IRecaptchaBaseService.Stub() {
 
+    internal constructor(
+        session: RecaptchaBaseSession,
+        boundUid: Int,
+        callingUid: () -> Int = Binder::getCallingUid,
+    ) : this({ request -> request(session) }, boundUid, callingUid)
+
     override fun init(callbacks: IRecaptchaBaseCallbacks?, request: InitRequest?) {
         checkCaller()
         requireNotNull(callbacks) { "callbacks required" }
-        session.init(callbacks)
+        dispatch { it.init(callbacks) }
     }
 
     override fun execute(callbacks: IRecaptchaBaseCallbacks?, request: ExecuteRequest?) {
         checkCaller()
         requireNotNull(callbacks) { "callbacks required" }
-        session.execute(callbacks, request?.nonce, request?.executeId)
+        dispatch { it.execute(callbacks, request?.nonce, request?.executeId) }
     }
 
     private fun checkCaller() {

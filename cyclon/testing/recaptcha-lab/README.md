@@ -65,3 +65,30 @@ and client signal failures independently. A null field means Google omitted
 it. A valid token can coexist with failed signals. Scores and reasons are
 observations, not a universal passing threshold. No result from this app
 establishes another app's registration decision.
+
+## Matched runs
+
+Keep the lab APK (check SHA-256), SDK, action, key, backend and network
+constant. Use the same Cyclon phone for the installed and candidate builds.
+Record the GmsCore APK hash as well as its version, since a private build
+can have the same version code. Verify the original APK hash after restoring it.
+
+For each build, start observing the service before opening a fresh lab process.
+Run once with a new SDK client, then again without leaving the app to reuse
+that client. Label these runs separately. A fresh process does not reset
+device or server caches. Keep the lab's SDK error stage if execution fails.
+If execution succeeds, record the corresponding server summary for that
+press. Avoid mixing results from two devices on one tunnel.
+
+| Evidence | What it establishes |
+| --- | --- |
+| The lab binds Base on stock Android | The reference run exercised the service |
+| Candidate initialization and execution reply successfully for the lab | The candidate served the SDK calls |
+| Google reports a valid token, the right package and action, and no client signal failure | The assessment met the lab's criteria for that run |
+| SDK succeeds but the service was skipped | SDK compatibility in that case only |
+| A required field or service observation is missing | That part of the comparison is inconclusive |
+
+Keep scores and risk reasons alongside the observations. Google describes
+[how traffic and key age affect mobile scores](https://docs.cloud.google.com/recaptcha/docs/interpret-assessment-mobile).
+A score difference alone does not establish a protocol difference. Report
+the devices, builds and cases that matched, plus any failures or missing evidence.

@@ -46,6 +46,7 @@ internal class RecaptchaBaseSession(
     scope: CoroutineScope,
     private val timeoutMillis: Long = GUARD_TIMEOUT_MILLIS.toLong(),
     private val maxInFlight: Int = MAX_IN_FLIGHT_PER_CONNECTION,
+    private val onIdle: () -> Unit = {},
 ) {
     private val job = SupervisorJob(scope.coroutineContext[Job])
     private val sessionScope = CoroutineScope(scope.coroutineContext + job)
@@ -200,8 +201,12 @@ internal class RecaptchaBaseSession(
     }
 
     private fun finish(answer: Answer) {
-        synchronized(lock) { pending -= answer }
+        val idle = synchronized(lock) {
+            pending -= answer
+            pending.isEmpty() && !closed
+        }
         answer.fail()
+        if (idle) onIdle()
     }
 
     private fun replyInit(callbacks: IRecaptchaBaseCallbacks, status: Status) {
