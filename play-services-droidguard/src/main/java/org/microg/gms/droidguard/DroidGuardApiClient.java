@@ -1,5 +1,6 @@
 // Modified by Cyclon in 2026: the legacy init runs only when initWithRequest returned no reply; incomplete replies are
-// ignored, and a handle whose initialization failed is closed on the service.
+// ignored, and a handle whose initialization failed is closed on the service. A handle of a framed flow carries its
+// client trace (CYC-1544).
 /*
  * SPDX-FileCopyrightText: 2022 microG Project Team
  * SPDX-License-Identifier: Apache-2.0
@@ -31,19 +32,33 @@ public class DroidGuardApiClient extends GmsClient<IDroidGuardService> {
     private static final String TAG = "DroidGuardApiClient";
     private final Context context;
     private int openHandles = 0;
-    private Handler handler;
+    private final Handler handler;
     private HandleProxyFactory factory;
 
     public DroidGuardApiClient(Context context, ConnectionCallbacks callbacks, OnConnectionFailedListener connectionFailedListener) {
+        this(context, callbacks, connectionFailedListener, newHandler());
+    }
+
+    /** Short-lived connections can share a handler without starting a thread per request. */
+    public DroidGuardApiClient(Context context, ConnectionCallbacks callbacks, OnConnectionFailedListener connectionFailedListener, Handler handler) {
         super(context, callbacks, connectionFailedListener, GmsService.DROID_GUARD.ACTION);
         this.context = context;
         serviceId = GmsService.DROID_GUARD.SERVICE_ID;
 
+        this.handler = handler;
+        factory = new HandleProxyFactory(context);
+    }
+
+    private static Handler newHandler() {
         HandlerThread thread = new HandlerThread("DG");
         thread.start();
-        handler = new Handler(thread.getLooper());
+        return new Handler(thread.getLooper());
+    }
 
-        factory = new HandleProxyFactory(context);
+    /** A failed single-use open will never retry. Do not wait for a missing broker callback to unbind. */
+    public synchronized void abandonConnection() {
+        if (state == ConnectionState.CONNECTING) state = ConnectionState.ERROR;
+        disconnect();
     }
 
     public void setPackageName(String packageName) {
@@ -51,6 +66,14 @@ public class DroidGuardApiClient extends GmsClient<IDroidGuardService> {
     }
 
     public DroidGuardHandle openHandle(String flow, DroidGuardResultsRequest request) {
+        return openHandle(flow, request, DroidGuardResponseFrame.startTrace(flow));
+    }
+
+    /**
+     * Opens a handle for {@code flow}. {@code trace}, started when the caller requested the handle, is null unless the
+     * flow's responses are framed ({@link DroidGuardResponseFrame#startTrace}); it records when initialization ended.
+     */
+    public DroidGuardHandle openHandle(String flow, DroidGuardResultsRequest request, DroidGuardClientTrace trace) {
         IDroidGuardHandle handle = null;
         try {
             handle = getServiceInterface().getHandle();
@@ -65,7 +88,8 @@ public class DroidGuardApiClient extends GmsClient<IDroidGuardService> {
                 handleInitReply(reply);
             }
             openHandles++;
-            return new DroidGuardHandleImpl(this, request, handle);
+            if (trace != null) trace.record(DroidGuardClientTrace.INIT_END);
+            return new DroidGuardHandleImpl(this, request, handle, trace);
         } catch (Exception e) {
             if (handle != null) {
                 try {

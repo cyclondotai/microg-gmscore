@@ -1,4 +1,6 @@
-<?xml version="1.0" encoding="utf-8"?><!--
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Modified by Cyclon in 2026: reCAPTCHA Base service (Play services service 380). -->
+<!--
   ~ SPDX-FileCopyrightText: 2021 microG Project Team
   ~ SPDX-License-Identifier: Apache-2.0
   -->
@@ -36,5 +38,13 @@
                 <data android:pathPrefix="/qr" />
             </intent-filter>
         </activity>
+
+        <service
+            android:name="org.microg.gms.recaptcha.base.RecaptchaBaseService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.gms.recaptchabase.service.START"/>
+            </intent-filter>
+        </service>
     </application>
 </manifest>
