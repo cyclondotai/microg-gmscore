@@ -1,3 +1,4 @@
+// Modified by Cyclon in 2026: register concurrent clients atomically with service connection changes.
 /*
  * Copyright (C) 2013-2017 microG Project Team
  *
@@ -204,33 +205,36 @@ public class MultiConnectionKeeper {
         private final boolean requireMicrog;
         private final Set<ServiceConnection> connectionForwards = Collections.newSetFromMap(new ConcurrentHashMap<>());
         private volatile boolean bound = false;
-        private volatile boolean connected = false;
         private volatile IBinder binder;
-        private volatile ComponentName component;
+        private ComponentName component;
+
+        // A client joining during delivery must either be in this snapshot or see the new binder
+        // in addConnectionForward. Never hold the connection lock while calling a client.
+        private synchronized ServiceConnection[] updateService(ComponentName name, IBinder service) {
+            component = name;
+            // A process disconnect clears the binder. Android keeps the binding until unbindService.
+            binder = service;
+            return connectionForwards.toArray(new ServiceConnection[0]);
+        }
+
         private ServiceConnection serviceConnection = new ServiceConnection() {
             @Override
             public void onServiceConnected(ComponentName componentName, IBinder iBinder) {
                 Log.d(TAG, "Connection(" + actionString + ") : ServiceConnection : " +
                         "onServiceConnected(" + componentName + ")");
-                binder = iBinder;
-                component = componentName;
-                for (ServiceConnection connection : connectionForwards) {
+                for (ServiceConnection connection : updateService(componentName, iBinder)) {
+                    if (!connectionForwards.contains(connection)) continue;
                     connection.onServiceConnected(componentName, iBinder);
                 }
-                connected = true;
             }
 
             @Override
             public void onServiceDisconnected(ComponentName componentName) {
                 Log.d(TAG, "Connection(" + actionString + ") : ServiceConnection : " +
                         "onServiceDisconnected(" + componentName + ")");
-                binder = null;
-                component = componentName;
-                for (ServiceConnection connection : connectionForwards) {
+                for (ServiceConnection connection : updateService(componentName, null)) {
                     connection.onServiceDisconnected(componentName);
                 }
-                connected = false;
-                bound = false;
             }
         };
 
@@ -324,17 +328,23 @@ public class MultiConnectionKeeper {
         }
 
         public void addConnectionForward(ServiceConnection connection) {
-            connectionForwards.add(connection);
-            if (connected) {
-                connection.onServiceConnected(component, binder);
+            final IBinder service;
+            final ComponentName name;
+            synchronized (this) {
+                if (!connectionForwards.add(connection) || binder == null) return;
+                service = binder;
+                name = component;
             }
+            connection.onServiceConnected(name, service);
         }
 
         public void removeConnectionForward(ServiceConnection connection) {
-            connectionForwards.remove(connection);
-            if (connected) {
-                connection.onServiceDisconnected(component);
+            final ComponentName name;
+            synchronized (this) {
+                if (!connectionForwards.remove(connection) || binder == null) return;
+                name = component;
             }
+            connection.onServiceDisconnected(name);
         }
 
         public boolean forwardsConnection(ServiceConnection connection) {
