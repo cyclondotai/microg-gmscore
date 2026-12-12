@@ -28,11 +28,11 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.android.recaptcha.Recaptcha
 import com.google.android.recaptcha.RecaptchaAction
-import com.google.android.recaptcha.RecaptchaClient
 import com.google.android.recaptcha.RecaptchaException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -52,10 +52,15 @@ class MainActivity : ComponentActivity() {
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
                     Text("reCAPTCHA Lab", style = MaterialTheme.typography.headlineMedium)
-                    Text("Android SDK 18.8.0 · LOGIN")
-                    Button(onClick = lab::runAssessment, enabled = !lab.busy) {
-                        Text(if (lab.busy) "Checking…" else "Run assessment")
+                    val api = if (BuildConfig.USE_TASKS) "Tasks" else "Coroutines"
+                    Text("Android SDK ${BuildConfig.RECAPTCHA_VERSION} · $api")
+                    Button(onClick = { lab.runAssessments(listOf(RecaptchaAction.LOGIN)) }, enabled = !lab.busy) {
+                        Text("Run LOGIN")
                     }
+                    Button(onClick = { lab.runAssessments(series) }, enabled = !lab.busy) {
+                        Text("Run series (4 assessments)")
+                    }
+                    Text("Series order · LOGIN, LOGIN, SIGNUP, checkout")
                     Text(lab.status)
                     Text("Check the Base service log separately. The SDK can finish even if a signal is missing.")
                 }
@@ -64,38 +69,58 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private val series = listOf(
+    RecaptchaAction.LOGIN, RecaptchaAction.LOGIN, RecaptchaAction.SIGNUP, RecaptchaAction.custom("checkout"),
+)
+
+private typealias Execute = suspend (RecaptchaAction) -> String
+
 class LabModel(application: Application) : AndroidViewModel(application) {
-    private var client: RecaptchaClient? = null
+    private var client: Execute? = null
     var status by mutableStateOf("Connect the local assessment server before running.")
         private set
     var busy by mutableStateOf(false)
         private set
 
-    fun runAssessment() {
+    private suspend fun openClient(key: String): Execute {
+        if (BuildConfig.USE_TASKS) {
+            val sdk = Recaptcha.fetchTaskClient(getApplication(), key).await()
+            return { action -> sdk.executeTask(action).await() }
+        }
+        val sdk = Recaptcha.fetchClient(getApplication(), key)
+        return { action -> sdk.execute(action).getOrThrow() }
+    }
+
+    fun runAssessments(actions: List<RecaptchaAction>) {
         if (busy) return
         busy = true
         viewModelScope.launch {
             var step = "Lab configuration"
+            val results = StringBuilder()
             try {
                 status = "Connecting to the lab…"
-                val sdk = client ?: run {
+                val execute = client ?: run {
                     val key = request("config").getString("siteKey")
                     step = "SDK client"
                     status = "Opening the SDK client…"
-                    Recaptcha.fetchClient(getApplication(), key).also { client = it }
+                    openClient(key).also { client = it }
                 }
-                step = "SDK execution"
-                status = "Client ready. Running LOGIN…"
-                val token = sdk.execute(RecaptchaAction.LOGIN).getOrThrow()
-                step = "Backend assessment"
-                status = "SDK returned a token. Checking the assessment…"
-                val summary = request("assess", token)
-                status = "SDK execution succeeded.\n" + summary.toString(2)
+                actions.forEachIndexed { index, action ->
+                    val label = "${index + 1}/${actions.size} ${action.action}"
+                    step = "$label SDK execution"
+                    status = "$step…"
+                    val token = execute(action)
+                    step = "$label backend assessment"
+                    status = "$step…"
+                    val summary = request("assess/${action.action}", token)
+                    results.appendLine(label).appendLine(summary.toString(2))
+                }
+                status = "Assessments returned.\n$results"
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 val reason = (error as? RecaptchaException)?.errorCode?.name ?: error.javaClass.simpleName
-                status = "$step failed ($reason)"
+                status = "$step failed ($reason)\n$results"
             } finally {
                 busy = false
             }
@@ -103,7 +128,8 @@ class LabModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun request(path: String, token: String? = null): JSONObject = withContext(Dispatchers.IO) {
-        val connection = URL("http://127.0.0.1:8765/$path").openConnection(Proxy.NO_PROXY) as HttpURLConnection
+        val port = if (BuildConfig.USE_TASKS) 8766 else 8765
+        val connection = URL("http://127.0.0.1:$port/$path").openConnection(Proxy.NO_PROXY) as HttpURLConnection
         try {
             connection.instanceFollowRedirects = false
             connection.connectTimeout = 3_000

@@ -7,30 +7,38 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-PACKAGE = "ai.cyclon.recaptchalab"
-ACTION = "login"
+APPS = {
+    "coroutines": ("ai.cyclon.recaptchalab", 8765),
+    "tasks": ("ai.cyclon.recaptchataskslab", 8766),
+}
+ACTIONS = {
+    "/assess": "login",  # Original 18.8.0 control APK
+    "/assess/login": "login",
+    "/assess/signup": "signup",
+    "/assess/checkout": "checkout",
+}
 
 
-def summarize(response):
+def summarize(response, package, action):
     properties = response["tokenProperties"]
     risk = response.get("riskAnalysis", {})
     return {
         "valid": properties.get("valid"),
         "invalidReason": properties.get("invalidReason"),
-        "packageMatches": properties.get("androidPackageName") == PACKAGE,
-        "actionMatches": properties.get("action") == ACTION,
+        "packageMatches": properties.get("androidPackageName") == package,
+        "actionMatches": properties.get("action") == action,
         "clientSignalsFailed": properties.get("clientSignalsFailed"),
         "score": risk.get("score"),
         "reasons": risk.get("reasons", []),
     }
 
 
-def assess(project, site_key, token):
+def assess(project, site_key, token, package, action):
     access = subprocess.check_output(
         ["gcloud", "auth", "print-access-token", "--project", project],
         text=True, timeout=10,
     ).strip()
-    event = {"token": token, "siteKey": site_key, "expectedAction": ACTION}
+    event = {"token": token, "siteKey": site_key, "expectedAction": action}
     request = Request(
         f"https://recaptchaenterprise.googleapis.com/v1/projects/{project}/assessments",
         data=json.dumps({"event": event}).encode(),
@@ -38,7 +46,7 @@ def assess(project, site_key, token):
                  "X-Goog-User-Project": project},
     )
     with urlopen(request, timeout=15) as result:
-        return summarize(json.load(result))
+        return summarize(json.load(result), package, action)
 
 
 class LabHandler(BaseHTTPRequestHandler):
@@ -65,7 +73,8 @@ class LabHandler(BaseHTTPRequestHandler):
             self.reply({}, 404)
 
     def do_POST(self):
-        if self.path != "/assess":
+        action = ACTIONS.get(self.path)
+        if action is None:
             return self.reply({}, 404)
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -77,20 +86,22 @@ class LabHandler(BaseHTTPRequestHandler):
         except (KeyError, ValueError, TypeError):
             return self.reply({}, 400)
         try:
-            summary = assess(self.server.project, self.server.site_key, token)
+            summary = assess(self.server.project, self.server.site_key, token, self.server.package, action)
         except HTTPError as exc:
             print(f"Assessment HTTP {exc.code}", flush=True)
             return self.reply({}, 502)
         except (OSError, ValueError, KeyError, subprocess.SubprocessError):
             print("Assessment unavailable. Check gcloud, the project and network.", flush=True)
             return self.reply({}, 502)
-        print(json.dumps(summary), flush=True)
+        print(json.dumps({"package": self.server.package, "expectedAction": action, **summary}), flush=True)
         self.reply(summary)
 
 
 if __name__ == "__main__":
-    with HTTPServer(("127.0.0.1", 8765), LabHandler) as server:
+    package, port = APPS[os.environ.get("LAB_CLIENT", "coroutines")]
+    with HTTPServer(("127.0.0.1", port), LabHandler) as server:
+        server.package = package
         server.project = os.environ["LAB_PROJECT"]
         server.site_key = os.environ["LAB_SITE_KEY"]
-        print("Lab listening on 127.0.0.1 port 8765", flush=True)
+        print(f"{package} listening on 127.0.0.1 port {port}", flush=True)
         server.serve_forever()
