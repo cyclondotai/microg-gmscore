@@ -76,7 +76,7 @@ def execResult(... args) {
 
 def ignoreGit = providers.environmentVariable('GRADLE_MICROG_VERSION_WITHOUT_GIT').getOrElse('0') == '1'
 apply from: rootProject.file('cyclon/version.gradle')
-def vendingVersion = "40.2.26"
+def vendingVersion = "52.2.25"
 def vendingVersionCode = Integer.parseInt(vendingVersion.replaceAll('\\.', ''))
 def cyclonRelease = cyclonVersion(vendingVersionCode)
 def gmsVersion = cyclonRelease.gmsVersion

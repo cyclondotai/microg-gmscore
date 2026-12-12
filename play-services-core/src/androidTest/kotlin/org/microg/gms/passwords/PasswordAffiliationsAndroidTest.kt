@@ -12,6 +12,9 @@ import org.junit.runner.RunWith
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /** Synthetic cached-evidence boundary checks only; no claim of live DAL or Google server acceptance. */
 @RunWith(AndroidJUnit4::class)
@@ -85,6 +88,54 @@ class PasswordAffiliationsAndroidTest {
             assertFalse(matcher.canFill(PasswordData.blockedSite(site.id, 1234), app.id + "/"))
             assertFalse(matcher.canFill(PasswordData.create(site.id + "/", site.id + "/", "fixture", "", 1234), app.id + "/"))
             assertFalse(matcher.canFill(PasswordData.create(site.id + "/", "https://other.invalid/", "fixture", "value", 1234), app.id + "/"))
+        } finally { vault.store.clear() }
+    }
+
+    @Test fun lockFreeReadCompletesWhileWriterHoldsVaultLockAndMatchingLeavesVaultUnmodified() {
+        assumeTrue(Build.VERSION.SDK_INT >= 28)
+        val identity = "password-affiliation-lockfree/" + UUID.randomUUID()
+        val vault = DevicePasswordVault(context, identity)
+        val app = fixtureApp()
+        try {
+            vault.initializeEmptyVault()
+            vault.store.registerAccount()
+            val seedSite = "https://seed.example.invalid/"
+            vault.upsert(Proto.field(1, PasswordData.create(seedSite, seedSite, "u", "p", 1234).encode()))
+
+            // 1. Lock-free read() and registerAccount() must not block behind a writer holding store.locked.
+            val lockHeld = CountDownLatch(1)
+            val releaseLock = CountDownLatch(1)
+            val writerError = AtomicReference<Throwable?>()
+            val writer = Thread {
+                try {
+                    vault.store.locked {
+                        lockHeld.countDown()
+                        assertTrue(releaseLock.await(5, TimeUnit.SECONDS))
+                    }
+                } catch (t: Throwable) { writerError.set(t) }
+            }
+            writer.start()
+            try {
+                assertTrue(lockHeld.await(5, TimeUnit.SECONDS))
+                vault.store.registerAccount()
+                val snapshot = vault.readLookupSnapshot()
+                assertEquals(1, snapshot.entries.size)
+            } finally {
+                releaseLock.countDown()
+                writer.join(5_000)
+            }
+            assertNull(writerError.get())
+
+            // 2. Matching 500 unrelated HTTPS logins against fixtureApp (no asset_statements) must perform 0 vault writes.
+            val dbBefore = java.io.File(context.noBackupFilesDir, "password-vaults.db").readBytes()
+            val lookup = vault.readLookupSnapshot()
+            val matcher = PasswordAffiliationMatcher(context, vault, lookup.snapshot)
+            for (i in 1..500) {
+                val entry = PasswordData.create("https://site-$i.invalid/", "https://site-$i.invalid/login", "u$i", "p$i", 1234)
+                assertFalse(matcher.canFill(entry, app.id + "/"))
+            }
+            val dbAfter = java.io.File(context.noBackupFilesDir, "password-vaults.db").readBytes()
+            assertArrayEquals("Unrelated app matching must not rewrite the vault database", dbBefore, dbAfter)
         } finally { vault.store.clear() }
     }
 }

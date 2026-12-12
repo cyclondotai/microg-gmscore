@@ -45,8 +45,8 @@ both codes for each subsequent delivery, and update the tag/allocation when
 rebasing to a new upstream release. The product activation gate also requires
 both codes to exceed the versions in the existing signed APK lock.
 
-The CYC-1693 eSIM-transfer delivery reserves GmsCore `254132112` and Companion/FakeStore
-`84022712`. The immutable published pairs up to `254132111` / `84022711` cannot be reused;
+The CYC-2136 Sign-ins default (Always allow) delivery reserves GmsCore `254132113` and Companion/FakeStore
+`84022713`. The immutable published pairs up to `254132112` / `84022712` cannot be reused;
 both allocations also exceed the owner-reported installed `254132096` / `84022699` baseline.
 The first FakeStore allocation block is exhausted, so `version.gradle` permits
 the next 100 delivery codes while retaining upstream vending compatibility
@@ -61,5 +61,6 @@ normal delivery acceptance before it changes an installed Cyclon image.
 The [extension acceptance guide](extensions-acceptance.md) covers app troubleshooting,
 location API callbacks, geofencing and native Calendar sync, including the
 repeatable emulator fixture runner and the signed-device acceptance still required.
-The [two-way Calendar guide](calendar-two-way.md) documents event uploads, consent,
-conflict resolution and the system Transfer Phone companion contract.
+The [two-way Calendar guide](calendar-two-way.md) documents the download-only default,
+the hand-over to the Google Calendar app's own sync adapter (and its kill switch), event
+uploads, consent, conflict resolution and the system Transfer Phone companion contract.

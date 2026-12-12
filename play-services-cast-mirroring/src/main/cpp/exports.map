@@ -1,0 +1,4 @@
+{
+  global: Java_org_microg_gms_cast_mirroring_OpenScreen_*;
+  local: *;
+};

@@ -34,7 +34,6 @@ class PasswordAgentFillActivity : PasswordOwnerActivity() {
     private var failed by mutableStateOf(false)
     private var request: PasswordAgentFillRequest? = null
     private val ownerReady = AtomicBoolean(false)
-    private val deviceAuthenticated = AtomicBoolean(false)
     private val resumed = AtomicBoolean(false)
     private val focused = AtomicBoolean(false)
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -66,24 +65,43 @@ class PasswordAgentFillActivity : PasswordOwnerActivity() {
     }
     override fun onOwnerAuthenticated() {
         ownerReady.set(true)
-        deviceAuthenticated.set(hasSecureScreenLock)
         val selected = request ?: return
         lifecycleScope.launch {
             try {
                 val available = withContext(Dispatchers.IO) {
                     if (!selected.valid(this@PasswordAgentFillActivity)) throw SecurityException()
                     val accounts: List<Account?> = listOf(null) + DeviceAccount.visible(this@PasswordAgentFillActivity, AccountManager.get(this@PasswordAgentFillActivity).getAccountsByType("com.google")).take(20)
+                    val budget = NetworkBudget(elapsedRealtime = android.os.SystemClock::elapsedRealtime)
+                    val links = PasswordAssetLinks(applicationContext)
                     accounts.flatMap { account -> runCatching {
                         val stableId = stableUserId(account)
                         val vault = vault(account)
-                        val matcher = PasswordAffiliationMatcher(this@PasswordAgentFillActivity, vault)
-                        if (!vault.enabled) emptyList() else vault.list().filter { matcher.canFill(it.data, selected.realm) }
-                            .take(100).mapNotNull { entry -> withEntry(vault, entry.id) { current ->
-                                if (current.realm != entry.data.realm || current.username != entry.data.username) return@withEntry null
-                                val state = AgentSignInAccess(this@PasswordAgentFillActivity).get(AgentSignInAccess.vaultKey(stableId), entry.id)
-                                if (state.level == AgentSignInAccess.Level.NEVER || state.requireDeviceAuthentication && !deviceAuthenticated.get()) null
-                                else Choice(account, NativePasswordSelection(account?.name, stableId, entry.id), current.username, state.incarnation)
-                            } }
+                        if (!vault.enabled) emptyList() else {
+                            val access = AgentSignInAccess(this@PasswordAgentFillActivity)
+                            val vaultKey = AgentSignInAccess.vaultKey(stableId)
+                            var matched: List<Choice> = emptyList()
+                            for (attempt in 0..1) {
+                                val lookup = vault.readLookupSnapshot()
+                                val matcher = PasswordAffiliationMatcher(this@PasswordAgentFillActivity, vault, lookup.snapshot, budget, links)
+                                val currentChoices = arrayListOf<Choice>()
+                                var stale = false
+                                for ((tag, data) in lookup.entries) {
+                                    if (currentChoices.size >= 100) break
+                                    if (data.blocked || data.password.isEmpty() || !matcher.canFill(data, selected.realm)) continue
+                                    val state = access.getIfCurrent(vaultKey, tag) { vault.ciphertextMatches(lookup.ciphertextDigest) }
+                                    if (state == null) {
+                                        stale = true
+                                        break
+                                    }
+                                    currentChoices.add(Choice(account, NativePasswordSelection(account?.name, stableId, tag), data.username, state.incarnation))
+                                }
+                                if (!stale) {
+                                    matched = currentChoices
+                                    break
+                                }
+                            }
+                            matched
+                        }
                     }.getOrDefault(emptyList()) }.take(200)
                 }
                 requireOwner()
@@ -110,8 +128,7 @@ class PasswordAgentFillActivity : PasswordOwnerActivity() {
                     withEntry(vault, choice.selection.entryId) { current ->
                         if (current.realm != entry.data.realm || current.username != choice.username || current.blocked) throw SecurityException()
                         AgentSignInAccess(this@PasswordAgentFillActivity).redeem(AgentSignInAccess.vaultKey(stableId),
-                            choice.selection.entryId, choice.incarnation, once = true,
-                            deviceAuthenticated = deviceAuthenticated.get() && hasSecureScreenLock) {
+                            choice.selection.entryId, choice.incarnation) {
                             if (!ownerReady.get() || !resumed.get() || !focused.get()) throw SecurityException()
                             requireOwner()
                             if (!choice.selection.matches(choice.account?.name, stableUserId(choice.account))) throw SecurityException()
@@ -142,7 +159,7 @@ class PasswordAgentFillActivity : PasswordOwnerActivity() {
     }
     private fun cancel() { request?.let { PasswordAgentFillRequests.cancel(it.handle) }; request = null; finish() }
     override fun onOwnerAuthenticationFailed() = cancel()
-    override fun onOwnerLocked() { ownerReady.set(false); deviceAuthenticated.set(false); choices = emptyList() }
+    override fun onOwnerLocked() { ownerReady.set(false); choices = emptyList() }
     override fun onDestroy() {
         request?.let { PasswordAgentFillRequests.cancel(it.handle) }
         request = null

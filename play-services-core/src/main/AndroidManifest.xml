@@ -20,6 +20,8 @@
 
     <queries>
         <provider android:authorities="ai.cyclon.migration.restore" />
+        <!-- Cyclon: factory baseline; the seal checks who holds Core's authority before sending. -->
+        <package android:name="ai.cyclon.core" />
     </queries>
 
     <permission
@@ -113,8 +115,7 @@
         android:name="com.google.android.gms.permission.CAR_SPEED"
         android:label="@string/perm_car_speed_label"
         android:description="@string/perm_car_speed_description"
-        android:permissionGroup="android.permission-group.LOCATION"
-        android:protectionLevel="dangerous" />
+        android:protectionLevel="normal" />
 
     <permission-group
         android:name="com.google.android.gms.permission.CAR_INFORMATION"
@@ -148,6 +149,17 @@
         android:protectionLevel="signature"/>
     <uses-permission android:name="com.google.android.gms.auth.permission.GOOGLE_ACCOUNT_CHANGE" />
 
+    <permission
+        android:name="com.google.android.gms.permission.PHENOTYPE_UPDATE_BROADCAST"
+        android:protectionLevel="signature" />
+    <uses-permission android:name="com.google.android.gms.permission.PHENOTYPE_UPDATE_BROADCAST" />
+
+    <!-- Apps register their TrustedTime receiver with this permission as the sender's; only microG holds it. -->
+    <permission
+        android:name="com.google.android.gms.time.permission.SEND_TRUSTED_TIME_SIGNAL"
+        android:protectionLevel="signature"/>
+    <uses-permission android:name="com.google.android.gms.time.permission.SEND_TRUSTED_TIME_SIGNAL" />
+
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Explicit owner opt-in Wi-Fi sync requires the matching privileged image allowlist. -->
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
@@ -162,6 +174,11 @@
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <!-- Constellation phone number verification (CYC-4248): the SIM's own numbers, and the MO / MT SMS challenges.
+         MT challenges also arrive without RECEIVE_SMS through an app-specific SMS token; MO needs SEND_SMS. -->
+    <uses-permission android:name="android.permission.READ_PHONE_NUMBERS" />
+    <uses-permission android:name="android.permission.SEND_SMS" />
+    <uses-permission android:name="android.permission.RECEIVE_SMS" />
 
     <uses-permission android:name="android.permission.AUTHENTICATE_ACCOUNTS" />
     <uses-permission android:name="android.permission.GET_ACCOUNTS" />
@@ -214,6 +231,9 @@
     <uses-feature
         android:name="android.hardware.camera"
         android:required="false" />
+    <uses-feature
+        android:name="android.hardware.telephony"
+        android:required="false" />
 
     <uses-sdk tools:overrideLibrary="coil.svg, coil.compose.singleton, coil.compose.base,
         androidx.compose.material.icons,com.google.accompanist.drawablepainter,androidx.compose.ui.util,
@@ -254,6 +274,11 @@
         android:multiArch="true"
         android:networkSecurityConfig="@xml/network_security_config"
         android:theme="@style/Theme.App">
+        <!-- CYC-3939 / CYC-3941: advertises non-rewriting incremental contact import support so Cyclon Core only routes
+             new contacts into com.google once this microG build is installed on the phone. -->
+        <meta-data
+            android:name="org.microg.gms.people.contacts_sync.incremental_imports"
+            android:value="true" />
         <activity android:name="org.microg.gms.migration.android.AndroidD2dBootstrapActivity"
             android:exported="true" android:permission="android.permission.NETWORK_SETUP_WIZARD"
             android:excludeFromRecents="true" />
@@ -415,6 +440,96 @@
             android:name="org.microg.gms.gcm.McsService"
             android:process=":persistent" />
 
+        <!-- Cloud Messaging service 457: Firebase Messaging registers by Firebase installation here (Play services 26.12+). -->
+        <service
+            android:name="org.microg.gms.gcm.CloudMessagingService"
+            android:exported="true"
+            android:process=":persistent">
+            <intent-filter>
+                <action android:name="com.google.android.gms.cloudmessaging.service.START" />
+            </intent-filter>
+        </service>
+
+        <!-- Service Entitlement service 359: GSMA TS.43 temporary tokens (EAP-AKA) for Google Messages' RCS provisioning.
+             SIM authentication needs READ_PRIVILEGED_PHONE_STATE from the image's privapp allowlist (CYC-3310). -->
+        <service
+            android:name="org.microg.gms.serviceentitlement.ServiceEntitlementService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.gms.serviceentitlement.service.ServiceEntitlementChimeraService.START" />
+            </intent-filter>
+        </service>
+
+        <!-- Constellation service 155: Play services' own Instance ID tokens (Google Messages needs one before RCS
+             provisioning, CYC-3310), SIM verification capabilities and reads of verified phone numbers. -->
+        <service
+            android:name="org.microg.gms.constellation.ConstellationService"
+            android:exported="true"
+            android:process=":persistent">
+            <intent-filter>
+                <action android:name="com.google.android.gms.constellation.service.START" />
+            </intent-filter>
+        </service>
+
+        <!-- Asterism service 199: consents of apps that use verified phone numbers (Google Messages). -->
+        <service
+            android:name="org.microg.gms.constellation.AsterismService"
+            android:exported="true"
+            android:process=":persistent">
+            <intent-filter>
+                <action android:name="com.google.android.gms.asterism.service.START" />
+            </intent-filter>
+        </service>
+
+        <!-- TrustedTime service 326: an SNTP time signal anchored to elapsed realtime (Google Messages' MLS keys). -->
+        <service
+            android:name="org.microg.gms.time.TrustedTimeService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.gms.time.trustedtime.service.START" />
+            </intent-filter>
+        </service>
+
+        <!-- ContactKeys service 382: end-to-end encryption keys and their verification states (Key Verifier). -->
+        <service
+            android:name="org.microg.gms.contactkeys.ContactKeyService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.gms.contactkeys.service.ContactKeyApiService.START" />
+            </intent-filter>
+        </service>
+
+        <!-- Key verification screens of service 382, opened only through the PendingIntents it hands out. Main process,
+             like the service, so apps' key listeners hear about verifications; a task of their own (the intents clear
+             their task), so microG's other screens stay. -->
+        <activity
+            android:name="org.microg.gms.contactkeys.ShowQrCodeActivity"
+            android:exported="false"
+            android:taskAffinity="org.microg.gms.contactkeys"
+            android:theme="@style/Theme.Cyclon" />
+        <activity
+            android:name="org.microg.gms.contactkeys.ScanQrCodeActivity"
+            android:exported="false"
+            android:taskAffinity="org.microg.gms.contactkeys"
+            android:theme="@style/Theme.Cyclon" />
+        <activity
+            android:name="org.microg.gms.contactkeys.KeyVerifierOnboardingActivity"
+            android:exported="false"
+            android:taskAffinity="org.microg.gms.contactkeys"
+            android:theme="@style/Theme.Cyclon" />
+
+        <!-- Instance ID messages for Play services' own registration (google.com/iid CMD=RST/RST_FULL/SYNC,
+             gcm.googleapis.com/refresh): reset or drop the tokens Constellation hands to Google Messages. McsService
+             delivers them to this package's c2dm receivers; same process as ConstellationService. -->
+        <receiver
+            android:name="org.microg.gms.constellation.ConstellationIidEventReceiver"
+            android:exported="false"
+            android:process=":persistent">
+            <intent-filter>
+                <action android:name="com.google.android.c2dm.intent.RECEIVE" />
+            </intent-filter>
+        </receiver>
+
         <!-- Cyclon: read-only push state for holders of READ_PUSH_STATE; call() enforces it, in McsService's process. -->
         <provider
             android:name="org.microg.gms.cyclon.PushStateProvider"
@@ -478,7 +593,8 @@
         </receiver>
 
         <receiver
-            android:name="org.microg.gms.common.PersistentTrustedReceiver">
+            android:name="org.microg.gms.common.PersistentTrustedReceiver"
+            android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.PACKAGE_DATA_CLEARED" />
                 <action android:name="android.intent.action.PACKAGE_FULLY_REMOVED" />
@@ -536,6 +652,18 @@
         <activity-alias android:name="org.microg.gms.calendar.CalendarSyncSettings"
             android:targetActivity="org.microg.gms.calendar.CalendarSyncActivity"
             android:exported="true" android:permission="android.permission.NETWORK_SETUP_WIZARD" />
+        <receiver android:name="org.microg.gms.calendar.CalendarSyncAccountsReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="android.accounts.LOGIN_ACCOUNTS_CHANGED" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.PACKAGE_FULLY_REMOVED" />
+                <action android:name="android.intent.action.PACKAGE_DATA_CLEARED" />
+                <data android:scheme="package" />
+            </intent-filter>
+        </receiver>
         <service android:name="org.microg.gms.calendar.CalendarSyncService" android:exported="false">
             <intent-filter><action android:name="android.content.SyncAdapter" /></intent-filter>
             <meta-data android:name="android.content.SyncAdapter" android:resource="@xml/calendar_syncadapter" />
@@ -662,6 +790,13 @@
             android:process=":ui"
             android:permission="ai.cyclon.microg.permission.ENROLLMENT_CHALLENGE" />
 
+        <!-- Cyclon: Core restores the sealed baseline after a factory reset (CYC-2935); the caller is checked in call(). -->
+        <provider
+            android:name="org.microg.gms.cyclon.FactoryBaselineProvider"
+            android:authorities="com.google.android.gms.cyclon.factory_baseline"
+            android:exported="true"
+            android:permission="ai.cyclon.microg.permission.ENROLLMENT_CHALLENGE" />
+
         <activity
             android:name="org.microg.gms.auth.login.LoginActivity"
             android:configChanges="keyboardHidden|keyboard|orientation|screenSize"
@@ -675,6 +810,14 @@
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
+
+        <!-- Standard launch mode so internal startActivityForResult callers (e.g. Folsom recovery) receive RESULT_OK. -->
+        <activity
+            android:name="org.microg.gms.auth.login.LoginActivity$ResultLoginActivity"
+            android:configChanges="keyboardHidden|keyboard|orientation|screenSize"
+            android:exported="false"
+            android:process=":ui"
+            android:theme="@style/Theme.Cyclon" />
 
         <activity
             android:name="org.microg.gms.auth.AskPermissionActivity"
@@ -744,9 +887,15 @@
         <provider android:name="org.microg.gms.passwords.PasswordAgentFillProvider"
             android:authorities="com.google.android.gms.cyclon.password_fill"
             android:exported="true" />
+        <!-- Cyclon (CYC-2850): Core-only Google weblogin MergeSession bridge for fallback browser cookies. -->
+        <provider android:name="org.microg.gms.cyclon.WebLoginProvider"
+            android:authorities="com.google.android.gms.cyclon.weblogin"
+            android:exported="true" />
+        <!-- Cyclon (CYC-3474): Core-only bridge for unsupported GMS services and missing API features. -->
+        <provider android:name="org.microg.gms.cyclon.UnsupportedApiProvider"
+            android:authorities="com.google.android.gms.cyclon.unsupported_api"
+            android:exported="true" />
         <activity android:name="org.microg.gms.passwords.PasswordAgentFillActivity"
-            android:exported="false" android:excludeFromRecents="true" />
-        <activity android:name="org.microg.gms.passwords.PasswordAgentAuthenticationActivity"
             android:exported="false" android:excludeFromRecents="true" />
         <activity android:name="org.microg.gms.passwords.PasswordSharingActivity"
             android:exported="false" android:process=":ui" />
@@ -781,6 +930,12 @@
             </intent-filter>
         </service>
 
+        <service android:name="org.microg.gms.inappreach.InAppReachService">
+            <intent-filter>
+                <action android:name="com.google.android.gms.inappreach.service.START" />
+            </intent-filter>
+        </service>
+
         <service android:name="org.microg.gms.auth.appcert.AppCertService">
             <intent-filter>
                 <action android:name="com.google.android.gms.auth.be.appcert.AppCertService" />
@@ -799,12 +954,13 @@
         </receiver>
 
         <service android:name="org.microg.gms.passwords.PasswordAutofillService" android:exported="true"
-            android:label="@string/passwords_title" android:permission="android.permission.BIND_AUTOFILL_SERVICE" tools:targetApi="28">
+            android:label="@string/passwords_title" android:icon="@mipmap/ic_cyclon_services"
+            android:permission="android.permission.BIND_AUTOFILL_SERVICE" tools:targetApi="28">
             <intent-filter><action android:name="android.service.autofill.AutofillService" /></intent-filter>
             <meta-data android:name="android.autofill" android:resource="@xml/password_autofill_service" />
         </service>
         <activity android:name="org.microg.gms.passwords.PasswordAutofillActivity" android:exported="false"
-            android:process=":ui" android:excludeFromRecents="true" android:theme="@style/Theme.Cyclon" tools:targetApi="28" />
+            android:process=":ui" android:excludeFromRecents="true" android:theme="@style/Theme.Cyclon.AutofillOverlay" tools:targetApi="28" />
 
         <receiver android:name="org.microg.gms.passwords.PasswordAccountRemovedReceiver" android:exported="false">
             <intent-filter>
@@ -874,7 +1030,9 @@
             </intent-filter>
         </service>
 
+        <!-- Recovery survives rotation and resizing; the WebView fragment is retained for anything else. -->
         <activity android:name="org.microg.gms.auth.folsom.ui.GenericActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density"
             android:exported="false"
             android:process=":ui"/>
 
@@ -1056,6 +1214,10 @@
 
         <service
             android:name="org.microg.gms.games.GamesConfigurationService"
+            android:exported="false" />
+
+        <service
+            android:name="org.microg.gms.ui.AccountLocationSettingsService"
             android:exported="false" />
 
         <!-- Chimera -->
@@ -1277,6 +1439,15 @@
                 <action android:name="com.google.android.gms.phenotype.service.START" />
             </intent-filter>
         </service>
+
+        <receiver
+            android:name="org.microg.gms.phenotype.PhenotypeUpdateReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
 
         <!-- Help -->
 
@@ -1596,6 +1767,20 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name="org.microg.mlkit.vision.documentscanner.DocumentScanningActivity"
+            android:exported="true"
+            android:process=":ui"
+            android:excludeFromRecents="true"
+            android:configChanges="keyboardHidden|keyboard|orientation|screenSize|smallestScreenSize|screenLayout|uiMode"
+            android:theme="@style/Theme.App">
+            <intent-filter>
+                <action android:name="com.google.android.gms.mlkit.ACTION_SCAN_DOCUMENT" />
+
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
         <service
             android:name="com.google.android.gms.maps.auth.ApiTokenService"
             android:exported="true"/>
@@ -1694,7 +1879,6 @@
                 <action android:name="com.google.android.gms.ads.service.HTTP" />
                 <action android:name="com.google.android.gms.appstate.service.START" />
                 <action android:name="com.google.android.gms.appusage.service.START" />
-                <action android:name="com.google.android.gms.asterism.service.START" />
                 <action android:name="com.google.android.gms.audiomodem.service.AudioModemService.START" />
                 <action android:name="com.google.android.gms.auth.account.authapi.START" />
                 <action android:name="com.google.android.gms.auth.account.authenticator.auto.service.START" />
@@ -1714,13 +1898,10 @@
                 <action android:name="com.google.android.gms.backup.GMS_MODULE_RESTORE" />
                 <action android:name="com.google.android.gms.beacon.internal.IBleService.START" />
                 <action android:name="com.google.android.gms.carrierauth.service.START" />
-                <action android:name="com.google.android.gms.cast.firstparty.START" />
-                <action android:name="com.google.android.gms.cast_mirroring.service.START" />
                 <action android:name="com.google.android.gms.cast.remote_display.service.START" />
                 <action android:name="com.google.android.gms.chromesync.service.START" />
                 <action android:name="com.google.android.gms.common.download.START" />
                 <action android:name="com.google.android.gms.config.START" />
-                <action android:name="com.google.android.gms.constellation.service.START" />
                 <action android:name="com.google.android.gms.deviceconnection.service.START" />
                 <action android:name="com.google.android.gms.enterprise.loader.service.START" />
                 <action android:name="com.google.android.gms.facs.internal.service.START" />
@@ -1743,7 +1924,6 @@
                 <action android:name="com.google.android.gms.googlehelp.service.GoogleHelpService.START" />
                 <action android:name="com.google.android.gms.herrevad.services.LightweightNetworkQualityAndroidService.START" />
                 <action android:name="com.google.android.gms.identity.service.BIND" />
-                <action android:name="com.google.android.gms.inappreach.service.START"/>
                 <action android:name="com.google.android.gms.instantapps.START" />
                 <action android:name="com.google.android.gms.kids.service.START" />
                 <action android:name="com.google.android.gms.learning.internal.dynamitesupport.START" />
@@ -1817,16 +1997,55 @@
                 <action android:name="com.google.android.mdd.service.START" />
                 <action android:name="com.google.android.mdh.service.START" />
                 <action android:name="com.google.android.mdh.service.listener.START" />
-                <action android:name="com.google.android.mobstore.service.START" />
 
                 <action
                     android:name="com.google.android.gms.wearable.BIND_LISTENER"
                     tools:ignore="WearableBindListener" />
             </intent-filter>
         </service>
+        <!-- CYC-4584: OneGoogle profile sync (MDI_SYNC + MOBSTORE_FILE). -->
+        <service
+            android:name="org.microg.gms.mdisync.MdiSyncService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.gms.mdisync.service.START" />
+            </intent-filter>
+        </service>
+        <service
+            android:name="org.microg.gms.mobstore.MobStoreFileService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.mobstore.service.START" />
+            </intent-filter>
+        </service>
+        <receiver
+            android:name="org.microg.gms.mdisync.MdiProfileAccountsReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.accounts.LOGIN_ACCOUNTS_CHANGED" />
+            </intent-filter>
+        </receiver>
+        <receiver
+            android:name="org.microg.gms.mdisync.MdiProfileInternalSyncReceiver"
+            android:exported="false" />
+        <receiver
+            android:name="org.microg.gms.mdisync.MdiProfilePushReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.android.c2dm.intent.RECEIVE" />
+            </intent-filter>
+        </receiver>
         <service android:name="org.microg.gms.migration.TargetQuickStartService" android:exported="false" />
         <service android:name="org.microg.gms.migration.nearby.NearbyDctService" android:exported="true">
             <intent-filter><action android:name="com.google.android.gms.nearby.connection.service.START" /></intent-filter>
+        </service>
+        <!-- CYC-3947: Nearby UWB availability and unavailable-hardware service. -->
+        <service
+            android:name="org.microg.gms.nearby.uwb.NearbyUwbService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.gms.nearby.uwb.service.START" />
+            </intent-filter>
         </service>
         <!-- CYC-700: optional Android Switch setup queries, authenticated in the broker. -->
         <service android:name="org.microg.gms.migration.SwitchSupportService" android:exported="true">

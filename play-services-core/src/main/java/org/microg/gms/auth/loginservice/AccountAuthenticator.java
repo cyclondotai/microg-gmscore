@@ -11,17 +11,13 @@ import android.accounts.Account;
 import android.accounts.AccountAuthenticatorResponse;
 import android.accounts.AccountManager;
 import android.accounts.NetworkErrorException;
-import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
-import android.net.Uri;
 import android.os.Bundle;
 import android.util.Base64;
 import android.util.Log;
-
-import androidx.core.app.PendingIntentCompat;
 
 import com.google.android.gms.common.internal.CertData;
 import org.microg.gms.accountaction.ErrorResolverKt;
@@ -38,10 +34,10 @@ import org.microg.gms.utils.PackageManagerUtilsKt;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
-import java.util.UUID;
 
 import static android.accounts.AccountManager.*;
 import static android.os.Build.VERSION.SDK_INT;
+import static org.microg.gms.auth.AskPermissionActivity.EXTRA_FROM_ACCOUNT_MANAGER;
 
 public class AccountAuthenticator extends AbstractAccountAuthenticator {
     private static final String TAG = "GmsAuthenticator";
@@ -102,7 +98,6 @@ public class AccountAuthenticator extends AbstractAccountAuthenticator {
         if (requestingPackage.equals(context.getPackageName())) return true;
         // The image's own app store, as the Play Store needs no approval on a Pixel.
         if (isImageStore(context, requestingPackage, overridePackage)) return true;
-//        if (requestingPackage.equals("org.microg.example.authwithoverride")) return true;
         String requestingDigestString = PackageManagerUtilsKt.toHexString(PackageManagerUtilsKt.digest(PackageManagerUtilsKt.getCertificates(context.getPackageManager(), requestingPackage).get(0), "SHA-256"), "");
         String overrideCertificateDigestString = PackageManagerUtilsKt.toHexString(PackageManagerUtilsKt.digest(overrideCertificate, "SHA-256"), "");
         String overrideUserDataKey = "override." + requestingPackage + ":" + requestingDigestString + ":" + overridePackage + ":" + overrideCertificateDigestString;
@@ -139,11 +134,34 @@ public class AccountAuthenticator extends AbstractAccountAuthenticator {
      */
     static boolean isImageStore(Context context, String requestingPackage, String overridePackage) {
         if (!IMAGE_STORES.contains(requestingPackage) || !"com.android.vending".equals(overridePackage)) return false;
+        return isSystemImageStore(context, requestingPackage);
+    }
+
+    private static boolean isSystemImageStore(Context context, String packageName) {
         try {
-            ApplicationInfo info = context.getPackageManager().getApplicationInfo(requestingPackage, 0);
+            ApplicationInfo info = context.getPackageManager().getApplicationInfo(packageName, 0);
             return (info.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
         } catch (PackageManager.NameNotFoundException e) {
             return false;
+        }
+    }
+
+    /**
+     * CYC-3889: Grants the image's preinstalled app store(s) visibility to an owner's Google account so Aurora can
+     * enumerate and fetch Play tokens for accounts Switch passes by name, even when default account visibility is off.
+     * Cyclon's hidden device account is never exposed.
+     */
+    public static void grantImageStoreAccountVisibility(Context context, AccountManager accountManager, Account account) {
+        if (SDK_INT < 26 || account == null || !DeviceAccount.INSTANCE.mayShow(context, account)) return;
+        for (String storePackage : IMAGE_STORES) {
+            if (!isSystemImageStore(context, storePackage)) continue;
+            try {
+                if (accountManager.getAccountVisibility(account, storePackage) != VISIBILITY_VISIBLE) {
+                    accountManager.setAccountVisibility(account, storePackage, VISIBILITY_VISIBLE);
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to grant account visibility to " + storePackage, e);
+            }
         }
     }
 
@@ -190,9 +208,12 @@ public class AccountAuthenticator extends AbstractAccountAuthenticator {
                 i.putExtra(KEY_ANDROID_PACKAGE_NAME, app);
                 i.putExtra(KEY_ACCOUNT_TYPE, account.type);
                 i.putExtra(KEY_ACCOUNT_NAME, account.name);
+                i.putExtra(KEY_AUTHTOKEN, authTokenType);
+                i.putExtra(KEY_CALLER_UID, options.getInt(KEY_CALLER_UID));
+                i.putExtra(KEY_CALLER_PID, options.getInt(KEY_CALLER_PID));
                 i.putExtra(KEY_OVERRIDE_PACKAGE, overridePackage);
                 i.putExtra(KEY_OVERRIDE_CERTIFICATE, overrideCert.getBytes());
-                result.putParcelable(KEY_INTENT, redirectToUnexportedActivity(i));
+                result.putParcelable(KEY_INTENT, UnpackingRedirectActivity.exposeUniqueIntent(context, i));
                 return result;
             }
         } else {
@@ -201,6 +222,7 @@ public class AccountAuthenticator extends AbstractAccountAuthenticator {
         authManager.setAccountType(account.type);
         try {
             AuthResponse res = requestAuthForAccountManager(authManager, account, true);
+            backfillServices(AccountManager.get(context), account, res.services);
             if (contactsRequest) Log.i("GmsContactSync", "stage=authorization token_present=" + (res.auth != null));
             if (res.auth != null) {
                 Bundle result = new Bundle();
@@ -211,19 +233,22 @@ public class AccountAuthenticator extends AbstractAccountAuthenticator {
             } else {
                 Bundle result = new Bundle();
                 Intent i = new Intent(context, AskPermissionActivity.class);
-                i.putExtras(options);
                 i.putExtra(KEY_ACCOUNT_AUTHENTICATOR_RESPONSE, response);
                 i.putExtra(KEY_ANDROID_PACKAGE_NAME, app);
                 i.putExtra(KEY_ACCOUNT_TYPE, account.type);
                 i.putExtra(KEY_ACCOUNT_NAME, account.name);
                 i.putExtra(KEY_AUTHTOKEN, authTokenType);
+                i.putExtra(KEY_CALLER_UID, options.getInt(KEY_CALLER_UID));
+                i.putExtra(KEY_CALLER_PID, options.getInt(KEY_CALLER_PID));
+                i.putExtra(EXTRA_FROM_ACCOUNT_MANAGER, true);
+                i.putExtra(AskPermissionActivity.EXTRA_CONSENT_DATA, (byte[]) null);
                 try {
                     if (res.consentDataBase64 != null)
                         i.putExtra(AskPermissionActivity.EXTRA_CONSENT_DATA, Base64.decode(res.consentDataBase64, Base64.URL_SAFE));
                 } catch (Exception e) {
                     Log.w(TAG, "Can't decode consent data: ", e);
                 }
-                result.putParcelable(KEY_INTENT, redirectToUnexportedActivity(i));
+                result.putParcelable(KEY_INTENT, UnpackingRedirectActivity.exposeUniqueIntent(context, i));
                 return result;
             }
         } catch (ReauthenticationRequiredException e) {
@@ -275,26 +300,15 @@ public class AccountAuthenticator extends AbstractAccountAuthenticator {
     private Bundle createReAuthIntentResult(AccountAuthenticatorResponse response, Account account, Bundle options) {
         Bundle result = new Bundle();
         Intent intent = new Intent(context, LoginActivity.class);
-        intent.putExtras(options);
+        if (options != null) intent.putExtras(options);
+        intent.removeExtra(LoginActivity.EXTRA_TOKEN);
+        intent.removeExtra(LoginActivity.EXTRA_EMAIL);
         intent.putExtra(KEY_ACCOUNT_AUTHENTICATOR_RESPONSE, response);
         intent.putExtra(KEY_ACCOUNT_TYPE, account.type);
         intent.putExtra(KEY_ACCOUNT_NAME, account.name);
         intent.putExtra(LoginActivity.EXTRA_RE_AUTH_ACCOUNT, account);
         result.putParcelable(KEY_INTENT, intent);
         return result;
-    }
-
-    /**
-     * AccountManager starts KEY_INTENT from the caller's process, which cannot open our
-     * unexported consent activities. Hand out the exported redirect instead, carrying an
-     * immutable pending intent so the caller still cannot change what the prompt shows.
-     */
-    private Intent redirectToUnexportedActivity(Intent target) {
-        // Extras do not distinguish pending intents, so give each request its own identity.
-        // Otherwise a concurrent request would receive an earlier caller's prompt.
-        target.setData(Uri.fromParts("microg-auth", UUID.randomUUID().toString(), null));
-        PendingIntent pendingIntent = PendingIntentCompat.getActivity(context, 0, target, PendingIntent.FLAG_ONE_SHOT, false);
-        return UnpackingRedirectActivity.createIntent(context, pendingIntent);
     }
 
     private static class ReauthenticationRequiredException extends Exception {
@@ -313,30 +327,70 @@ public class AccountAuthenticator extends AbstractAccountAuthenticator {
     public Bundle hasFeatures(AccountAuthenticatorResponse response, Account account, String[] features) throws NetworkErrorException {
         Log.d(TAG, "hasFeatures: " + account + ", " + Arrays.toString(features));
         AccountManager accountManager = AccountManager.get(context);
-        String services = accountManager.getUserData(account, "services");
-        boolean res = true;
-        if (services != null) {
-            List<String> servicesList = Arrays.asList(services.split(","));
-            for (String feature : features) {
-                if (feature.startsWith("service_") && !servicesList.contains(feature.substring(8))) {
-                    Log.d(TAG, "Feature " + feature + " not supported");
-                    res = false;
-                } else if (!feature.startsWith("service_") && !servicesList.contains(feature)) {
-                    Log.d(TAG, "Feature " + feature + " not supported");
-                    res = false;
-                }
-            }
-        } else {
-            res = false;
-        }
+        boolean res = hasFeatures(accountManager.getUserData(account, SERVICES), features);
+        if (!res) Log.d(TAG, "Features " + Arrays.toString(features) + " not supported");
         Bundle result = new Bundle();
         result.putBoolean(KEY_BOOLEAN_RESULT, res);
         return result;
     }
 
+    static final String SERVICES = "services";
+    /** Google Calendar's service feature: assumed only while an account has no services list yet (token-only or older sign-in). */
+    private static final String CALENDAR_SERVICE = "service_cl";
+
+    /**
+     * Whether an account with the Google services list {@code services} (its "services" user data, comma separated) has
+     * {@code features}: "service_X" asks for service X, any other feature for itself. Google Calendar's sync asks for
+     * "service_cl" and marks an account it is not given not syncable for com.android.calendar, which stops every calendar
+     * adapter for it (CYC-2073). An account signed in without a services list (added with only its token, or by an older
+     * build) falls back only for {@value #CALENDAR_SERVICE}; every other feature stays unknown until backfilled.
+     */
+    static boolean hasFeatures(String services, String[] features) {
+        if (features == null) return true;
+        boolean known = services != null && !services.trim().isEmpty();
+        List<String> servicesList = new java.util.ArrayList<>();
+        if (known) for (String service : services.split(",")) servicesList.add(service.trim());
+        for (String feature : features) {
+            if (feature == null) continue;
+            if (!known) {
+                if (!CALENDAR_SERVICE.equals(feature)) return false;
+                continue;
+            }
+            String name = feature.startsWith("service_") ? feature.substring(8) : feature;
+            if (!servicesList.contains(name)) return false;
+        }
+        return true;
+    }
+
+    /** Records the services list of a Google sign-in or token response for an account that has none yet; a list already
+     * stored is never replaced. */
+    public static void backfillServices(AccountManager accountManager, Account account, String services) {
+        if (account == null || services == null || services.trim().isEmpty()) return;
+        try {
+            String stored = accountManager.getUserData(account, SERVICES);
+            if (stored == null || stored.trim().isEmpty()) accountManager.setUserData(account, SERVICES, services);
+        } catch (Exception e) {
+            Log.w(TAG, "Could not record the account's services", e);
+        }
+    }
+
     @Override
     public Bundle updateCredentials(AccountAuthenticatorResponse response, Account account, String authTokenType, Bundle options) throws NetworkErrorException {
-        Log.d(TAG, "updateCredentials: " + account + ", " + authTokenType + ", " + options);
-        return null;
+        Log.d(TAG, "updateCredentials: " + authTokenType);
+        if (account == null || !Arrays.asList(AccountManager.get(context).getAccountsByType(account.type)).contains(account)
+                || !DeviceAccount.INSTANCE.mayShow(context, account)) {
+            // GMS answers an account it cannot see without a workflow.
+            Bundle notVisible = new Bundle();
+            notVisible.putBoolean(KEY_BOOLEAN_RESULT, false);
+            notVisible.putInt(AccountManager.KEY_ERROR_CODE, AccountManager.ERROR_CODE_CANCELED); // 4, as in GMS
+            notVisible.putString(AccountManager.KEY_ERROR_MESSAGE, "account not visible to app");
+            return notVisible;
+        }
+        // The sign-in screen re-authenticates the account in place and answers the response with
+        // authAccount and accountType (or ERROR_CODE_BAD_REQUEST when the account is not on this phone).
+        Bundle result = createReAuthIntentResult(response, account, options != null ? options : new Bundle());
+        Intent intent = result.getParcelable(KEY_INTENT);
+        result.putParcelable(KEY_INTENT, UnpackingRedirectActivity.exposeUniqueIntent(context, intent));
+        return result;
     }
 }

@@ -18,6 +18,7 @@ package org.microg.gms.maps.mapbox.model
 
 import android.content.res.Resources
 import android.graphics.*
+import android.os.Looper
 import android.os.Parcel
 import android.util.Log
 import com.google.android.gms.dynamic.IObjectWrapper
@@ -37,7 +38,10 @@ object BitmapDescriptorFactoryImpl : IBitmapDescriptorFactoryDelegate.Stub() {
     private var resources: Resources? = null
     private var mapResources: Resources? = null
     private val maps = hashSetOf<MapboxMap>()
+    // Guarded by synchronized(maps)
+    private val pendingMapSyncs = hashSetOf<MapboxMap>()
     private val bitmaps = hashMapOf<String, Bitmap>()
+    // Guarded by synchronized(bitmaps)
     private val refCount = hashMapOf<String, Int>()
 
     fun initialize(mapResources: Resources?, resources: Resources?) {
@@ -47,16 +51,17 @@ object BitmapDescriptorFactoryImpl : IBitmapDescriptorFactoryDelegate.Stub() {
 
     fun registerMap(map: MapboxMap) {
         Log.d(TAG, "registerMap")
-        map.getStyle {
-            synchronized(bitmaps) {
-                it.addImages(bitmaps)
-            }
+        synchronized(maps) {
+            maps.add(map)
         }
-        maps.add(map)
+        scheduleMapImageSync(map)
     }
 
     fun unregisterMap(map: MapboxMap?) {
-        maps.remove(map)
+        synchronized(maps) {
+            maps.remove(map)
+            if (map != null) pendingMapSyncs.remove(map)
+        }
     }
 
     fun put(style: Style.Builder) {
@@ -68,70 +73,146 @@ object BitmapDescriptorFactoryImpl : IBitmapDescriptorFactoryDelegate.Stub() {
     }
 
     fun bitmapSize(id: String): FloatArray =
-        bitmaps[id]?.let { floatArrayOf(it.width.toFloat(), it.height.toFloat()) }
+        synchronized(bitmaps) { bitmaps[id] }?.let { floatArrayOf(it.width.toFloat(), it.height.toFloat()) }
             ?: floatArrayOf(0f, 0f)
 
     fun disposeDescriptor(id: String) {
-        synchronized(refCount) {
-            if (refCount.containsKey(id)) {
-                val old = refCount[id]!!
-                if (old > 1) {
-                    refCount[id] = old - 1;
-                    return
-                }
+        val removed = synchronized(bitmaps) {
+            val old = refCount[id]
+            if (old != null && old > 1) {
+                refCount[id] = old - 1
+                return
             }
+            refCount.remove(id)
+            bitmaps.remove(id) != null
         }
-        unregisterBitmap(id)
+        if (removed) unregisterBitmap(id)
     }
 
     private fun unregisterBitmap(id: String) {
-        synchronized(bitmaps) {
-            if (!bitmaps.containsKey(id)) return
-            bitmaps.remove(id)
-        }
+        syncImageToMaps(id)
+    }
 
-        for (map in maps) {
-            map.getStyle {
-                runOnMainLooper {
-                    try {
-                        it.removeImage(id)
-                    } catch (e: Exception) {
-                        Log.w(TAG, e)
+    /**
+     * Schedules a full bitmap sync for [map] on a subsequent main-looper turn.
+     *
+     * Posting with `forceQueue = true` keeps [MapboxMap.getStyle] out of an active
+     * `MapboxMap.notifyStyleLoaded()` drain: MapLibre iterates and then clears `awaitingStyleGetters`
+     * after `styleLoadedCallback` returns, so calling `map.getStyle` inline during `onStyleLoaded`
+     * after a replacement `setStyle` would either join the same drain and be discarded or throw
+     * `ConcurrentModificationException` if invoked from an awaiting getter.
+     */
+    private fun scheduleMapImageSync(map: MapboxMap) {
+        val shouldPost = synchronized(maps) {
+            map in maps && pendingMapSyncs.add(map)
+        }
+        if (!shouldPost) return
+        runOnMainLooper(forceQueue = true) {
+            val stillRegistered = synchronized(maps) {
+                pendingMapSyncs.remove(map)
+                map in maps
+            }
+            if (!stillRegistered) return@runOnMainLooper
+            attachMapImageSync(map)
+        }
+    }
+
+    private fun attachMapImageSync(map: MapboxMap) {
+        map.getStyle { style ->
+            if (synchronized(maps) { map !in maps }) return@getStyle
+            if (!style.isFullyLoaded) {
+                scheduleMapImageSync(map)
+                return@getStyle
+            }
+            applyAllImagesToStyle(style)
+        }
+    }
+
+    private fun attachImageSyncToMap(map: MapboxMap, id: String) {
+        if (synchronized(maps) { map !in maps }) return
+        map.getStyle { style ->
+            if (synchronized(maps) { map !in maps }) return@getStyle
+            if (!style.isFullyLoaded) {
+                scheduleMapImageSync(map)
+                return@getStyle
+            }
+            applyImageToStyle(style, id)
+        }
+    }
+
+    private fun applyAllImagesToStyle(style: Style) {
+        try {
+            val snapshot = synchronized(bitmaps) { HashMap(bitmaps) }
+            if (snapshot.isNotEmpty()) style.addImages(snapshot)
+        } catch (e: Exception) {
+            Log.w(TAG, e)
+        }
+    }
+
+    private fun applyImageToStyle(style: Style, id: String) {
+        try {
+            val bitmap = synchronized(bitmaps) { bitmaps[id] }
+            if (bitmap != null) style.addImage(id, bitmap) else style.removeImage(id)
+        } catch (e: Exception) {
+            Log.w(TAG, e)
+        }
+    }
+
+    /**
+     * Brings every live map's current style in line with [bitmaps] for [id]: adds the image if it is registered,
+     * removes it otherwise. Apps create descriptors on any thread, and descriptors are disposed from the finalizer,
+     * but MapLibre's maps and styles belong to the main thread: a Style looked up elsewhere can be replaced by
+     * setStyle (setMapType / setMapStyle) or destroyed before a post runs, and then throws "Calling addImage when a
+     * newer style is loading/has loaded". So the map list, the style and the bitmap are all resolved on the main
+     * thread when the change is applied. If a map's style is not yet loaded, attaching a style getter is deferred
+     * to the next main-looper turn so it never joins an active `notifyStyleLoaded()` drain, and any callback that
+     * receives a superseded/unloaded style requeues a coalesced full sync via [scheduleMapImageSync].
+     */
+    private fun syncImageToMaps(id: String) {
+        val alreadyOnMainLooper = Looper.myLooper() == Looper.getMainLooper()
+        runOnMainLooper {
+            val snapshot = synchronized(maps) { maps.toList() }
+            for (map in snapshot) {
+                if (alreadyOnMainLooper) {
+                    if (synchronized(maps) { map !in maps }) continue
+                    val loadedStyle = map.style
+                    if (loadedStyle != null) {
+                        applyImageToStyle(loadedStyle, id)
+                    } else {
+                        runOnMainLooper(forceQueue = true) {
+                            attachImageSyncToMap(map, id)
+                        }
                     }
+                } else {
+                    attachImageSyncToMap(map, id)
                 }
             }
         }
-
-        refCount.remove(id)
     }
 
     private fun registerBitmap(id: String, descriptorCreator: (id: String, size: FloatArray) -> BitmapDescriptorImpl = { id, size -> BitmapDescriptorImpl(id, size) }, bitmapCreator: () -> Bitmap?): IObjectWrapper {
-        val bitmap: Bitmap? = synchronized(bitmaps) {
-            if (bitmaps.contains(id)) return@synchronized null
-            val bitmap = bitmapCreator()
-            if (bitmap == null) {
-                Log.w(TAG, "Failed to register bitmap $id, creator returned null")
-                return@synchronized null
-            }
-            bitmaps[id] = bitmap
-            bitmap
-        }
-
-        if (bitmap != null) {
-            for (map in maps) {
-                map.getStyle {
-                    runOnMainLooper {
-                        it.addImage(id, bitmap)
-                    }
+        val (added, size) = synchronized(bitmaps) {
+            val existing = bitmaps[id]
+            val bitmap = if (existing != null) {
+                existing
+            } else {
+                val created = bitmapCreator()
+                if (created == null) {
+                    Log.w(TAG, "Failed to register bitmap $id, creator returned null")
+                    null
+                } else {
+                    bitmaps[id] = created
+                    created
                 }
             }
-        }
-
-        synchronized(refCount) {
             refCount[id] = (refCount[id] ?: 0) + 1
+            val size = bitmap?.let { floatArrayOf(it.width.toFloat(), it.height.toFloat()) } ?: floatArrayOf(0f, 0f)
+            (existing == null && bitmap != null) to size
         }
 
-        return ObjectWrapper.wrap(descriptorCreator(id, bitmapSize(id)))
+        if (added) syncImageToMaps(id)
+
+        return ObjectWrapper.wrap(descriptorCreator(id, size))
     }
 
     override fun fromResource(resourceId: Int): IObjectWrapper = registerBitmap("resource-$resourceId") {

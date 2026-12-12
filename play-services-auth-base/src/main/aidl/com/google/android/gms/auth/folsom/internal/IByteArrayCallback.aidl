@@ -8,6 +8,6 @@ package com.google.android.gms.auth.folsom.internal;
 import com.google.android.gms.common.api.Status;
 import com.google.android.gms.common.api.ApiMetadata;
 
-interface IByteArrayCallback {
+oneway interface IByteArrayCallback {
     void onResult(in Status status, in byte[] bArr, in ApiMetadata apiMetadata);
 }

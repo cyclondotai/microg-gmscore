@@ -16,9 +16,13 @@
 
 package com.google.android.gms.cast.framework.internal;
 
+import android.app.Service;
 import android.content.Context;
+import android.content.res.Resources;
+import android.os.AsyncTask;
 import android.os.RemoteException;
-import android.util.Log;
+
+import androidx.annotation.Keep;
 
 import com.google.android.gms.cast.framework.CastOptions;
 import com.google.android.gms.cast.framework.ICastConnectionController;
@@ -28,23 +32,31 @@ import com.google.android.gms.cast.framework.IReconnectionService;
 import com.google.android.gms.cast.framework.ISession;
 import com.google.android.gms.cast.framework.ISessionProxy;
 import com.google.android.gms.cast.framework.media.CastMediaOptions;
-import com.google.android.gms.cast.framework.internal.CastContextImpl;
-import com.google.android.gms.cast.framework.internal.CastSessionImpl;
-import com.google.android.gms.cast.framework.internal.MediaRouterCallbackImpl;
-import com.google.android.gms.cast.framework.internal.SessionImpl;
 import com.google.android.gms.cast.framework.media.IMediaNotificationService;
 import com.google.android.gms.cast.framework.media.internal.IFetchBitmapTask;
 import com.google.android.gms.cast.framework.media.internal.IFetchBitmapTaskProgressPublisher;
 import com.google.android.gms.dynamic.IObjectWrapper;
+import com.google.android.gms.dynamic.ObjectWrapper;
+import com.google.android.gms.dynamite.descriptors.com.google.android.gms.cast.framework.dynamite.ModuleDescriptor;
 
 import java.util.Map;
 
+/**
+ * Runs in the process of the client: Contexts and {@link Resources} are those of the client, so resources of this app are
+ * not accessible. Any {@link RuntimeException} crashes the client.
+ */
+@Keep
 public class CastDynamiteModuleImpl extends ICastDynamiteModule.Stub {
-    private static final String TAG = CastDynamiteModuleImpl.class.getSimpleName();
+    /**
+     * Clients use newer transactions only if the module has the version they were added in.
+     */
+    static final int VERSION = ModuleDescriptor.MODULE_VERSION;
 
     @Override
     public ICastContext newCastContextImpl(IObjectWrapper context, CastOptions options, IMediaRouter router, Map sessionProviders) throws RemoteException {
-        return new CastContextImpl(context, options, router, sessionProviders);
+        CastContextImpl castContext = new CastContextImpl(context, options, router, sessionProviders);
+        castContext.start();
+        return castContext;
     }
 
     @Override
@@ -59,19 +71,33 @@ public class CastDynamiteModuleImpl extends ICastDynamiteModule.Stub {
 
     @Override
     public IMediaNotificationService newMediaNotificationServiceImpl(IObjectWrapper service, IObjectWrapper castContext, IObjectWrapper resources, CastMediaOptions options) throws RemoteException {
-        Log.d(TAG, "unimplemented Method: newMediaNotificationServiceImpl");
-        return null;
+        return new MediaNotificationServiceImpl(required(service, Service.class), ObjectWrapper.unwrapTyped(castContext, CastContextImpl.class), options);
     }
 
     @Override
     public IReconnectionService newReconnectionServiceImpl(IObjectWrapper service, IObjectWrapper sessionManager, IObjectWrapper discoveryManager) throws RemoteException {
-        Log.d(TAG, "unimplemented Method: newReconnectionServiceImpl");
-        return null;
+        return new ReconnectionServiceImpl(required(service, Service.class), required(sessionManager, SessionManagerImpl.class), required(discoveryManager, DiscoveryManagerImpl.class));
     }
 
     @Override
-    public IFetchBitmapTask newFetchBitmapTaskImpl(IObjectWrapper asyncTask, IFetchBitmapTaskProgressPublisher progressPublisher, int i1, int i2, boolean b1, long l1, int i3, int i4, int i5) throws RemoteException {
-        Log.d(TAG, "unimplemented Method: newFetchBitmapTaskImpl");
-        return null;
+    public IFetchBitmapTask newFetchBitmapTaskImpl(IObjectWrapper asyncTask, IFetchBitmapTaskProgressPublisher progressPublisher, int width, int height, boolean exactSize, long maxBytes, int maxRetries, int retryDelayMs, int maxRetryDelayMs) throws RemoteException {
+        return new FetchBitmapTaskImpl(required(asyncTask, AsyncTask.class), progressPublisher, width, height, exactSize, maxBytes, maxRetries, retryDelayMs, maxRetryDelayMs);
+    }
+
+    @Override
+    public IFetchBitmapTask newFetchBitmapTaskImplV2(IObjectWrapper context, IObjectWrapper asyncTask, IFetchBitmapTaskProgressPublisher progressPublisher, int width, int height, boolean exactSize, long maxBytes, int maxRetries, int retryDelayMs, int maxRetryDelayMs) throws RemoteException {
+        // The context would be used to share the HTTP stack of the client
+        return newFetchBitmapTaskImpl(asyncTask, progressPublisher, width, height, exactSize, maxBytes, maxRetries, retryDelayMs, maxRetryDelayMs);
+    }
+
+    @Override
+    public int getVersion() {
+        return VERSION;
+    }
+
+    private static <T> T required(IObjectWrapper wrapper, Class<T> clazz) throws RemoteException {
+        T value = ObjectWrapper.unwrapTyped(wrapper, clazz);
+        if (value == null) throw new RemoteException("Missing " + clazz.getSimpleName());
+        return value;
     }
 }

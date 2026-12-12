@@ -10,6 +10,7 @@ import android.util.Log
 import com.android.vending.AUTH_TOKEN_SCOPE
 import com.android.vending.buildRequestHeaders
 import com.android.vending.getAuthToken
+import kotlinx.coroutines.CancellationException
 import org.microg.vending.billing.core.HttpClient
 import org.microg.vending.billing.proto.GoogleApiResponse
 import java.io.IOException
@@ -106,8 +107,16 @@ suspend fun HttpClient.checkLicense(
     val auth = try {
         getAuthToken(accountManager, account, AUTH_TOKEN_SCOPE)
             .getString(AccountManager.KEY_AUTHTOKEN)
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: AuthenticatorException) {
-        Log.e(TAG, "Could not fetch auth token for account $account")
+        Log.e(TAG, "Could not fetch auth token for account $account", e)
+        return ErrorResponse(ERROR_CONTACTING_SERVER)
+    } catch (e: IOException) {
+        Log.e(TAG, "Encountered a network error fetching auth token for account $account", e)
+        return ErrorResponse(ERROR_CONTACTING_SERVER)
+    } catch (e: OperationCanceledException) {
+        Log.e(TAG, "Auth token request canceled for account $account", e)
         return ErrorResponse(ERROR_CONTACTING_SERVER)
     }
 
@@ -126,12 +135,79 @@ suspend fun HttpClient.checkLicense(
                 packageName, auth, packageInfo.versionCode, decodedAndroidId
             )
         } ?: ErrorResponse(NOT_LICENSED)
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: IOException) {
         Log.e(TAG, "Encountered a network error during operation", e)
         ErrorResponse(ERROR_CONTACTING_SERVER)
     } catch (e: OperationCanceledException) {
         ErrorResponse(ERROR_CONTACTING_SERVER)
+    } catch (e: Exception) {
+        Log.e(TAG, "Encountered an unexpected error during license check", e)
+        ErrorResponse(ERROR_CONTACTING_SERVER)
     }
+}
+
+internal suspend fun <A> resolveLicenseAcrossAccounts(
+    accounts: List<A>,
+    purchaseFreeApps: Boolean,
+    checkAccount: suspend (A) -> LicenseResponse,
+    acquireFreeApp: suspend (A) -> Boolean,
+): LicenseResponse {
+    var lastResponse: LicenseResponse = ErrorResponse(ERROR_CONTACTING_SERVER)
+    var licensedOldKeyResponse: LicenseResponse? = null
+    for (account in accounts) {
+        lastResponse = try {
+            checkAccount(account)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "License check failed for account", e)
+            ErrorResponse(ERROR_CONTACTING_SERVER)
+        }
+
+        if (lastResponse.result == LICENSED) {
+            return lastResponse
+        }
+        if (lastResponse.result == LICENSED_OLD_KEY && licensedOldKeyResponse == null) {
+            licensedOldKeyResponse = lastResponse
+        }
+    }
+
+    if (licensedOldKeyResponse != null) {
+        return licensedOldKeyResponse
+    }
+
+    if (purchaseFreeApps) {
+        for (account in accounts) {
+            val acquired = try {
+                acquireFreeApp(account)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Free license acquisition failed for account", e)
+                false
+            }
+            if (acquired) {
+                lastResponse = try {
+                    checkAccount(account)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "License re-check failed after free license acquisition", e)
+                    ErrorResponse(ERROR_CONTACTING_SERVER)
+                }
+                if (lastResponse.result == LICENSED ||
+                    lastResponse.result == LICENSED_OLD_KEY ||
+                    lastResponse.result == ERROR_NOT_MARKET_MANAGED
+                ) {
+                    return lastResponse
+                }
+            }
+        }
+    }
+
+    return lastResponse
 }
 
 suspend fun HttpClient.makeLicenseV1Request(
@@ -139,7 +215,8 @@ suspend fun HttpClient.makeLicenseV1Request(
 ): V1Response? = get(
     url = "https://play-fe.googleapis.com/fdfe/apps/checkLicense?pkgn=$packageName&vc=$versionCode&nnc=$nonce",
     headers = buildRequestHeaders(auth, androidId),
-    adapter = GoogleApiResponse.ADAPTER
+    adapter = GoogleApiResponse.ADAPTER,
+    cache = false,
 ).payload?.licenseV1Response?.let {
     if (it.result != null && it.signedData != null && it.signature != null) {
         V1Response(it.result, it.signedData, it.signature)
@@ -154,7 +231,8 @@ suspend fun HttpClient.makeLicenseV2Request(
 ): V2Response? = get(
     url = "https://play-fe.googleapis.com/fdfe/apps/checkLicenseServerFallback?pkgn=$packageName&vc=$versionCode",
     headers = buildRequestHeaders(auth, androidId),
-    adapter = GoogleApiResponse.ADAPTER
+    adapter = GoogleApiResponse.ADAPTER,
+    cache = false,
 ).payload?.licenseV2Response?.license?.jwt?.takeIf { it.isNotEmpty() }?.let {
     // Field present and non-empty ←→ user has license
     V2Response(LICENSED, it)

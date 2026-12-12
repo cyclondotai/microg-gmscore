@@ -28,45 +28,52 @@ import java.util.concurrent.atomic.AtomicBoolean
 class PasswordAgentFillProvider : ContentProvider() {
     override fun onCreate() = true
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
-        if (Build.VERSION.SDK_INT < 28) throw SecurityException()
-        val app = requireNotNull(context)
-        val uid = Binder.getCallingUid()
-        val core = app.packageManager.getApplicationInfo(CORE, 0)
-        if (uid != core.uid || core.flags and ApplicationInfo.FLAG_SYSTEM == 0 ||
-            app.packageManager.getPackagesForUid(uid)?.toSet() != setOf(CORE)) throw SecurityException()
-        when (method) {
-            "candidates", "set_access", "redeem" -> {
-                // Core has already verified the focused field. Drop the remote identity before
-                // AccountManager/vault work, and expose only fixed errors across this boundary.
-                val identity = Binder.clearCallingIdentity()
-                try { return AgentSignInBroker(app).call(method, arg, extras) }
-                catch (_: Exception) { throw SecurityException("Sign-in unavailable") }
-                finally { Binder.restoreCallingIdentity(identity) }
-            }
-            "cancel" -> { PasswordAgentFillRequests.cancel(arg ?: throw SecurityException()); return Bundle.EMPTY }
-            "prepare" -> {
-                if (arg != null || extras == null) throw SecurityException()
-                val request = PasswordAgentFillRequest.from(app, extras)
-                PasswordAgentFillRequests.put(request)
-                val intent = Intent(app, PasswordAgentFillActivity::class.java)
-                    .setData(Uri.parse("microg-password-agent:/fill/${request.handle}"))
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                try {
-                    // The authenticated remote Binder caller is Core. AMS checks that the
-                    // PendingIntent creator's package belongs to the current calling UID;
-                    // create this Services-owned, explicit one-shot picker as Services.
+        try {
+            if (Build.VERSION.SDK_INT < 28) throw SecurityException()
+            val app = requireNotNull(context)
+            val uid = Binder.getCallingUid()
+            val core = app.packageManager.getApplicationInfo(CORE, 0)
+            if (uid != core.uid || core.flags and ApplicationInfo.FLAG_SYSTEM == 0 ||
+                app.packageManager.getPackagesForUid(uid)?.toSet() != setOf(CORE)) throw SecurityException()
+            when (method) {
+                "candidates", "set_access", "redeem", "status", "save" -> {
+                    // Core has already verified the caller/target. Drop the remote identity before
+                    // AccountManager/vault work, and expose only fixed errors across this boundary.
                     val identity = Binder.clearCallingIdentity()
-                    val picker = try {
-                        PendingIntent.getActivity(app, 0, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_ONE_SHOT)
-                    } finally { Binder.restoreCallingIdentity(identity) }
-                    return Bundle().apply { putParcelable("picker", picker) }
-                } catch (failure: Throwable) {
-                    PasswordAgentFillRequests.remove(request.handle, request)
-                    request.cancel()
-                    throw failure
+                    try { return AgentSignInBroker(app).call(method, arg, extras) }
+                    catch (_: Exception) { throw SecurityException("Sign-in unavailable") }
+                    finally { Binder.restoreCallingIdentity(identity) }
                 }
+                "cancel" -> { PasswordAgentFillRequests.cancel(arg ?: throw SecurityException()); return Bundle.EMPTY }
+                "prepare" -> {
+                    if (arg != null || extras == null) throw SecurityException()
+                    val request = PasswordAgentFillRequest.from(app, extras)
+                    PasswordAgentFillRequests.put(request)
+                    val intent = Intent(app, PasswordAgentFillActivity::class.java)
+                        .setData(Uri.parse("microg-password-agent:/fill/${request.handle}"))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    try {
+                        // The authenticated remote Binder caller is Core. AMS checks that the
+                        // PendingIntent creator's package belongs to the current calling UID;
+                        // create this Services-owned, explicit one-shot picker as Services.
+                        val identity = Binder.clearCallingIdentity()
+                        val picker = try {
+                            PendingIntent.getActivity(app, 0, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_ONE_SHOT)
+                        } finally { Binder.restoreCallingIdentity(identity) }
+                        return Bundle().apply { putParcelable("picker", picker) }
+                    } catch (failure: Throwable) {
+                        PasswordAgentFillRequests.remove(request.handle, request)
+                        request.cancel()
+                        throw failure
+                    }
+                }
+                else -> throw SecurityException()
             }
-            else -> throw SecurityException()
+        } finally {
+            if (method == "save") {
+                extras?.getCharArray("password")?.fill('\u0000')
+                extras?.remove("password")
+            }
         }
     }
     override fun query(uri: Uri, projection: Array<out String>?, selection: String?, args: Array<out String>?, sort: String?): Cursor? = throw SecurityException()
@@ -79,7 +86,7 @@ class PasswordAgentFillProvider : ContentProvider() {
 
 /** In-memory, one-use selection and callback; process death, timeout and cancellation revoke it. */
 internal class PasswordAgentFillTarget private constructor(val packageName: String, val uid: Int,
-    private val certificate: ByteArray, val realm: String, private val web: Boolean, val background: Boolean) {
+    private val certificate: ByteArray, val realm: String, internal val web: Boolean, val background: Boolean) {
     fun valid(context: Context): Boolean = Build.VERSION.SDK_INT >= 28 && runCatching {
         val info = context.packageManager.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES)
         val signers = info.signingInfo?.apkContentsSigners?.takeIf { it.size == 1 } ?: return@runCatching false
@@ -91,9 +98,8 @@ internal class PasswordAgentFillTarget private constructor(val packageName: Stri
         fun from(context: Context, bundle: Bundle): PasswordAgentFillTarget {
             val pkg = bundle.getString("package")?.takeIf { it.isNotBlank() && it.length <= 255 } ?: throw SecurityException()
             val cert = bundle.getByteArray("certificate")?.takeIf { it.size == 32 }?.copyOf() ?: throw SecurityException()
-            // web_origin is Core's attestation of Jelly's native bridge or the root controller's
-            // authenticated Chrome DevTools main-frame capture. Never a model-provided URL.
-            // General apps cannot select web realms, and model URL arguments never reach here.
+            // For fill/candidates, web_origin is Core's attestation of Jelly's native bridge or Chrome DevTools.
+            // For programmatic save (CYC-4329), Core validates an https:// origin only for trusted Chrome or Jelly.
             val origin = bundle.getString("web_origin")
             val realm = if (origin == null) "android://${cert.toByteString().base64Url().trimEnd('=')}@$pkg/" else {
                 if (pkg != "org.lineageos.jelly" && !trustedChrome(context, pkg) || origin.length > 4096) throw SecurityException()

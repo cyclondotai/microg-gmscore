@@ -215,7 +215,10 @@ class DomainLifecycleManager(private val accountId: String, private val domain: 
         val id = UUID.randomUUID().toString()
         val pair = state.pair ?: existingPair() ?: if (kind in setOf(DomainLifecycleKind.CREATE, DomainLifecycleKind.ENROLL)) crypto.generatePair() else null
         pair?.let(EnrollmentWire::checkPair)
-        val known = if (kind in setOf(DomainLifecycleKind.ENROLL, DomainLifecycleKind.ROTATE, DomainLifecycleKind.ADD_MEMBER)) keys() else emptyList()
+        // GMS aubw.u: joining an external member to an empty domain creates it with a new key, as CREATE does.
+        val creating = kind == DomainLifecycleKind.ADD_MEMBER && epoch == 0
+        val known = if (kind in setOf(DomainLifecycleKind.ENROLL, DomainLifecycleKind.ROTATE) ||
+            kind == DomainLifecycleKind.ADD_MEMBER && !creating) keys() else emptyList()
         var proposed: DomainLifecycleKey? = null
         try {
             if (kind !in setOf(DomainLifecycleKind.RESET, DomainLifecycleKind.ADD_MEMBER) && pair == null) throw VaultLockedException()
@@ -241,8 +244,17 @@ class DomainLifecycleManager(private val accountId: String, private val domain: 
                 }
                 DomainLifecycleKind.RESET -> DomainLifecycleWire.reset(domain, id)
                 DomainLifecycleKind.ADD_MEMBER -> {
-                    if (epoch <= 0 || known.none { it.epoch == epoch } || externalPublic == null) throw VaultLockedException()
-                    DomainLifecycleWire.joinPublic(domain, externalPublic, known, id, crypto, false, joinOptions)
+                    if (externalPublic == null) throw VaultLockedException()
+                    if (creating) {
+                        // The epoch-0 key is sent without an epoch; the server assigns the domain's first one.
+                        if (snapshot.members.isNotEmpty()) throw ConflictException()
+                        val raw = crypto.generateSharedKey()
+                        proposed = try { DomainLifecycleKey(0, raw) } finally { raw.fill(0) }
+                        DomainLifecycleWire.joinPublic(domain, externalPublic, listOf(proposed!!), id, crypto, false, joinOptions)
+                    } else {
+                        if (known.none { it.epoch == epoch }) throw VaultLockedException()
+                        DomainLifecycleWire.joinPublic(domain, externalPublic, known, id, crypto, false, joinOptions)
+                    }
                 }
             }
             val attempt = DomainLifecycleAttempt(id, accountId, domain, kind, snapshot.encode(), body, known.map { it.encode() },
@@ -261,9 +273,15 @@ class DomainLifecycleManager(private val accountId: String, private val domain: 
         val currentEpoch = DomainLifecycleWire.epoch(current, domain)
         val previousEpoch = DomainLifecycleWire.epoch(DomainLifecycleSnapshot.decode(attempt.baseline), domain)
         var achieved = attempt.kind == DomainLifecycleKind.RESET && currentEpoch == 0 && current.members.isEmpty()
-        if (attempt.kind != DomainLifecycleKind.RESET && currentEpoch > 0 &&
-            (attempt.kind !in setOf(DomainLifecycleKind.ENROLL, DomainLifecycleKind.ADD_MEMBER) || currentEpoch == previousEpoch) &&
-            (attempt.kind != DomainLifecycleKind.ROTATE || currentEpoch > previousEpoch)) {
+        val epochReached = when (attempt.kind) {
+            DomainLifecycleKind.RESET -> false
+            DomainLifecycleKind.CREATE -> true
+            DomainLifecycleKind.ENROLL -> currentEpoch == previousEpoch
+            // A join that created the empty domain commits at the epoch the server assigned to its new key.
+            DomainLifecycleKind.ADD_MEMBER -> if (attempt.proposedKey != null) previousEpoch == 0 else currentEpoch == previousEpoch
+            DomainLifecycleKind.ROTATE -> currentEpoch > previousEpoch
+        }
+        if (currentEpoch > 0 && epochReached) {
             val external = if (attempt.kind == DomainLifecycleKind.ADD_MEMBER) Proto.decode(Proto.decode(attempt.request).one(2)).one(2) else null
             val pair = state.pair
             val public = external ?: EnrollmentWire.publicKey(pair ?: throw ProtocolException())
@@ -281,7 +299,9 @@ class DomainLifecycleManager(private val accountId: String, private val domain: 
                             val raw = key.material
                             try {
                                 val record = shared.singleOrNull { it.integer(1) == key.epoch.toLong() }
-                                val requested = sent.single { it.integer(1) == key.epoch.toLong() }
+                                // A new domain's key was sent at epoch 0 (no epoch field) and stored at the assigned one.
+                                val sentEpoch = if (attempt.proposedKey != null) 0L else key.epoch.toLong()
+                                val requested = sent.single { (it.integer(1) ?: 0L) == sentEpoch }
                                 record != null && MessageDigest.isEqual(record.one(3), EnrollmentWire.proof(raw, external)) &&
                                     MessageDigest.isEqual(record.one(2), requested.one(2))
                             } finally { raw.fill(0) }

@@ -33,6 +33,9 @@ dependencies {
     testImplementation 'org.json:json:20240303'
     // Android framework classes (SQLite, Log, the platform's org.json) for host tests of GCM permissions and web bridges.
     testImplementation 'org.robolectric:robolectric:4.16.1'
+    // What apps pass to the Cast module and to the Cast services, for the tests that run all of Cast together.
+    testImplementation project(':play-services-cast')
+    testImplementation project(':play-services-cast-framework')
     implementation project(':people-sync')
     implementation project(':people-sync-android')
     implementation project(':calendar-sync')
@@ -54,8 +57,10 @@ dependencies {
     implementation project(':play-services-auth-blockstore-core')
     implementation project(':play-services-auth-workaccount-core')
     implementation project(':play-services-base-core')
+    implementation project(':play-services-camera-low-light-boost-core')
     implementation project(':play-services-cast-core')
     implementation project(':play-services-cast-framework-core')
+    implementation project(':play-services-cast-mirroring')
     implementation project(':play-services-conscrypt-provider-core')
     implementation project(':play-services-cronet-core')
     implementation project(':play-services-droidguard-core')
@@ -65,6 +70,7 @@ dependencies {
     implementation project(':play-services-identity-credentials-core')
     implementation project(':play-services-location-core')
     implementation project(':play-services-location-core-base')
+    implementation project(':play-services-mlkit-document-scanner-core')
     implementation project(':play-services-oss-licenses-core')
     implementation project(':play-services-panorama-core')
     implementation project(':play-services-pay-core')
@@ -131,6 +137,8 @@ dependencies {
     implementation "androidx.lifecycle:lifecycle-service:$lifecycleVersion"
     implementation "org.jetbrains.kotlin:kotlin-stdlib-jdk7:$kotlinVersion"
 
+    // Inline (keyboard) autofill chips: InlineSuggestionUi and UiVersions arrived in 1.1.0.
+    implementation "androidx.autofill:autofill:1.1.0"
     implementation "androidx.credentials:credentials:$credentialsVersion"
     implementation "androidx.work:work-runtime-ktx:$workVersion"
     implementation "androidx.work:work-multiprocess:$workVersion"

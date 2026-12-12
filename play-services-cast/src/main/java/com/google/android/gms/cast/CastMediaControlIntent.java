@@ -76,6 +76,9 @@ public final class CastMediaControlIntent {
 
     public static final String CATEGORY_CAST_REMOTE_PLAYBACK = "com.google.android.gms.cast.CATEGORY_CAST_REMOTE_PLAYBACK";
 
+    private static final String ALLOW_IPV6 = "ALLOW_IPV6";
+    private static final String NAMESPACE_PREFIX = "urn:x-cast:";
+
     private CastMediaControlIntent() {
     }
 
@@ -85,7 +88,8 @@ public final class CastMediaControlIntent {
      * @param applicationId The application ID of the receiver application.
      */
     public static String categoryForCast(String applicationId) {
-        return CATEGORY_CAST + "/" + applicationId;
+        if (applicationId == null) throw new IllegalArgumentException("applicationId cannot be null");
+        return category(CATEGORY_CAST, applicationId, null);
     }
 
     /**
@@ -105,14 +109,17 @@ public final class CastMediaControlIntent {
      * restrictions. See {@link #categoryForCast(Collection)} and {@link #categoryForCast(String)} for more details.
      */
     public static String categoryForCast(String applicationId, Collection<String> namespaces) {
-        return CATEGORY_CAST + "" + applicationId + "/" + TextUtils.join(",", namespaces);
+        if (applicationId == null) throw new IllegalArgumentException("applicationId cannot be null");
+        if (namespaces == null) throw new IllegalArgumentException("namespaces cannot be null");
+        return category(CATEGORY_CAST, applicationId, namespaces);
     }
 
     /**
      * Returns a custom control category for discovering Cast devices currently running an application which supports the specified namespaces. Apps supporting additional namespaces beyond those specified here are still considered supported.
      */
     public static String categoryForCast(Collection<String> namespaces) {
-        return CATEGORY_CAST + "//" + TextUtils.join(",", namespaces);
+        if (namespaces == null) throw new IllegalArgumentException("namespaces cannot be null");
+        return category(CATEGORY_CAST, null, namespaces);
     }
 
     /**
@@ -123,14 +130,58 @@ public final class CastMediaControlIntent {
      * @param applicationId The application ID of the receiver application.
      */
     public static String categoryForRemotePlayback(String applicationId) {
-        return CATEGORY_CAST_REMOTE_PLAYBACK + "/" + applicationId;
+        if (TextUtils.isEmpty(applicationId)) throw new IllegalArgumentException("applicationId cannot be null or empty");
+        return category(CATEGORY_CAST_REMOTE_PLAYBACK, applicationId, null);
     }
 
     /**
      * Returns a custom control category for discovering Cast devices which support the Default Media Receiver.
      */
     public static String categoryForRemotePlayback() {
-        return CATEGORY_CAST_REMOTE_PLAYBACK;
+        return category(CATEGORY_CAST_REMOTE_PLAYBACK, null, null);
+    }
+
+    /**
+     * Returns the category in the same format as the Cast SDK, which is
+     * {@code <category>/<application id>/<namespaces>//ALLOW_IPV6}. The format has to match exactly, because the
+     * Cast SDK uses the category to identify its session providers.
+     */
+    private static String category(String category, String applicationId, Collection<String> namespaces) {
+        StringBuilder sb = new StringBuilder(category).append('/');
+        if (applicationId != null) {
+            String upperCaseApplicationId = applicationId.toUpperCase(Locale.ROOT);
+            if (!upperCaseApplicationId.matches("[A-F0-9]+")) {
+                throw new IllegalArgumentException("Invalid application ID: " + applicationId);
+            }
+            sb.append(upperCaseApplicationId);
+        }
+        sb.append('/');
+        if (namespaces != null) {
+            if (namespaces.isEmpty()) throw new IllegalArgumentException("Must specify at least one namespace");
+            boolean first = true;
+            for (String namespace : namespaces) {
+                if (!first) sb.append(',');
+                appendNamespace(sb, namespace);
+                first = false;
+            }
+        }
+        return sb.append("//").append(ALLOW_IPV6).toString();
+    }
+
+    private static void appendNamespace(StringBuilder sb, String namespace) {
+        if (TextUtils.isEmpty(namespace)) throw new IllegalArgumentException("Namespace cannot be null or empty");
+        if (namespace.length() > Cast.MAX_NAMESPACE_LENGTH) throw new IllegalArgumentException("Invalid namespace length");
+        if (!namespace.startsWith(NAMESPACE_PREFIX) || namespace.length() == NAMESPACE_PREFIX.length()) {
+            throw new IllegalArgumentException("Namespace must begin with the prefix \"" + NAMESPACE_PREFIX + "\" and have non-empty suffix");
+        }
+        for (int i = 0; i < namespace.length(); i++) {
+            char c = namespace.charAt(i);
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == ':') {
+                sb.append(c);
+            } else {
+                sb.append(String.format(Locale.ROOT, "%%%04x", (int) c));
+            }
+        }
     }
 
     /**

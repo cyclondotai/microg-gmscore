@@ -16,8 +16,8 @@
 
 package com.google.android.gms.cast.framework.media;
 
+import org.microg.gms.common.Hide;
 import org.microg.safeparcel.AutoSafeParcelable;
-import org.microg.safeparcel.SafeParceled;
 
 public class CastMediaOptions extends AutoSafeParcelable {
 
@@ -32,9 +32,47 @@ public class CastMediaOptions extends AutoSafeParcelable {
     @Field(5)
     public NotificationOptions notificationOptions;
     @Field(6)
-    public boolean bool6;
+    public boolean remoteControlNotificationDisabled;
     @Field(7)
-    public boolean bool7;
+    public boolean mediaSessionEnabled;
 
-    public static Creator<CastMediaOptions> CREATOR = new AutoCreator<CastMediaOptions>(CastMediaOptions.class);
+    /**
+     * Returns the name of the class that will be used to launch the expanded controller, or {@code null}.
+     */
+    public String getExpandedControllerActivityClassName() {
+        return expandedControllerActivityClassName;
+    }
+
+    @Hide
+    public IImagePicker getImagePicker() {
+        return imagePicker;
+    }
+
+    /**
+     * Returns the name of the class that receives the media button and notification intents.
+     */
+    public String getMediaIntentReceiverClassName() {
+        return mediaIntentReceiverClassName;
+    }
+
+    /**
+     * Returns whether the Cast SDK should create a media session.
+     */
+    public boolean getMediaSessionEnabled() {
+        return mediaSessionEnabled;
+    }
+
+    /**
+     * Returns the {@link NotificationOptions} or {@code null} if no media notification should be shown.
+     */
+    public NotificationOptions getNotificationOptions() {
+        return notificationOptions;
+    }
+
+    @Hide
+    public boolean isRemoteControlNotificationDisabled() {
+        return remoteControlNotificationDisabled;
+    }
+
+    public static final Creator<CastMediaOptions> CREATOR = new AutoCreator<CastMediaOptions>(CastMediaOptions.class);
 }

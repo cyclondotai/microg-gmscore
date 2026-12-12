@@ -41,6 +41,30 @@ class ServiceHealthTest {
         assertEquals(HealthReason.CONTACT_PERMISSION, contactsHealth(listOf(account(true, "success", 123)), true, false).reason)
         assertEquals(HealthState.OFF, contactsHealth(listOf(account(false, "", 0)), true, false).state)
     }
+    // CYC-2073: the Google Calendar app's own adapter keeps the calendar in sync; ours' permission and status do not apply.
+    @Test fun calendarSyncedByGoogleCalendarIsReadyNotOffOrFailing() {
+        val reading = calendarHealth(listOf(account(true, "authorization", 0)), true, false, googleSyncing = true)
+        assertEquals(HealthReading(HealthState.READY, HealthReason.GOOGLE_CALENDAR), reading)
+        assertEquals(HealthReason.NO_ACCOUNTS, calendarHealth(emptyList(), true, true, googleSyncing = true).reason)
+        // Android's switch per account is that adapter's too: every account off is off, and master sync off pauses it.
+        assertEquals(HealthReading(HealthState.OFF, HealthReason.DISABLED),
+            calendarHealth(listOf(account(false, "success", 1), account(false, "", 0)), true, true, googleSyncing = true))
+        assertEquals(HealthState.PAUSED, calendarHealth(listOf(account(true, "success", 1)), false, true, googleSyncing = true).state)
+        assertEquals(HealthReason.CALENDAR_PERMISSION, calendarHealth(listOf(account(true, "success", 1)), true, false, googleSyncing = false).reason)
+        assertTrue(ServiceHealthSnapshot(calendar = reading, servicesVersionCode = 1, androidApi = 35).diagnosticReport()
+            .contains("calendar=ready; code=google_calendar"))
+    }
+    // Aside is not yet "kept in sync by Google Calendar": until its adapter has written every account with sync on (or the
+    // hand-over is unfinished) the calendar is pending; unreadable evidence keeps the Google Calendar reading.
+    @Test fun calendarAsideIsPendingUntilGoogleCalendarHasSynced() {
+        val accounts = listOf(account(true, "success", 1))
+        assertEquals(HealthReading(HealthState.READY, HealthReason.SYNC_PENDING),
+            calendarHealth(accounts, true, true, googleSyncing = true, googleSynced = false))
+        assertEquals(HealthReason.GOOGLE_CALENDAR, calendarHealth(accounts, true, true, googleSyncing = true, googleSynced = true).reason)
+        assertEquals(HealthReason.GOOGLE_CALENDAR, calendarHealth(accounts, true, true, googleSyncing = true, googleSynced = null).reason)
+        assertEquals(HealthState.PAUSED, calendarHealth(accounts, false, true, googleSyncing = true, googleSynced = false).state)
+        assertEquals(HealthState.OFF, calendarHealth(listOf(account(false, "", 0)), true, true, googleSyncing = true, googleSynced = false).state)
+    }
     @Test fun locationReadyDoesNotClaimAMeasuredPosition() {
         assertEquals(HealthState.OFF, locationHealth(false, true, true).state)
         assertEquals(HealthState.OFF, locationHealth(true, false, null).state)

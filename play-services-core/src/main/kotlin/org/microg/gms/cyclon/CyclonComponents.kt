@@ -3,6 +3,7 @@
 package org.microg.gms.cyclon
 
 import android.app.Activity
+import android.content.Context
 import android.content.ContextWrapper
 import android.graphics.Bitmap
 import androidx.compose.foundation.BorderStroke
@@ -397,6 +398,18 @@ fun CyclonTabs(labels: List<String>, selected: Int, enabled: (Int) -> Boolean = 
 }
 
 /**
+ * [packageName]'s icon drawn into a [px]-square bitmap, or null when the app is not installed. Off the main thread:
+ * the package manager loads the icon from the app's APK.
+ */
+fun renderAppIconBitmap(context: Context, packageName: String, px: Int): Bitmap? = runCatching {
+    val drawable = context.packageManager.getApplicationIcon(packageName)
+    Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888).also {
+        drawable.setBounds(0, 0, px, px)
+        drawable.draw(android.graphics.Canvas(it))
+    }
+}.getOrNull()
+
+/**
  * An app's real icon when [packageName] is installed, drawn once off the main thread; otherwise (a website, or while
  * loading) the first letter of [label] in a cell circle, as Core's AppIcon.
  */
@@ -407,15 +420,7 @@ fun CyclonMonogram(label: String, packageName: String? = null, size: Dp = 36.dp)
     // Keyed, so a row reused for another app or a website starts from the letter again, never the old icon.
     var icon by remember(packageName, px) { mutableStateOf<ImageBitmap?>(null) }
     LaunchedEffect(packageName, px) {
-        if (packageName != null) icon = withContext(Dispatchers.IO) {
-            runCatching {
-                val drawable = context.packageManager.getApplicationIcon(packageName)
-                Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888).also {
-                    drawable.setBounds(0, 0, px, px)
-                    drawable.draw(android.graphics.Canvas(it))
-                }.asImageBitmap()
-            }.getOrNull()
-        }
+        if (packageName != null) icon = withContext(Dispatchers.IO) { renderAppIconBitmap(context, packageName, px)?.asImageBitmap() }
     }
     val p = Cyclon.palette
     Box(Modifier.size(size), contentAlignment = Alignment.Center) {

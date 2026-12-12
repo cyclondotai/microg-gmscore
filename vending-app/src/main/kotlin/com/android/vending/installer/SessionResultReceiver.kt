@@ -17,6 +17,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.PendingIntentCompat
 import androidx.core.content.ContextCompat
 import org.microg.vending.ui.notifyInstallPrompt
+import java.util.concurrent.ConcurrentHashMap
 
 @RequiresApi(21)
 internal class SessionResultReceiver : BroadcastReceiver() {
@@ -30,8 +31,7 @@ internal class SessionResultReceiver : BroadcastReceiver() {
                 PackageInstaller.STATUS_SUCCESS -> {
                     Log.d(TAG, "SessionResultReceiver received a successful transaction")
                     if (sessionId != -1) {
-                        pendingSessions[sessionId]?.apply { onSuccess() }
-                        pendingSessions.remove(sessionId)
+                        pendingSessions.remove(sessionId)?.onSuccess()
                     }
                 }
 
@@ -50,10 +50,9 @@ internal class SessionResultReceiver : BroadcastReceiver() {
                     val errorMessage = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
                     Log.w(TAG, "SessionResultReceiver received a failed transaction result: $errorMessage")
                     if (sessionId != -1) {
-                        val onResult = pendingSessions[sessionId]
+                        val onResult = pendingSessions.remove(sessionId)
                         if (onResult != null) {
-                            onResult.apply { onFailure(errorMessage) }
-                            pendingSessions.remove(sessionId)
+                            onResult.onFailure(errorMessage)
                         } else {
                             //Prevent notifications from being removed after the process is killed
                             Log.d(TAG, "onReceive onResult is null")
@@ -66,7 +65,7 @@ internal class SessionResultReceiver : BroadcastReceiver() {
         } catch (e: Exception) {
             Log.w(TAG, "SessionResultReceiver encountered error while handling session result", e)
             if (sessionId != -1) {
-                pendingSessions[sessionId]?.apply { onFailure(e.message) }
+                pendingSessions.remove(sessionId)?.onFailure(e.message)
             }
         }
     }
@@ -75,10 +74,9 @@ internal class SessionResultReceiver : BroadcastReceiver() {
         val errorMsg = "The screen is locked and waiting for the user to click the notification to install"
         Log.d(TAG, errorMsg)
         if (sessionId != -1) {
-            val onResult = pendingSessions[sessionId]
+            val onResult = pendingSessions.remove(sessionId)
             if (onResult != null) {
-                onResult.apply { onFailure(errorMsg) }
-                pendingSessions.remove(sessionId)
+                onResult.onFailure(errorMsg)
             } else {
                 Log.d(TAG, "onReceive onResult is null")
                 val notificationManager = NotificationManagerCompat.from(context)
@@ -96,7 +94,7 @@ internal class SessionResultReceiver : BroadcastReceiver() {
     }
 
     @RequiresApi(21)
-    private fun createPendingIntent(context: Context, action: String, sessionId: Int, pendingIntent: PendingIntent? = null): PendingIntent {
+    internal fun createPendingIntent(context: Context, action: String, sessionId: Int, pendingIntent: PendingIntent? = null): PendingIntent {
         val installIntent = Intent(context.applicationContext, InstallReceiver::class.java).apply {
             this.action = action
             putExtra(SESSION_ID, sessionId)
@@ -105,9 +103,10 @@ internal class SessionResultReceiver : BroadcastReceiver() {
             }
         }
 
+        val requestCode = pendingIntentRequestCode(action, sessionId)
         val pendingInstallIntent = PendingIntentCompat.getBroadcast(
                 context.applicationContext,
-                0,
+                requestCode,
                 installIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT, false
         )
@@ -120,8 +119,11 @@ internal class SessionResultReceiver : BroadcastReceiver() {
     )
 
     companion object {
-        val pendingSessions: MutableMap<Int, OnResult> = mutableMapOf()
+        val pendingSessions: ConcurrentHashMap<Int, OnResult> = ConcurrentHashMap()
         const val KEY_NOTIFY_ID = "notify_id"
         const val KEY_PACKAGE_NAME = "package_name"
+
+        internal fun pendingIntentRequestCode(action: String, sessionId: Int): Int =
+            sessionId * 31 + action.hashCode()
     }
 }

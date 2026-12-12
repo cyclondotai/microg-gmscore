@@ -6,7 +6,7 @@ class PasswordOAuthSession(private val load: () -> String?, private val invalida
     private var current: String? = null
 
     @Synchronized fun token(): String = current ?: load()?.takeIf { it.isNotBlank() }
-        ?.also { current = it } ?: throw VaultLockedException()
+        ?.also { current = it } ?: throw AuthTokenUnavailableException()
 
     @Synchronized fun reject(value: String) {
         if (current == value) current = null

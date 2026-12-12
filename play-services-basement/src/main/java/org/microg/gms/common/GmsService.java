@@ -179,7 +179,7 @@ public enum GmsService {
     MOBILE_DATA_PLAN(158),
     SMARTDEVICE_WIFI_HELPER(159),
     MOBSTORE_FILE(160, "com.google.android.mobstore.service.START"),
-    CAST_API(161),
+    CAST_API(161, "com.google.android.gms.cast.service.BIND_CAST_DEVICE_CONTROLLER_SERVICE"),
     CURATOR(162),
     USER_LOCATION(163, "com.google.android.gms.userlocation.service.START"),
     MOBILE_DATA_HUB_LISTENER(164),
@@ -316,7 +316,7 @@ public enum GmsService {
     TRUSTLET_PLACE(295),
     GROWTH_FEATUREDROPS(296),
     GEO_TIME_ZONE(297),
-    NEARBY_UWB(298),
+    NEARBY_UWB(298, "com.google.android.gms.nearby.uwb.service.START"),
     GMSCORE_LOGGER(299),
     APP_SET_ID(300, "com.google.android.gms.appset.service.START"),
     NNAPI_DRIVER_MANAGER(301),
@@ -378,7 +378,7 @@ public enum GmsService {
     MULTIDEVICE_API_PROFILE(356),
     DATA_COMPLIANCE(357),
     NOTIFICATIONS_REGISTRATION(358),
-    SERVICE_ENTITLEMENT(359),
+    SERVICE_ENTITLEMENT(359, "com.google.android.gms.serviceentitlement.service.ServiceEntitlementChimeraService.START"),
     CASTAUTH(360),
     BLINDAUTH(361),
     MLKIT_DOCSCAN_UI(362),
@@ -397,7 +397,7 @@ public enum GmsService {
     CORE_NOTIFICATIONS(375),
     KIDS_AUTH(376),
     NUDGES(377),
-    CAMERA_LOW_LIGHT(378),
+    CAMERA_LOW_LIGHT(378, "com.google.android.gms.camera_low_light.service.START"),
     IDENTITY_FIDO_INTERNAL(379),
     RECAPTCHABASE(380),
     AUTH_RESTORE_CREDENTIAL(381),
@@ -468,6 +468,7 @@ public enum GmsService {
 
     NATIVE_HOTLOADER(447),
     TELEMETRY_NOTIFICATION(449, "com.google.android.gms.common.telemetry.notification.service.START"),
+    CLOUD_MESSAGING(457, "com.google.android.gms.cloudmessaging.service.START"),
     TELEMETRY_THROTTLING(483, "com.google.android.gms.common.telemetry.throttling.service.START"),
     ;
 

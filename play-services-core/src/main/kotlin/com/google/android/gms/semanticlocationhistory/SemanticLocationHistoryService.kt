@@ -5,8 +5,11 @@
 
 package com.google.android.gms.semanticlocationhistory
 
+import android.accounts.Account
 import android.content.Context
 import android.os.Parcel
+import android.os.ParcelFileDescriptor
+import android.os.RemoteException
 import android.util.Log
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -31,12 +34,19 @@ import com.google.android.gms.semanticlocationhistory.internal.ISemanticLocation
 import com.google.android.gms.semanticlocationhistory.internal.ISemanticLocationHistoryService
 import com.google.android.gms.semanticlocationhistory.utils.SegmentEditHandler
 import com.google.android.gms.semanticlocationhistory.utils.SegmentQueryHandler
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.microg.gms.BaseService
 import org.microg.gms.common.GmsService
+import org.microg.gms.common.GooglePackagePermission
 import org.microg.gms.common.PackageUtils
-import org.microg.gms.location.LocationSettings
+import org.microg.gms.cyclon.DeviceAccount
+import org.microg.gms.location.reporting.fetchEffectiveAccountLocationSettings
+import org.microg.gms.location.reporting.fetchEffectiveTimelineEnabled
+import org.microg.gms.location.reporting.isTimelineEnabledOnDevice
 import org.microg.gms.utils.warnOnTransactionIssues
+import java.io.File
 
 private val FEATURES = arrayOf(
     Feature("semantic_location_history", 12),
@@ -47,7 +57,20 @@ private val FEATURES = arrayOf(
     Feature("get_location_history_settings", 1),
     Feature("get_experiment_visits", 1),
     Feature("edit_csl", 1),
+    // Maps 26.19+ backs up and restores Timeline in device-to-device transfers (getBackupFile, restoreBackupFile).
+    Feature("odlh_backup_file", 1),
 )
+
+/** Only Maps may export or restore Timeline in a device-to-device transfer, as in Play services. */
+internal val BACKUP_FILE_PACKAGES = setOf("com.google.android.apps.maps")
+
+/** Why a device-to-device backup file call is refused (Play services' status), or null. */
+internal fun backupFileRefusal(timelineEnabled: Boolean, callingPackage: String?, requestCredentials: RequestCredentials?): Status? = when {
+    !timelineEnabled -> Status(17, "Feature is disabled")
+    callingPackage !in BACKUP_FILE_PACKAGES || requestCredentials?.packageName !in BACKUP_FILE_PACKAGES ->
+        Status(CommonStatusCodes.DEVELOPER_ERROR, "Package not allowed")
+    else -> null
+}
 
 class SemanticLocationHistoryService : BaseService(TAG, GmsService.SEMANTIC_LOCATION_HISTORY) {
     override fun handleServiceRequest(callback: IGmsCallbacks, request: GetServiceRequest, service: GmsService) {
@@ -55,30 +78,58 @@ class SemanticLocationHistoryService : BaseService(TAG, GmsService.SEMANTIC_LOCA
         Log.d(TAG, "handleServiceRequest: packageName: $packageName")
         OdlhBackupService.scheduleBackup(this)
         callback.onPostInitCompleteWithConnectionInfo(
-            ConnectionResult.SUCCESS, SemanticLocationHistoryServiceImpl(this, lifecycle).asBinder(), ConnectionInfo().apply {
+            ConnectionResult.SUCCESS, SemanticLocationHistoryServiceImpl(this, lifecycle, packageName).asBinder(), ConnectionInfo().apply {
                 features = FEATURES
             })
     }
 }
 
-class SemanticLocationHistoryServiceImpl(val context: Context, override val lifecycle: Lifecycle) : ISemanticLocationHistoryService.Stub(), LifecycleOwner {
+class SemanticLocationHistoryServiceImpl(
+    val context: Context,
+    override val lifecycle: Lifecycle,
+    private val callingPackage: String? = null
+) : ISemanticLocationHistoryService.Stub(), LifecycleOwner {
     private val storageManager by lazy { OdlhStorageManager.getInstance(context) }
+
+    private fun withTimelineAccess(account: Account?, onDenied: () -> Unit, action: suspend () -> Unit) {
+        if (!DeviceAccount.mayShow(context, account)) {
+            runCatching { onDenied() }.onFailure { Log.w(TAG, "Callback delivery failed", it) }
+            return
+        }
+        val canAccessRemoteSettings = PackageUtils.callerHasGooglePackagePermission(
+            context,
+            GooglePackagePermission.REPORTING
+        )
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                if (!isTimelineEnabledOnDevice(context)) {
+                    Log.w(TAG, "Timeline access denied: disabled on this device")
+                    onDenied()
+                    return@launch
+                }
+                if (!fetchEffectiveTimelineEnabled(context, account, canAccessRemoteSettings)) {
+                    Log.w(TAG, "Timeline access denied")
+                    onDenied()
+                    return@launch
+                }
+                action()
+            } catch (e: RemoteException) {
+                Log.w(TAG, "Callback delivery failed", e)
+            }
+        }
+    }
 
     override fun getSegments(callback: ISemanticLocationHistoryCallbacks?, requestCredentials: RequestCredentials?, request: LocationHistorySegmentRequest?, apiMetadata: ApiMetadata?) {
         Log.d(TAG, "getSegments: requestCredentials=$requestCredentials, request=$request")
-        val allowedMapsTimelineFeature = LocationSettings(context).mapsTimeline
-        if (!allowedMapsTimelineFeature) {
-            Log.w(TAG, "Not Allowed!!")
+        withTimelineAccess(requestCredentials?.account, {
             callback?.onGetSegmentsResponse(DataHolder.empty(CommonStatusCodes.SUCCESS), ApiMetadata.SKIP)
-            return
-        }
-        val accountName = requestCredentials?.account?.name
-        if (accountName.isNullOrEmpty()) {
-            Log.w(TAG, "getSegments: accountName is null or empty")
-            callback?.onGetSegmentsResponse(DataHolder.empty(CommonStatusCodes.ERROR), ApiMetadata.DEFAULT)
-            return
-        }
-        lifecycleScope.launch {
+        }) {
+            val accountName = requestCredentials?.account?.name
+            if (accountName.isNullOrEmpty()) {
+                Log.w(TAG, "getSegments: accountName is null or empty")
+                callback?.onGetSegmentsResponse(DataHolder.empty(CommonStatusCodes.ERROR), ApiMetadata.DEFAULT)
+                return@withTimelineAccess
+            }
             try {
                 val gaiaId = context.getObfuscatedGaiaId(accountName)
                 Log.d(TAG, "getSegments: gaiaId=${gaiaId.take(8)}...")
@@ -94,21 +145,17 @@ class SemanticLocationHistoryServiceImpl(val context: Context, override val life
 
     override fun onDemandBackup(callback: IStatusCallback?, requestCredentials: RequestCredentials?, apiMetadata: ApiMetadata?) {
         Log.d(TAG, "onDemandBackup: requestCredentials=$requestCredentials")
-        val allowedMapsTimelineFeature = LocationSettings(context).mapsTimeline
-        if (!allowedMapsTimelineFeature) {
-            Log.w(TAG, "Not Allowed!!")
+        val account = requestCredentials?.account
+        withTimelineAccess(requestCredentials?.account, {
             callback?.onResult(Status.SUCCESS)
-            return
-        }
-        val accountName = requestCredentials?.account?.name
-        if (accountName.isNullOrEmpty()) {
-            Log.w(TAG, "onDemandBackup: accountName is null or empty")
-            callback?.onResult(Status.SUCCESS)
-            return
-        }
-        lifecycleScope.launch {
+        }) {
+            if (account == null || account.name.isEmpty()) {
+                Log.w(TAG, "onDemandBackup: accountName is null or empty")
+                callback?.onResult(Status.SUCCESS)
+                return@withTimelineAccess
+            }
             try {
-                val result = OdlhBackupProcessor.performBackup(context, accountName)
+                val result = OdlhBackupProcessor.performBackup(context, account)
                 Log.d(TAG, "onDemandBackup: result=$result")
                 callback?.onResult(if (result.success) Status.SUCCESS else Status(CommonStatusCodes.ERROR, result.message))
             } catch (e: Exception) {
@@ -120,25 +167,21 @@ class SemanticLocationHistoryServiceImpl(val context: Context, override val life
 
     override fun onDemandRestore(callback: IStatusCallback?, requestCredentials: RequestCredentials?, list: List<*>?, apiMetadata: ApiMetadata?) {
         Log.d(TAG, "onDemandRestore: requestCredentials=$requestCredentials")
-        val allowedMapsTimelineFeature = LocationSettings(context).mapsTimeline
-        if (!allowedMapsTimelineFeature) {
-            Log.w(TAG, "Not Allowed!!")
+        withTimelineAccess(requestCredentials?.account, {
             callback?.onResult(Status.SUCCESS)
-            return
-        }
-        val accountName = requestCredentials?.account?.name
-        if (accountName.isNullOrEmpty()) {
-            Log.w(TAG, "onDemandRestore: accountName is null or empty")
-            callback?.onResult(Status(CommonStatusCodes.ERROR, "Invalid account"))
-            return
-        }
-        val databaseIds = list?.filterIsInstance<Long>()
-        if (databaseIds.isNullOrEmpty()) {
-            Log.w(TAG, "onDemandRestore: no valid databaseIds")
-            callback?.onResult(Status(CommonStatusCodes.ERROR, "No databaseIds"))
-            return
-        }
-        lifecycleScope.launch {
+        }) {
+            val accountName = requestCredentials?.account?.name
+            if (accountName.isNullOrEmpty()) {
+                Log.w(TAG, "onDemandRestore: accountName is null or empty")
+                callback?.onResult(Status(CommonStatusCodes.ERROR, "Invalid account"))
+                return@withTimelineAccess
+            }
+            val databaseIds = list?.filterIsInstance<Long>()
+            if (databaseIds.isNullOrEmpty()) {
+                Log.w(TAG, "onDemandRestore: no valid databaseIds")
+                callback?.onResult(Status(CommonStatusCodes.ERROR, "No databaseIds"))
+                return@withTimelineAccess
+            }
             try {
                 val gaiaId = context.getObfuscatedGaiaId(accountName)
                 val result = BackupRestoreHandler.restoreBackups(context, accountName, gaiaId, databaseIds, storageManager)
@@ -156,42 +199,34 @@ class SemanticLocationHistoryServiceImpl(val context: Context, override val life
 
     override fun getInferredHome(callback: ISemanticLocationHistoryCallbacks?, requestCredentials: RequestCredentials?, apiMetadata: ApiMetadata?) {
         Log.d(TAG, "getInferredHome: requestCredentials=$requestCredentials")
-        val allowedMapsTimelineFeature = LocationSettings(context).mapsTimeline
-        if (!allowedMapsTimelineFeature) {
-            Log.w(TAG, "Not Allowed!!")
+        withTimelineAccess(requestCredentials?.account, {
             callback?.onGetInferredHomeResponse(Status.SUCCESS, null, ApiMetadata.SKIP)
-            return
-        }
-        val accountName = requestCredentials?.account?.name
-        if (accountName.isNullOrEmpty()) {
-            callback?.onGetInferredHomeResponse(Status.SUCCESS, null, ApiMetadata.DEFAULT)
-            return
-        }
-        lifecycleScope.launch {
+        }) {
+            val accountName = requestCredentials?.account?.name
+            if (accountName.isNullOrEmpty()) {
+                callback?.onGetInferredHomeResponse(Status.SUCCESS, null, ApiMetadata.DEFAULT)
+                return@withTimelineAccess
+            }
             val now = System.currentTimeMillis() / 1000
             val windowStart = now - SEARCH_WINDOW_DAYS * SECONDS_PER_DAY
             val visitSegments = storageManager.querySegments(
                 gaiaId = context.getObfuscatedGaiaId(accountName), startTime = windowStart, endTime = now, segmentTypes = intArrayOf(SEGMENT_TYPE_VISIT)
             )
             val inferredPlace = getInferredPlace(visitSegments, SEMANTIC_TYPE_HOME)
-            callback?.onGetInferredWorkResponse(Status.SUCCESS, inferredPlace, ApiMetadata.DEFAULT)
+            callback?.onGetInferredHomeResponse(Status.SUCCESS, inferredPlace, ApiMetadata.DEFAULT)
         }
     }
 
     override fun getInferredWork(callback: ISemanticLocationHistoryCallbacks?, requestCredentials: RequestCredentials?, apiMetadata: ApiMetadata?) {
         Log.d(TAG, "getInferredWork: requestCredentials=$requestCredentials")
-        val allowedMapsTimelineFeature = LocationSettings(context).mapsTimeline
-        if (!allowedMapsTimelineFeature) {
-            Log.w(TAG, "Not Allowed!!")
+        withTimelineAccess(requestCredentials?.account, {
             callback?.onGetInferredWorkResponse(Status.SUCCESS, null, ApiMetadata.SKIP)
-            return
-        }
-        val accountName = requestCredentials?.account?.name
-        if (accountName.isNullOrEmpty()) {
-            callback?.onGetInferredWorkResponse(Status.SUCCESS, null, ApiMetadata.DEFAULT)
-            return
-        }
-        lifecycleScope.launch {
+        }) {
+            val accountName = requestCredentials?.account?.name
+            if (accountName.isNullOrEmpty()) {
+                callback?.onGetInferredWorkResponse(Status.SUCCESS, null, ApiMetadata.DEFAULT)
+                return@withTimelineAccess
+            }
             val now = System.currentTimeMillis() / 1000
             val windowStart = now - SEARCH_WINDOW_DAYS * SECONDS_PER_DAY
             val visitSegments = storageManager.querySegments(
@@ -204,19 +239,15 @@ class SemanticLocationHistoryServiceImpl(val context: Context, override val life
 
     override fun editSegments(callback: ISemanticLocationHistoryCallbacks?, requestCredentials: RequestCredentials?, list: List<LocationHistorySegment>?, apiMetadata: ApiMetadata?) {
         Log.d(TAG, "editSegments: requestCredentials=$requestCredentials")
-        val allowedMapsTimelineFeature = LocationSettings(context).mapsTimeline
-        if (!allowedMapsTimelineFeature) {
-            Log.w(TAG, "Not Allowed!!")
+        withTimelineAccess(requestCredentials?.account, {
             callback?.onEditSegmentsResponse(Status.SUCCESS, ApiMetadata.SKIP)
-            return
-        }
-        val accountName = requestCredentials?.account?.name
-        if (accountName.isNullOrEmpty() || list.isNullOrEmpty()) {
-            Log.w(TAG, "editSegments: invalid parameters")
-            callback?.onEditSegmentsResponse(Status(CommonStatusCodes.ERROR, "Invalid parameters"), ApiMetadata.DEFAULT)
-            return
-        }
-        lifecycleScope.launch {
+        }) {
+            val accountName = requestCredentials?.account?.name
+            if (accountName.isNullOrEmpty() || list.isNullOrEmpty()) {
+                Log.w(TAG, "editSegments: invalid parameters")
+                callback?.onEditSegmentsResponse(Status(CommonStatusCodes.ERROR, "Invalid parameters"), ApiMetadata.DEFAULT)
+                return@withTimelineAccess
+            }
             try {
                 val gaiaId = context.getObfuscatedGaiaId(accountName)
                 SegmentEditHandler.editSegments(storageManager, gaiaId, list)
@@ -233,19 +264,15 @@ class SemanticLocationHistoryServiceImpl(val context: Context, override val life
 
     override fun deleteHistory(callback: ISemanticLocationHistoryCallbacks?, requestCredentials: RequestCredentials, startTime: Long, endTime: Long, apiMetadata: ApiMetadata?) {
         Log.d(TAG, "deleteHistory: requestCredentials=$requestCredentials startTime:$startTime endTime:$endTime")
-        val allowedMapsTimelineFeature = LocationSettings(context).mapsTimeline
-        if (!allowedMapsTimelineFeature) {
-            Log.w(TAG, "Not Allowed!!")
+        withTimelineAccess(requestCredentials.account, {
             callback?.onDeleteHistoryResponse(Status.SUCCESS, ApiMetadata.SKIP)
-            return
-        }
-        val accountName = requestCredentials.account?.name
-        if (accountName.isNullOrEmpty()) {
-            Log.w(TAG, "deleteHistory: accountName is null or empty")
-            callback?.onDeleteHistoryResponse(Status(CommonStatusCodes.ERROR, "Invalid account"), ApiMetadata.DEFAULT)
-            return
-        }
-        lifecycleScope.launch {
+        }) {
+            val accountName = requestCredentials.account?.name
+            if (accountName.isNullOrEmpty()) {
+                Log.w(TAG, "deleteHistory: accountName is null or empty")
+                callback?.onDeleteHistoryResponse(Status(CommonStatusCodes.ERROR, "Invalid account"), ApiMetadata.DEFAULT)
+                return@withTimelineAccess
+            }
             try {
                 val gaiaId = context.getObfuscatedGaiaId(accountName)
                 SegmentEditHandler.deleteHistory(storageManager, gaiaId, startTime, endTime)
@@ -264,18 +291,14 @@ class SemanticLocationHistoryServiceImpl(val context: Context, override val life
 
     override fun getBackupSummary(callback: ISemanticLocationHistoryCallbacks?, requestCredentials: RequestCredentials?, apiMetadata: ApiMetadata?) {
         Log.d(TAG, "getBackupSummary: requestCredentials=$requestCredentials")
-        val allowedMapsTimelineFeature = LocationSettings(context).mapsTimeline
-        if (!allowedMapsTimelineFeature) {
-            Log.w(TAG, "Not Allowed!!")
+        withTimelineAccess(requestCredentials?.account, {
             callback?.onGetBackupSummaryResponse(Status.SUCCESS, emptyList<OdlhBackupSummary>(), ApiMetadata.SKIP)
-            return
-        }
-        val accountName = requestCredentials?.account?.name
-        if (accountName.isNullOrEmpty()) {
-            callback?.onGetBackupSummaryResponse(Status.SUCCESS, emptyList<OdlhBackupSummary>(), ApiMetadata.DEFAULT)
-            return
-        }
-        lifecycleScope.launch {
+        }) {
+            val accountName = requestCredentials?.account?.name
+            if (accountName.isNullOrEmpty()) {
+                callback?.onGetBackupSummaryResponse(Status.SUCCESS, emptyList<OdlhBackupSummary>(), ApiMetadata.DEFAULT)
+                return@withTimelineAccess
+            }
             try {
                 val summaries = BackupRestoreHandler.fetchBackupSummaries(context, accountName, storageManager)
                 Log.d(TAG, "getBackupSummary: returning ${summaries.size} summaries")
@@ -291,25 +314,21 @@ class SemanticLocationHistoryServiceImpl(val context: Context, override val life
 
     override fun deleteBackups(callback: IStatusCallback?, requestCredentials: RequestCredentials?, list: List<*>?, apiMetadata: ApiMetadata?) {
         Log.d(TAG, "deleteBackups: requestCredentials=$requestCredentials")
-        val allowedMapsTimelineFeature = LocationSettings(context).mapsTimeline
-        if (!allowedMapsTimelineFeature) {
-            Log.w(TAG, "Not Allowed!!")
+        withTimelineAccess(requestCredentials?.account, {
             callback?.onResult(Status.SUCCESS)
-            return
-        }
-        val accountName = requestCredentials?.account?.name
-        if (accountName.isNullOrEmpty()) {
-            Log.w(TAG, "deleteBackups: accountName is null or empty")
-            callback?.onResult(Status(CommonStatusCodes.ERROR, "Invalid account"))
-            return
-        }
-        val databaseIds = list?.filterIsInstance<Long>()
-        if (databaseIds.isNullOrEmpty()) {
-            Log.w(TAG, "deleteBackups: no valid databaseIds")
-            callback?.onResult(Status(CommonStatusCodes.ERROR, "No databaseIds"))
-            return
-        }
-        lifecycleScope.launch {
+        }) {
+            val accountName = requestCredentials?.account?.name
+            if (accountName.isNullOrEmpty()) {
+                Log.w(TAG, "deleteBackups: accountName is null or empty")
+                callback?.onResult(Status(CommonStatusCodes.ERROR, "Invalid account"))
+                return@withTimelineAccess
+            }
+            val databaseIds = list?.filterIsInstance<Long>()
+            if (databaseIds.isNullOrEmpty()) {
+                Log.w(TAG, "deleteBackups: no valid databaseIds")
+                callback?.onResult(Status(CommonStatusCodes.ERROR, "No databaseIds"))
+                return@withTimelineAccess
+            }
             try {
                 BackupRestoreHandler.deleteBackups(context, accountName, databaseIds, storageManager)
                 Log.d(TAG, "deleteBackups: completed successfully")
@@ -323,38 +342,54 @@ class SemanticLocationHistoryServiceImpl(val context: Context, override val life
 
     override fun getUserLocationProfile(callback: ISemanticLocationHistoryCallbacks?, requestCredentials: RequestCredentials?, apiMetadata: ApiMetadata?) {
         Log.d(TAG, "getUserLocationProfile: requestCredentials=$requestCredentials")
-        val allowedMapsTimelineFeature = LocationSettings(context).mapsTimeline
-        if (!allowedMapsTimelineFeature) {
-            Log.w(TAG, "Not Allowed!!")
+        withTimelineAccess(requestCredentials?.account, {
             callback?.onGetUserLocationProfileResponse(Status.SUCCESS, null, ApiMetadata.SKIP)
-            return
+        }) {
+            callback?.onGetUserLocationProfileResponse(Status.SUCCESS, null, ApiMetadata.DEFAULT)
         }
-        val accountName = requestCredentials?.account?.name
-        Log.d(TAG, "getUserLocationProfile: account=$accountName")
-        callback?.onGetUserLocationProfileResponse(Status.SUCCESS, null, ApiMetadata.DEFAULT)
     }
 
     override fun getLocationHistorySettings(callback: ISemanticLocationHistoryCallbacks?, requestCredentials: RequestCredentials?, apiMetadata: ApiMetadata?) {
         Log.d(TAG, "getLocationHistorySettings: requestCredentials=$requestCredentials")
-        val allowedMapsTimelineFeature = LocationSettings(context).mapsTimeline
-        if (!allowedMapsTimelineFeature) {
-            Log.w(TAG, "Not Allowed!!")
-            callback?.onLocationHistorySettings(
-                Status.SUCCESS, LocationHistorySettings(false, 0, ReportingState(-1, -1, false, false, 1, 1, 0, false, true)), ApiMetadata.SKIP
+        val account = requestCredentials?.account
+        val canAccessSettings = PackageUtils.callerHasGooglePackagePermission(
+            context,
+            GooglePackagePermission.REPORTING
+        )
+        lifecycleScope.launch(Dispatchers.IO) {
+            val allowedAccount = DeviceAccount.mayShow(context, account)
+            val timelineEnabled = if (!allowedAccount) {
+                false
+            } else if (isTimelineEnabledOnDevice(context)) {
+                fetchEffectiveTimelineEnabled(context, account, canAccessSettings)
+            } else {
+                fetchEffectiveAccountLocationSettings(
+                    context,
+                    account,
+                    allowRemoteAccountSettings = canAccessSettings,
+                    refreshRemoteAccountSettings = false
+                ).timelineEnabled
+            }
+            val accountName = if (allowedAccount) account?.name else null
+            val deviceTag = if (!accountName.isNullOrEmpty()) storageManager.getDeviceTag(accountName) else 0
+            val reportingState = ReportingState(
+                -1,
+                if (timelineEnabled) 1 else -1,
+                false,
+                false,
+                1,
+                1,
+                deviceTag,
+                false,
+                true
             )
-            return
+            val settings = LocationHistorySettings(timelineEnabled, deviceTag, reportingState)
+            try {
+                callback?.onLocationHistorySettings(Status.SUCCESS, settings, ApiMetadata.DEFAULT)
+            } catch (e: RemoteException) {
+                Log.w(TAG, "Callback delivery failed", e)
+            }
         }
-        val dbSize = storageManager.getDatabaseSize()
-        val accountName = requestCredentials?.account?.name
-        if (!accountName.isNullOrEmpty()) {
-            val segmentCount = storageManager.getSegmentCount(accountName)
-            Log.d(TAG, "getLocationHistorySettings: account=$accountName, segments=$segmentCount, dbSize=$dbSize")
-        }
-        val deviceTag = if (!accountName.isNullOrEmpty()) storageManager.getDeviceTag(accountName) else 0
-        Log.d(TAG, "getLocationHistorySettings_deviceTag: $deviceTag")
-        val reportingState = ReportingState(-1, 1, false, false, 1, 1, deviceTag, false, true)
-        val settings = LocationHistorySettings(true, deviceTag, reportingState)
-        callback?.onLocationHistorySettings(Status.SUCCESS, settings, ApiMetadata.DEFAULT)
     }
 
     override fun getExperimentVisits(callback: ISemanticLocationHistoryCallbacks?, requestCredentials: RequestCredentials?, apiMetadata: ApiMetadata?) {
@@ -367,6 +402,67 @@ class SemanticLocationHistoryServiceImpl(val context: Context, override val life
     override fun editCsl(callback: IStatusCallback?, requestCredentials: RequestCredentials?, editInputs: SemanticLocationEditInputs?, state: SemanticLocationState?, apiMetadata: ApiMetadata?) {
         Log.d(TAG, "Not yet implemented: editCsl editInputs:$editInputs state:$state")
         callback?.onResult(Status.SUCCESS)
+    }
+
+    private fun backupFileRefusal(requestCredentials: RequestCredentials?): Status? =
+        backupFileRefusal(isTimelineEnabledOnDevice(context), callingPackage, requestCredentials)
+
+    override fun getBackupFile(callback: ISemanticLocationHistoryCallbacks?, requestCredentials: RequestCredentials?, apiMetadata: ApiMetadata?) {
+        Log.d(TAG, "getBackupFile: caller=$callingPackage")
+        backupFileRefusal(requestCredentials)?.let { runCatching { callback?.onBackupFile(it, null, ApiMetadata.DEFAULT) }; return }
+        lifecycleScope.launch {
+            val (status, file) = withContext(Dispatchers.IO) {
+                try {
+                    storageManager.openDatabaseFileForBackup()?.let { Status.SUCCESS to it }
+                        ?: (Status(CommonStatusCodes.ERROR, "Database file does not exist") to null)
+                } catch (e: Exception) {
+                    Log.w(TAG, "getBackupFile failed", e)
+                    Status(CommonStatusCodes.INTERNAL_ERROR, "Failed to open database file") to null
+                }
+            }
+            try {
+                callback?.onBackupFile(status, file, ApiMetadata.DEFAULT)
+            } catch (e: Exception) {
+                Log.w(TAG, "getBackupFile: callback failed", e)
+            } finally {
+                runCatching { file?.close() }
+            }
+        }
+    }
+
+    override fun restoreBackupFile(callback: IStatusCallback?, requestCredentials: RequestCredentials?, file: ParcelFileDescriptor?, apiMetadata: ApiMetadata?) {
+        Log.d(TAG, "restoreBackupFile: caller=$callingPackage")
+        backupFileRefusal(requestCredentials)?.let {
+            runCatching { file?.close() }
+            runCatching { callback?.onResult(it) }
+            return
+        }
+        if (file == null) {
+            runCatching { callback?.onResult(Status(CommonStatusCodes.DEVELOPER_ERROR, "Missing backup file")) }
+            return
+        }
+        lifecycleScope.launch {
+            val status = withContext(Dispatchers.IO) {
+                var copy: File? = null
+                try {
+                    ParcelFileDescriptor.AutoCloseInputStream(file).use { input ->
+                        context.cacheDir.mkdirs()
+                        val temp = File.createTempFile("odlh-storage-backup-", ".db", context.cacheDir)
+                        copy = temp
+                        temp.outputStream().use { input.copyTo(it) }
+                    }
+                    val counts = storageManager.mergeSegmentsFrom(copy!!)
+                    Log.d(TAG, "restoreBackupFile: $counts")
+                    Status.SUCCESS
+                } catch (e: Exception) {
+                    Log.w(TAG, "restoreBackupFile failed", e)
+                    Status(CommonStatusCodes.INTERNAL_ERROR, e.message)
+                } finally {
+                    copy?.let { temp -> listOf("", "-journal", "-wal", "-shm").forEach { File("${temp.path}$it").delete() } }
+                }
+            }
+            runCatching { callback?.onResult(status) }.onFailure { Log.w(TAG, "restoreBackupFile: callback failed", it) }
+        }
     }
 
     override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {

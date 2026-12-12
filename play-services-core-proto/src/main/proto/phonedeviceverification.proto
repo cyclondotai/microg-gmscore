@@ -1,0 +1,683 @@
+// SPDX-FileCopyrightText: 2026 Cyclon
+// SPDX-License-Identifier: Apache-2.0
+//
+// Google's phone device verification service ("Constellation" backend) on phonedeviceverification-pa.googleapis.com:
+// the read of numbers the server already verified for this device (PhoneNumber), and the verification itself
+// (PhoneDeviceVerification: Sync, Proceed and the consent calls). Field numbers and types come from Play services
+// 26.45, which declares these messages as proto3; field and enum names are ours. proto2 is wire-compatible and keeps
+// microG's Wire setup; enum fields Play services leaves at 0 are simply not set here.
+//
+// DeviceGatewayService.Execute (Play services' "Nebula" path, off by default) is not declared.
+
+syntax = "proto2";
+
+package google.internal.communications.phonedeviceverification.v1;
+
+option java_package = "org.microg.gms.constellation.proto";
+
+service PhoneNumber {
+  rpc GetVerifiedPhoneNumbers(GetVerifiedPhoneNumbersRequest) returns (GetVerifiedPhoneNumbersResponse);
+}
+
+// Every call carries a RequestHeader. Sync and Proceed sign it with the device key once the server acknowledged the
+// key's public half; all four attach a DroidGuard result for flow "constellation_verify" (or a server-issued
+// DroidGuard token) in ClientInfo.device_signals.
+service PhoneDeviceVerification {
+  rpc Sync(SyncRequest) returns (SyncResponse);
+  rpc Proceed(ProceedRequest) returns (ProceedResponse);
+  rpc GetConsent(GetConsentRequest) returns (GetConsentResponse);
+  rpc SetConsent(SetConsentRequest) returns (SetConsentResponse);
+}
+
+// google.protobuf.Timestamp on the wire.
+message Timestamp {
+  optional int64 seconds = 1;
+  optional int32 nanos = 2;
+}
+
+// Which verified numbers to return; Play services sends [VERIFIED] unless the caller asks otherwise.
+enum PhoneNumberSelection {
+  PHONE_NUMBER_SELECTION_UNSPECIFIED = 0;
+  // Numbers verified for this device.
+  PHONE_NUMBER_SELECTION_VERIFIED = 1;
+  // Numbers provisioned for RCS (rcs_read_option READ_PROVISIONED adds it, READ_PROVISIONED_ONLY sends only it).
+  PHONE_NUMBER_SELECTION_RCS_PROVISIONED = 2;
+}
+
+enum RcsState {
+  RCS_STATE_UNSPECIFIED = 0;
+  RCS_STATE_PROVISIONED = 1;
+}
+
+// Proves the request comes from the Play services instance that owns the Instance ID token.
+message IidTokenAuth {
+  // Play services' Instance ID token for project 745476177629.
+  optional string iid_token = 1;
+  // SHA256withECDSA over "<iid_token>:<seconds>:<nanos>" by Constellation's device key.
+  optional bytes client_signature = 2;
+  // The time the signature covers.
+  optional Timestamp signature_time = 3;
+}
+
+// The app the numbers are read for, so the server can mint an ID token bound to it.
+message RequestInfo {
+  optional string certificate_hash = 1;
+  optional string calling_package = 2;
+  optional string token_nonce = 3;
+}
+
+message GetVerifiedPhoneNumbersRequest {
+  // A random UUID per request.
+  optional string session_id = 1;
+  optional IidTokenAuth iid_token_auth = 2;
+  repeated PhoneNumberSelection selections = 3 [packed = true];
+  optional RequestInfo request_info = 4;
+  // A DroidGuard result for flow "constellation_verify"; Play services 26.45 leaves it out of this RPC by default.
+  optional string droidguard_result = 5;
+}
+
+message VerifiedPhoneNumber {
+  // E.164.
+  optional string phone_number = 1;
+  optional Timestamp verification_time = 2;
+  // A signed statement of the number for RequestInfo's app, when one was asked for.
+  optional string id_token = 3;
+  optional RcsState rcs_state = 4;
+}
+
+message GetVerifiedPhoneNumbersResponse {
+  repeated VerifiedPhoneNumber phone_numbers = 2;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// PhoneDeviceVerification
+
+// The trailer the server adds to an UNAUTHENTICATED answer
+// ("google.internal.communications.phonedeviceverification.v1.errordetail-bin").
+message ErrorDetail {
+  oneof detail {
+    ClockSkew clock_skew = 1;
+  }
+}
+
+// The signature time was too far from the server's clock; Play services signs again with server_time.
+message ClockSkew {
+  optional Timestamp server_time = 1;
+}
+
+message KeyValue {
+  optional string key = 1;
+  optional string value = 2;
+}
+
+// An obfuscated Gaia (Google account) ID.
+message GaiaId {
+  optional string id = 1;
+}
+
+// Which Play services instance and Android user a request comes from.
+message DeviceId {
+  // Play services' Instance ID token for the client project (496232013492).
+  optional string iid_token = 1;
+  // The check-in Android ID of the device (the system user's).
+  optional int64 primary_device_android_id = 2;
+  // UserManager.getSerialNumberForUser of the calling user.
+  optional int64 user_serial = 3;
+  // The check-in Android ID of the calling user.
+  optional int64 user_android_id = 4;
+}
+
+// Integrity signals: a fresh DroidGuard result, or a token the server issued for an earlier one.
+message DeviceSignals {
+  optional string droidguard_result = 1;
+  optional string droidguard_token = 2;
+}
+
+message SimCountries {
+  repeated string network_country_iso = 1;
+  repeated string sim_country_iso = 2;
+}
+
+enum NetworkType {
+  NETWORK_TYPE_UNKNOWN = 0;
+  NETWORK_TYPE_WIFI = 1;
+  NETWORK_TYPE_MOBILE = 2;
+}
+
+enum NetworkConnectionState {
+  NETWORK_CONNECTION_STATE_UNKNOWN = 0;
+  NETWORK_CONNECTION_STATE_CONNECTING = 1;
+  NETWORK_CONNECTION_STATE_CONNECTED = 2;
+  NETWORK_CONNECTION_STATE_DISCONNECTING = 3;
+  NETWORK_CONNECTION_STATE_DISCONNECTED = 4;
+  NETWORK_CONNECTION_STATE_SUSPENDED = 5;
+}
+
+enum NetworkAvailability {
+  NETWORK_AVAILABILITY_UNKNOWN = 0;
+  NETWORK_AVAILABILITY_AVAILABLE = 1;
+  NETWORK_AVAILABILITY_UNAVAILABLE = 2;
+}
+
+message NetworkInfo {
+  optional NetworkType type = 1;
+  optional NetworkConnectionState state = 2;
+  optional NetworkAvailability availability = 3;
+}
+
+enum UserProfileType {
+  USER_PROFILE_TYPE_UNKNOWN = 0;
+  USER_PROFILE_TYPE_REGULAR = 1;
+  USER_PROFILE_TYPE_MANAGED = 2;
+}
+
+enum DeviceType {
+  DEVICE_TYPE_UNKNOWN = 0;
+  DEVICE_TYPE_PHONE = 1;
+}
+
+message ClientInfo {
+  optional DeviceId device_id = 1;
+  // X.509 encoding of the device key's public half (P-256).
+  optional bytes public_key = 2;
+  // "<language>_<COUNTRY>".
+  optional string locale = 3;
+  // Play services' version code divided by 1000 (264531 for 26.45.31).
+  optional int32 gmscore_version = 4;
+  optional string gmscore_version_name = 5;
+  optional int32 sdk_version = 6;
+  optional DeviceSignals device_signals = 8;
+  repeated KeyValue experiments = 9;
+  optional UserProfileType profile_type = 11;
+  repeated GaiaId gaia_ids = 12;
+  optional SimCountries countries = 13;
+  repeated NetworkInfo networks = 14;
+  optional string model = 15;
+  optional string manufacturer = 16;
+  optional DeviceType device_type = 18;
+  optional bool standalone_wearable = 19;
+  optional string fingerprint = 21;
+}
+
+// Proves the request comes from the instance that registered ClientInfo.public_key.
+message ClientAuth {
+  optional DeviceId device_id = 1;
+  // SHA256withECDSA (DER) over "<DeviceId.iid_token>:<seconds>:<nanos>" of signature_time.
+  optional bytes signature = 2;
+  optional Timestamp signature_time = 3;
+}
+
+enum SyncTrigger {
+  SYNC_TRIGGER_UNKNOWN = 0;
+  SYNC_TRIGGER_PERIODIC_CONSENT_CHECK = 1;
+  SYNC_TRIGGER_PERIODIC_REFRESH = 2;
+  SYNC_TRIGGER_SIM_STATE_CHANGED = 3;
+  SYNC_TRIGGER_GAIA_CHANGE_EVENT = 4;
+  SYNC_TRIGGER_USER_SETTINGS = 5;
+  SYNC_TRIGGER_DEBUG_SETTINGS = 6;
+  // An app's verifyPhoneNumber call.
+  SYNC_TRIGGER_API_CALL = 7;
+  SYNC_TRIGGER_REBOOT_CHECKER = 8;
+  SYNC_TRIGGER_SERVER_TRIGGER = 9;
+  SYNC_TRIGGER_FAILURE_RETRY = 10;
+  SYNC_TRIGGER_CONSENT_API_TRIGGER = 11;
+  SYNC_TRIGGER_PNVR_DEVICE_SETTINGS = 12;
+}
+
+message Trigger {
+  optional SyncTrigger trigger = 1;
+}
+
+message RequestHeader {
+  optional ClientInfo client_info = 1;
+  optional ClientAuth client_auth = 2;
+  // A random UUID per verification run, shared by its Sync and Proceed calls.
+  optional string session_id = 3;
+  optional Trigger trigger = 4;
+}
+
+enum PublicKeyStatus {
+  PUBLIC_KEY_STATUS_UNKNOWN = 0;
+  // The server stored ClientInfo.public_key; later requests carry ClientAuth.
+  PUBLIC_KEY_STATUS_ACKED = 1;
+}
+
+message PublicKeyAck {
+  optional PublicKeyStatus status = 1;
+}
+
+message ResponseHeader {
+  optional PublicKeyAck public_key_ack = 1;
+}
+
+// When to come back (target) and the server's clock.
+message SyncTiming {
+  optional Timestamp target_time = 1;
+  optional Timestamp server_time = 2;
+}
+
+// Replaces DroidGuard results in later requests until expire_time.
+message DroidGuardToken {
+  optional string token = 1;
+  optional Timestamp expire_time = 2;
+}
+
+message VerificationToken {
+  optional bytes token = 1;
+  optional Timestamp expire_time = 2;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Verification
+
+enum TelephonyNumberSource {
+  TELEPHONY_NUMBER_SOURCE_UNKNOWN = 0;
+  TELEPHONY_NUMBER_SOURCE_CARRIER = 1;
+  TELEPHONY_NUMBER_SOURCE_UICC = 2;
+  TELEPHONY_NUMBER_SOURCE_IMS = 3;
+}
+
+message TelephonyNumber {
+  optional string number = 1;
+  optional TelephonyNumberSource source = 2;
+}
+
+message SimIds {
+  repeated string imsi = 1;
+  // The SIM's own number, when the phone knows it.
+  optional string msisdn = 2;
+  repeated TelephonyNumber telephony_numbers = 3;
+  optional string iccid = 4;
+}
+
+message SimSlot {
+  optional int32 slot_index = 1;
+  optional int32 subscription_id = 2;
+}
+
+message SimAssociation {
+  optional SimIds sim_ids = 1;
+  repeated GaiaId gaia_ids = 2;
+  optional SimSlot slot = 4;
+}
+
+message Association {
+  oneof association {
+    SimAssociation sim = 1;
+  }
+}
+
+enum VerificationState {
+  VERIFICATION_STATE_UNKNOWN = 0;
+  VERIFICATION_STATE_NONE = 1;
+  VERIFICATION_STATE_PENDING = 2;
+  VERIFICATION_STATE_VERIFIED = 3;
+}
+
+enum ChallengeType {
+  CHALLENGE_TYPE_UNKNOWN = 0;
+  CHALLENGE_TYPE_MO_SMS = 1;
+  CHALLENGE_TYPE_MT_SMS = 2;
+  CHALLENGE_TYPE_CARRIER_ID = 3;
+  CHALLENGE_TYPE_IMSI_LOOKUP = 5;
+  CHALLENGE_TYPE_REGISTERED_SMS = 7;
+  CHALLENGE_TYPE_FLASH_CALL = 8;
+  CHALLENGE_TYPE_TS43 = 11;
+}
+
+message VerifiedInfo {
+  optional string phone_number = 1;
+  optional Timestamp verification_time = 2;
+  optional ChallengeType method = 6;
+}
+
+message ChallengeId {
+  optional string id = 1;
+}
+
+message MoChallengePort {
+  optional int32 port = 1;
+}
+
+// Send body to destination (as a data SMS to port when one is given), then report the result.
+message MoChallenge {
+  optional string destination = 1;
+  optional MoChallengePort data_port = 3;
+  optional string body = 4;
+  // Comma-separated milliseconds between Proceed polls after sending.
+  optional string ping_intervals = 5;
+  optional string body_without_persisting = 6;
+}
+
+// An EAP-AKA challenge for TelephonyManager.getIccAuthentication(app_type, auth_type, challenge).
+message CarrierIdChallenge {
+  // Base64; starts with "[ts43]" when the server wants a TS.43 temporary token instead.
+  optional string challenge = 3;
+  optional int32 auth_type = 5;
+  optional int32 app_type = 6;
+}
+
+// Wait for an incoming SMS whose body contains match_text.
+message MtChallenge {
+  optional string match_text = 1;
+}
+
+message RegisteredSmsHash {
+  optional bytes hash = 1;
+}
+
+message RegisteredSmsChallenge {
+  repeated RegisteredSmsHash hashes = 1;
+}
+
+message Challenge {
+  optional ChallengeId challenge_id = 1;
+  optional ChallengeType type = 2;
+  oneof details {
+    MoChallenge mo = 3;
+    CarrierIdChallenge carrier_id = 4;
+    MtChallenge mt = 6;
+    RegisteredSmsChallenge registered_sms = 7;
+  }
+  // target_time is when the challenge expires.
+  optional SyncTiming expiry = 5;
+  // Flash call (8) and TS.43 (12) challenges are not declared; they are kept as unknown fields.
+}
+
+message PendingInfo {
+  optional Challenge challenge = 2;
+}
+
+enum UnverifiedReason {
+  UNVERIFIED_REASON_UNKNOWN = 0;
+  UNVERIFIED_REASON_THROTTLED = 1;
+  UNVERIFIED_REASON_FAILED = 2;
+  UNVERIFIED_REASON_SKIPPED = 3;
+  UNVERIFIED_REASON_NOT_REQUIRED = 4;
+  UNVERIFIED_REASON_PHONE_NUMBER_ENTRY_REQUIRED = 5;
+  UNVERIFIED_REASON_INELIGIBLE = 6;
+  UNVERIFIED_REASON_DENIED = 7;
+  UNVERIFIED_REASON_NOT_IN_SERVICE = 8;
+}
+
+message UnverifiedInfo {
+  optional UnverifiedReason reason = 1;
+  optional SyncTiming retry = 2;
+  optional ChallengeType method = 3;
+}
+
+message OperatorInfo {
+  optional string country_iso = 1;
+  optional string operator_code = 2;
+  optional string name = 3;
+  optional uint32 inactive_millis = 4;
+}
+
+enum PhoneType {
+  PHONE_TYPE_UNKNOWN = 0;
+  PHONE_TYPE_GSM = 1;
+  PHONE_TYPE_CDMA = 2;
+  PHONE_TYPE_SIP = 3;
+}
+
+// Several TelephonyInfo fields are a no/yes pair.
+enum Capability {
+  CAPABILITY_UNKNOWN = 0;
+  CAPABILITY_NO = 1;
+  CAPABILITY_YES = 2;
+}
+
+enum SmsCapability {
+  SMS_CAPABILITY_UNKNOWN = 0;
+  SMS_CAPABILITY_NOT_CAPABLE = 1;
+  SMS_CAPABILITY_CAPABLE = 2;
+  // Play services lacks READ_SMS or SEND_SMS.
+  SMS_CAPABILITY_NO_PERMISSION = 3;
+  // DISALLOW_SMS user restriction.
+  SMS_CAPABILITY_RESTRICTED = 4;
+}
+
+enum SimReadiness {
+  SIM_READINESS_UNKNOWN = 0;
+  SIM_READINESS_NOT_READY = 1;
+  SIM_READINESS_READY = 2;
+}
+
+message TelephonyInfo {
+  optional PhoneType phone_type = 1;
+  optional string group_id_level1 = 2;
+  optional OperatorInfo sim_operator = 3;
+  optional OperatorInfo network_operator = 4;
+  optional Capability roaming = 5;
+  optional SmsCapability sms_capability = 7;
+  optional int32 active_subscription_count = 8;
+  optional int32 max_subscription_count = 9;
+  optional Capability eap_aka_capable = 11;
+  optional Capability send_sms_without_confirmation = 12;
+  optional SimReadiness sim_state = 13;
+  optional string imei = 15;
+  optional bool embedded = 21;
+  optional int64 carrier_id = 25;
+}
+
+message AppSmsToken {
+  // SmsManager.createAppSpecificSmsToken: an MT challenge SMS carrying it reaches Play services without RECEIVE_SMS.
+  optional string token = 2;
+}
+
+message ClientCapabilities {
+  // Preferred challenge methods; Play services 26.45 sends none by default.
+  repeated ChallengeType preferred_methods = 1 [packed = true];
+  optional AppSmsToken app_sms_token = 2;
+}
+
+message IdTokenRequestInfo {
+  optional string certificate_hash = 1;
+  optional string token_nonce = 2;
+}
+
+message ImsiRequestInfo {
+  optional string imsi = 1;
+  optional string value = 2;
+}
+
+// The app request a verification belongs to (VerifyPhoneNumberRequest).
+message ApiRequestInfo {
+  optional string policy_id = 1;
+  optional int64 request_value = 2;
+  optional IdTokenRequestInfo id_token_request = 3;
+  optional string calling_package = 4;
+  repeated ImsiRequestInfo imsi_requests = 5;
+}
+
+// One SIM's verification, as the client proposes it and the server answers it.
+message Verification {
+  optional Association association = 1;
+  optional VerificationState state = 2;
+  oneof info {
+    VerifiedInfo verified = 3;
+    PendingInfo pending = 4;
+    UnverifiedInfo unverified = 9;
+  }
+  optional TelephonyInfo telephony = 5;
+  // The request's extras on the way out; the server's results (such as "id_token") on the way back.
+  repeated KeyValue params = 6;
+  optional ClientCapabilities capabilities = 7;
+  optional ApiRequestInfo api_request = 8;
+}
+
+message SyncRequest {
+  repeated Verification verifications = 3;
+  optional RequestHeader header = 4;
+  // Tokens of earlier verifications; not sent for app calls (trigger 7) or consent triggers (11).
+  repeated VerificationToken verification_tokens = 5;
+}
+
+message RpcStatus {
+  optional int32 code = 1;
+  optional string message = 3;
+}
+
+message VerificationResult {
+  optional Verification verification = 1;
+  optional RpcStatus status = 2;
+}
+
+message SyncResponse {
+  repeated VerificationResult results = 1;
+  optional SyncTiming next_sync = 2;
+  optional ResponseHeader header = 3;
+  optional DroidGuardToken droidguard_token = 4;
+  repeated VerificationToken verification_tokens = 5;
+}
+
+message MtChallengeResponse {
+  optional string body = 1;
+  optional string sender = 2;
+}
+
+enum CarrierIdError {
+  CARRIER_ID_ERROR_UNKNOWN = 0;
+  CARRIER_ID_ERROR_NOT_SUPPORTED = 1;
+  CARRIER_ID_ERROR_MAX_ATTEMPTS = 2;
+  CARRIER_ID_ERROR_NULL_RESPONSE = 3;
+  CARRIER_ID_ERROR_NO_API = 4;
+  CARRIER_ID_ERROR_NO_SIM_ASSOCIATION = 5;
+  CARRIER_ID_ERROR_SUBSCRIPTION_NOT_FOUND = 6;
+  CARRIER_ID_ERROR_OTHER = 7;
+}
+
+message CarrierIdChallengeResponse {
+  // getIccAuthentication's answer (Base64).
+  optional string response = 3;
+  optional CarrierIdError error = 4;
+}
+
+enum MoSmsStatus {
+  MO_SMS_STATUS_UNKNOWN = 0;
+  MO_SMS_STATUS_SENT = 1;
+  MO_SMS_STATUS_FAILED = 2;
+  MO_SMS_STATUS_INACTIVE_SUBSCRIPTION = 3;
+  MO_SMS_STATUS_NO_SMS_MANAGER = 4;
+}
+
+message MoChallengeResponse {
+  optional MoSmsStatus status = 1;
+  // The sent PendingIntent's result code.
+  optional int64 result_code = 2;
+  // SmsManager.EXTRA_MMS_ERROR-style error code, when one came back.
+  optional int64 error_code = 3;
+}
+
+message ChallengeResponse {
+  oneof response {
+    MtChallengeResponse mt = 1;
+    CarrierIdChallengeResponse carrier_id = 2;
+    MoChallengeResponse mo = 3;
+  }
+}
+
+message ProceedRequest {
+  optional Verification verification = 2;
+  optional ChallengeResponse challenge_response = 3;
+  optional RequestHeader header = 4;
+}
+
+message ProceedResponse {
+  optional Verification verification = 1;
+  optional ResponseHeader header = 2;
+  optional SyncTiming next_sync = 3;
+  optional DroidGuardToken droidguard_token = 4;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Consent
+
+enum ConsentClient {
+  CONSENT_CLIENT_UNKNOWN = 0;
+  CONSENT_CLIENT_CONSTELLATION = 1;
+  CONSENT_CLIENT_RCS = 2;
+  CONSENT_CLIENT_ONE_TIME_VERIFICATION = 3;
+}
+
+enum ConsentValue {
+  CONSENT_VALUE_UNKNOWN = 0;
+  CONSENT_VALUE_CONSENTED = 1;
+  CONSENT_VALUE_NO_CONSENT = 2;
+  CONSENT_VALUE_EXPIRED = 3;
+}
+
+enum PnvConsentSource {
+  PNV_CONSENT_SOURCE_UNSPECIFIED = 0;
+  PNV_CONSENT_SOURCE_ANDROID_DEVICE_SETTINGS = 1;
+  PNV_CONSENT_SOURCE_GAIA_USERNAME_RECOVERY = 2;
+  PNV_CONSENT_SOURCE_AOB_SETUP_WIZARD = 3;
+  PNV_CONSENT_SOURCE_MINUTEMAID_JS_BRIDGE = 4;
+  PNV_CONSENT_SOURCE_GAIA_WEB_JS_BRIDGE = 5;
+  // Google Messages' profile ("am_profiles") consent.
+  PNV_CONSENT_SOURCE_AM_PROFILES = 6;
+  PNV_CONSENT_SOURCE_MEET_ON_DEMAND_CONSENT = 7;
+  PNV_CONSENT_SOURCE_GPAY_ON_DEMAND_CONSENT = 8;
+}
+
+enum PnvConsentVersion {
+  PNV_CONSENT_VERSION_UNKNOWN = 0;
+  PNV_CONSENT_VERSION_PHONE_VERIFICATION_DEFAULT = 1;
+  PNV_CONSENT_VERSION_PHONE_VERIFICATION_MESSAGES_CALLS_V1 = 2;
+  PNV_CONSENT_VERSION_PHONE_VERIFICATION_INTL_SMS_CALLS = 3;
+  PNV_CONSENT_VERSION_PHONE_VERIFICATION_REACHABILITY_INTL_SMS_CALLS = 4;
+}
+
+message DeviceConsent {
+  optional ConsentValue value = 2;
+  optional int32 variant = 3;
+}
+
+message ClientConsent {
+  optional ConsentClient client = 1;
+  optional ConsentValue value = 2;
+}
+
+message GetConsentRequest {
+  // Only iid_token is set.
+  optional DeviceId device_id = 1;
+  repeated GaiaId gaia_ids = 2;
+  // Without ClientAuth; DroidGuard rpc "getConsent".
+  optional RequestHeader header = 4;
+  repeated KeyValue params = 5;
+  optional ConsentClient client = 6;
+  optional ApiRequestInfo api_request = 7;
+  // Play services always sets it.
+  optional bool include_client_consents = 8;
+  optional string imei = 9;
+  optional bool include_permission_info = 10;
+}
+
+message GetConsentResponse {
+  optional DeviceConsent device_consent = 1;
+  optional SyncTiming next_check = 5;
+  repeated ClientConsent client_consents = 8;
+  optional DroidGuardToken droidguard_token = 9;
+}
+
+// The phone number verification consent an app collected (Asterism with is_pnv_consent).
+message PnvConsent {
+  optional ConsentValue value = 1;
+  optional PnvConsentSource source = 2;
+  optional PnvConsentVersion version = 3;
+}
+
+message SetConsentRequest {
+  // Without ClientAuth; DroidGuard rpc "setConsent".
+  optional RequestHeader header = 1;
+  optional DeviceConsent device_consent = 3;
+  optional ConsentClient client = 4;
+  optional bytes audit_token = 6;
+  repeated KeyValue params = 7;
+  oneof consent {
+    PnvConsent pnv_consent = 10;
+  }
+}
+
+message SetConsentResponse {
+}

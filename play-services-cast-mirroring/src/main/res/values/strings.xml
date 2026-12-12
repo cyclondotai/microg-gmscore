@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  ~ SPDX-FileCopyrightText: 2026 microG Project Team
+  ~ SPDX-License-Identifier: Apache-2.0
+  -->
+<resources xmlns:xliff="urn:oasis:names:tc:xliff:document:1.2">
+    <string name="cast_mirroring_channel">Screen casting</string>
+    <string name="cast_mirroring_title">Casting screen</string>
+    <string name="cast_mirroring_stop">Disconnect</string>
+    <string name="cast_mirroring_disconnected">Disconnected from <xliff:g example="Living Room TV">%1$s</xliff:g></string>
+    <string name="cast_mirroring_failed">Couldn\'t cast the screen to <xliff:g example="Living Room TV">%1$s</xliff:g></string>
+</resources>

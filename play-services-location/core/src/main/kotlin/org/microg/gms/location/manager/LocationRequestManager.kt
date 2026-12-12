@@ -1,3 +1,4 @@
+// Modified by Cyclon in 2026: Fast-binder classification and deadline-driven high-accuracy checks.
 /*
  * SPDX-FileCopyrightText: 2023 microG Project Team
  * SPDX-License-Identifier: Apache-2.0
@@ -17,6 +18,7 @@ import android.os.Build.VERSION.SDK_INT
 import android.util.Log
 import androidx.annotation.GuardedBy
 import androidx.core.content.ContextCompat
+import androidx.core.content.getSystemService
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.lifecycleScope
@@ -24,7 +26,9 @@ import com.google.android.gms.location.*
 import com.google.android.gms.location.Granularity.*
 import com.google.android.gms.location.Priority.*
 import com.google.android.gms.location.internal.ClientIdentity
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.microg.gms.location.GranularityUtil
@@ -35,6 +39,7 @@ import org.microg.gms.utils.IntentCacheManager
 import org.microg.gms.utils.WorkSourceUtil
 import java.io.PrintWriter
 import kotlin.math.max
+import kotlin.math.min
 
 class LocationRequestManager(private val context: Context, override val lifecycle: Lifecycle, private val postProcessor: LocationPostProcessor, private val database: LocationAppsDatabase = LocationAppsDatabase(context), private val requestDetailsUpdatedCallback: () -> Unit) :
     IBinder.DeathRecipient, LifecycleOwner {
@@ -47,12 +52,27 @@ class LocationRequestManager(private val context: Context, override val lifecycl
         private set
     var intervalMillis: Long = Long.MAX_VALUE
         private set
+    var hasFastBinderRequest: Boolean = false
+        private set
+    var hasNonOneShotFastRequest: Boolean = false
+        private set
+    var hasOneShotRequest: Boolean = false
+        private set
+    var oneShotDeadlineElapsedMs: Long = Long.MAX_VALUE
+        private set
+    var oneShotMaxUpdateAgeMillis: Long = Long.MAX_VALUE
+        private set
     var workSource = WorkSource()
         private set
+    var gpsWorkSource = WorkSource()
+        private set
+    var networkWorkSource = WorkSource()
+        private set
+    private var nearestFiniteDeadlineMs: Long = Long.MAX_VALUE
     private var grantedPermissions: List<Int> = locationPermissions.map { ContextCompat.checkSelfPermission(context, it) }
     private var permissionChanged: Boolean = false
     private var requestDetailsUpdated = false
-    private var checkingWhileHighAccuracy = false
+    private var highAccuracyCheckJob: Job? = null
 
     private val appOpsLock = Any()
     @GuardedBy("appOpsLock")
@@ -71,11 +91,28 @@ class LocationRequestManager(private val context: Context, override val lifecycl
         }
     }
 
-    suspend fun add(binder: IBinder, clientIdentity: ClientIdentity, callback: ILocationCallback, request: LocationRequest, lastLocationCapsule: LastLocationCapsule) {
-        update(null, binder, clientIdentity, callback, request, lastLocationCapsule)
+    suspend fun add(
+        binder: IBinder,
+        clientIdentity: ClientIdentity,
+        callback: ILocationCallback,
+        request: LocationRequest,
+        lastLocationCapsule: LastLocationCapsule,
+        isCurrentLocation: Boolean = false,
+        isInternalSampler: Boolean = false,
+    ) {
+        update(null, binder, clientIdentity, callback, request, lastLocationCapsule, isCurrentLocation, isInternalSampler)
     }
 
-    suspend fun update(oldBinder: IBinder?, binder: IBinder, clientIdentity: ClientIdentity, callback: ILocationCallback, request: LocationRequest, lastLocationCapsule: LastLocationCapsule): Boolean {
+    suspend fun update(
+        oldBinder: IBinder?,
+        binder: IBinder,
+        clientIdentity: ClientIdentity,
+        callback: ILocationCallback,
+        request: LocationRequest,
+        lastLocationCapsule: LastLocationCapsule,
+        isCurrentLocation: Boolean = false,
+        isInternalSampler: Boolean = false,
+    ): Boolean {
         var new = false
         lock.withLock {
             try {
@@ -86,7 +123,8 @@ class LocationRequestManager(private val context: Context, override val lifecycl
             val holder = binderRequests.remove(oldBinder)
             new = holder == null
             try {
-                val startedHolder = holder?.update(callback, request) ?: LocationRequestHolder(context, clientIdentity, request, callback, null).start().also {
+                val startedHolder = holder?.update(callback, request, isCurrentLocation, isInternalSampler)
+                    ?: LocationRequestHolder(context, clientIdentity, request, callback, null, isCurrentLocation, isInternalSampler).start().also {
                     var effectiveGranularity = it.effectiveGranularity
                     if (effectiveGranularity == GRANULARITY_FINE && database.getForceCoarse(it.clientIdentity.packageName) && !clientIdentity.isSelfUser()) effectiveGranularity = GRANULARITY_COARSE
                     val lastLocation = lastLocationCapsule.getLocation(effectiveGranularity, request.maxUpdateAgeMillis)
@@ -189,23 +227,79 @@ class LocationRequestManager(private val context: Context, override val lifecycl
         notifyRequestDetailsUpdated()
     }
 
-    private fun recalculateRequests() {
+    private fun recalculateRequests(fromPeriodicCheck: Boolean = false) {
         val merged = binderRequests.values + pendingIntentRequests.values
         val newGranularity = merged.maxOfOrNull { it.effectiveGranularity } ?: GRANULARITY_PERMISSION_LEVEL
         val newPriority = merged.minOfOrNull { it.effectivePriority } ?: PRIORITY_PASSIVE
         val newIntervalMillis = merged.minOfOrNull { it.intervalMillis } ?: Long.MAX_VALUE
-        val newWorkSource = WorkSource()
-        for (holder in merged) {
-            newWorkSource.add(holder.workSource)
+        val newHasFastBinder = binderRequests.values.any {
+            !it.isOneShot &&
+                !it.isInternalSampler &&
+                !it.clientIdentity.isSelfProcess() &&
+                it.effectivePriority == PRIORITY_HIGH_ACCURACY &&
+                it.effectiveGranularity == GRANULARITY_FINE &&
+                it.intervalMillis <= LocationPowerPolicy.CONTINUOUS_GPS_THRESHOLD_MS
         }
-        if (newPriority == PRIORITY_HIGH_ACCURACY && priority != PRIORITY_HIGH_ACCURACY) lifecycleScope.launchWhenStarted { checkWhileHighAccuracy() }
-        if (newPriority != priority || newGranularity != granularity || newIntervalMillis != intervalMillis || newWorkSource != workSource || permissionChanged) {
+        val newHasNonOneShotFast = merged.any {
+            !it.isOneShot &&
+                !it.isInternalSampler &&
+                it.effectivePriority == PRIORITY_HIGH_ACCURACY &&
+                it.effectiveGranularity == GRANULARITY_FINE &&
+                it.intervalMillis <= LocationPowerPolicy.CONTINUOUS_GPS_THRESHOLD_MS
+        }
+        val oneShots = binderRequests.values.filter {
+            it.effectivePriority == PRIORITY_HIGH_ACCURACY &&
+                it.effectiveGranularity == GRANULARITY_FINE &&
+                it.isOneShot
+        }
+        val newHasOneShot = oneShots.isNotEmpty()
+        // Use the latest active one-shot deadline so an earlier short one-shot expiring does not
+        // prematurely cut off or cool down a coexisting longer one-shot.
+        val newOneShotDeadline = oneShots.maxOfOrNull { it.deadlineElapsedMs } ?: Long.MAX_VALUE
+        val newOneShotMaxUpdateAge = oneShots.minOfOrNull { it.maxUpdateAgeMillis } ?: Long.MAX_VALUE
+        val newWorkSource = WorkSource()
+        val newGpsWorkSource = WorkSource()
+        val newNetworkWorkSource = WorkSource()
+        for (holder in merged) {
+            safeAddWorkSource(newWorkSource, holder.workSource, holder.clientIdentity)
+            if (holder.effectivePriority == PRIORITY_HIGH_ACCURACY && holder.effectiveGranularity == GRANULARITY_FINE) {
+                safeAddWorkSource(newGpsWorkSource, holder.workSource, holder.clientIdentity)
+            }
+            if (holder.effectivePriority < PRIORITY_PASSIVE) {
+                safeAddWorkSource(newNetworkWorkSource, holder.workSource, holder.clientIdentity)
+            }
+        }
+        val newNearestDeadline = merged.filter { it.hasFiniteDuration }.minOfOrNull { it.deadlineElapsedMs } ?: Long.MAX_VALUE
+        val deadlineChanged = newNearestDeadline != nearestFiniteDeadlineMs
+        nearestFiniteDeadlineMs = newNearestDeadline
+        val changed = newPriority != priority || newGranularity != granularity || newIntervalMillis != intervalMillis ||
+            newHasFastBinder != hasFastBinderRequest || newHasNonOneShotFast != hasNonOneShotFastRequest ||
+            newHasOneShot != hasOneShotRequest ||
+            newOneShotDeadline != oneShotDeadlineElapsedMs || newOneShotMaxUpdateAge != oneShotMaxUpdateAgeMillis ||
+            newWorkSource != workSource || newGpsWorkSource != gpsWorkSource || newNetworkWorkSource != networkWorkSource ||
+            permissionChanged
+        if (changed) {
             priority = newPriority
             granularity = newGranularity
             intervalMillis = newIntervalMillis
+            hasFastBinderRequest = newHasFastBinder
+            hasNonOneShotFastRequest = newHasNonOneShotFast
+            hasOneShotRequest = newHasOneShot
+            oneShotDeadlineElapsedMs = newOneShotDeadline
+            oneShotMaxUpdateAgeMillis = newOneShotMaxUpdateAge
             workSource = newWorkSource
+            gpsWorkSource = newGpsWorkSource
+            networkWorkSource = newNetworkWorkSource
             requestDetailsUpdated = true
             permissionChanged = false
+        }
+        if (priority == PRIORITY_HIGH_ACCURACY) {
+            if (!fromPeriodicCheck && (highAccuracyCheckJob?.isActive != true || deadlineChanged)) {
+                restartHighAccuracyCheck()
+            }
+        } else if (!fromPeriodicCheck) {
+            highAccuracyCheckJob?.cancel()
+            highAccuracyCheckJob = null
         }
     }
 
@@ -279,20 +373,28 @@ class LocationRequestManager(private val context: Context, override val lifecycl
                 }
             }
             if (pendingIntentsToRemove.isNotEmpty() || bindersToRemove.isNotEmpty() || permissionChanged) {
-                recalculateRequests()
+                recalculateRequests(fromPeriodicCheck = true)
             }
         }
         notifyRequestDetailsUpdated()
     }
 
-    private suspend fun checkWhileHighAccuracy() {
-        if (checkingWhileHighAccuracy) return
-        checkingWhileHighAccuracy = true
-        while (priority == PRIORITY_HIGH_ACCURACY) {
-            check()
-            delay(1000)
+    private suspend fun nextCheckDelayMillis(): Long = lock.withLock {
+        val merged = binderRequests.values + pendingIntentRequests.values
+        val nearestFinite = merged.filter { it.hasFiniteDuration }.minOfOrNull { it.timePendingMillis }
+        val screenOn = runCatching { context.getSystemService<PowerManager>()?.isInteractive }.getOrNull() ?: true
+        highAccuracyCheckDelayMs(screenOn, nearestFinite)
+    }
+
+    private fun restartHighAccuracyCheck() {
+        highAccuracyCheckJob?.cancel()
+        highAccuracyCheckJob = lifecycleScope.launchWhenStarted {
+            while (isActive && priority == PRIORITY_HIGH_ACCURACY) {
+                check()
+                if (priority != PRIORITY_HIGH_ACCURACY) break
+                delay(nextCheckDelayMillis())
+            }
         }
-        checkingWhileHighAccuracy = false
     }
 
     private fun notifyRequestDetailsUpdated() {
@@ -303,6 +405,8 @@ class LocationRequestManager(private val context: Context, override val lifecycl
     }
 
     fun stop() {
+        highAccuracyCheckJob?.cancel()
+        highAccuracyCheckJob = null
         binderRequests.clear()
         pendingIntentRequests.clear()
         recalculateRequests()
@@ -340,6 +444,41 @@ class LocationRequestManager(private val context: Context, override val lifecycl
             if (SDK_INT >= 29) Manifest.permission.ACCESS_BACKGROUND_LOCATION else null
         )
         const val CACHE_TYPE = 1
+        const val HIGH_ACCURACY_CHECK_SCREEN_ON_MS = 30_000L
+        const val HIGH_ACCURACY_CHECK_SCREEN_OFF_MS = 300_000L
+        const val HIGH_ACCURACY_CHECK_MIN_MS = 500L
+
+        internal fun buildTrustedWorkSource(
+            context: Context,
+            clientIdentity: ClientIdentity,
+            requestedWorkSource: WorkSource?,
+        ): WorkSource {
+            val allowCallerWorkSource = clientIdentity.isSelfUser() ||
+                clientIdentity.uid == Process.SYSTEM_UID ||
+                runCatching {
+                    context.checkPermission(Manifest.permission.UPDATE_DEVICE_STATS, clientIdentity.pid, clientIdentity.uid) == PackageManager.PERMISSION_GRANTED
+                }.getOrDefault(false)
+            val ws = if (allowCallerWorkSource && requestedWorkSource != null) WorkSource(requestedWorkSource) else WorkSource()
+            if (!clientIdentity.isSelfUser()) {
+                WorkSourceUtil.add(ws, clientIdentity.uid, clientIdentity.packageName)
+            }
+            return ws
+        }
+
+        private fun safeAddWorkSource(target: WorkSource, source: WorkSource, clientIdentity: ClientIdentity) {
+            // Android throws IllegalArgumentException when merging UID-only and named WorkSource entries.
+            runCatching { target.add(source) }.onFailure {
+                if (!clientIdentity.isSelfUser()) {
+                    runCatching { WorkSourceUtil.add(target, clientIdentity.uid, clientIdentity.packageName) }
+                }
+            }
+        }
+
+        internal fun highAccuracyCheckDelayMs(screenOn: Boolean, nearestFiniteRemainingMs: Long?): Long {
+            val base = if (screenOn) HIGH_ACCURACY_CHECK_SCREEN_ON_MS else HIGH_ACCURACY_CHECK_SCREEN_OFF_MS
+            if (nearestFiniteRemainingMs == null) return base
+            return min(base, nearestFiniteRemainingMs.coerceAtLeast(HIGH_ACCURACY_CHECK_MIN_MS))
+        }
 
         private class LocationRequestHolderParcelable(
             val clientIdentity: ClientIdentity,
@@ -387,7 +526,9 @@ class LocationRequestManager(private val context: Context, override val lifecycl
             val clientIdentity: ClientIdentity,
             private var request: LocationRequest,
             private var callback: ILocationCallback?,
-            private val pendingIntent: PendingIntent?
+            private val pendingIntent: PendingIntent?,
+            private var isCurrentLocation: Boolean = false,
+            var isInternalSampler: Boolean = false,
         ) {
             private var start = SystemClock.elapsedRealtime()
             private var updates = 0
@@ -416,22 +557,37 @@ class LocationRequestManager(private val context: Context, override val lifecycl
                 get() = max(max(request.maxUpdateDelayMillis, intervalMillis), 0L)
             val intervalMillis: Long
                 get() = request.intervalMillis
+            val maxUpdateAgeMillis: Long
+                get() = request.maxUpdateAgeMillis
             val updatesPending: Int
                 get() = request.maxUpdates - updates
+            val hasFiniteDuration: Boolean
+                get() = request.durationMillis != Long.MAX_VALUE
+            val isOneShot: Boolean
+                get() = isCurrentLocation || request.maxUpdates == 1
+            val deadlineElapsedMs: Long
+                get() = if (request.durationMillis == Long.MAX_VALUE || request.durationMillis >= Long.MAX_VALUE - start) Long.MAX_VALUE else start + request.durationMillis
             val timePendingMillis: Long
-                get() = request.durationMillis - (SystemClock.elapsedRealtime() - start)
-            var workSource: WorkSource = WorkSource(request.workSource).also { if (!clientIdentity.isSelfUser()) WorkSourceUtil.add(it, clientIdentity.uid, clientIdentity.packageName) }
+                get() = if (request.durationMillis == Long.MAX_VALUE) Long.MAX_VALUE else request.durationMillis - (SystemClock.elapsedRealtime() - start)
+            var workSource: WorkSource = buildTrustedWorkSource(context, clientIdentity, request.workSource)
                 private set
             val effectiveHighPower: Boolean
                 get() = request.intervalMillis < 60000 || effectivePriority == PRIORITY_HIGH_ACCURACY
 
-            fun update(callback: ILocationCallback, request: LocationRequest): LocationRequestHolder {
+            fun update(
+                callback: ILocationCallback,
+                request: LocationRequest,
+                isCurrentLocation: Boolean = false,
+                isInternalSampler: Boolean = false,
+            ): LocationRequestHolder {
                 val changedGranularity = request.granularity != this.request.granularity || request.granularity == GRANULARITY_PERMISSION_LEVEL
                 this.callback = callback
                 this.request = request
+                this.isCurrentLocation = isCurrentLocation
+                this.isInternalSampler = isInternalSampler
                 this.start = SystemClock.elapsedRealtime()
                 this.updates = 0
-                this.workSource = WorkSource(request.workSource).also { if (!clientIdentity.isSelfUser()) WorkSourceUtil.add(it, clientIdentity.uid, clientIdentity.packageName) }
+                this.workSource = buildTrustedWorkSource(context, clientIdentity, request.workSource)
                 if (changedGranularity) {
                     if (!context.checkAppOpForEffectiveGranularity(clientIdentity, effectiveGranularity)) throw RuntimeException("Lack of permission")
                 }

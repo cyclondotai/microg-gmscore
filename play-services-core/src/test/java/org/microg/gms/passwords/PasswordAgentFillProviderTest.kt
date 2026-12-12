@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package org.microg.gms.passwords
 
-import android.app.KeyguardManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.ContextWrapper
@@ -256,67 +255,120 @@ class PasswordAgentFillProviderTest {
         assertFalse(target.valid(context))
     }
 
-    private fun authentication(fill: PasswordAgentFillRequest, use: (() -> Boolean) -> Unit = { fail("Must await native authentication") }): PendingIntent {
-        val identity = Binder.clearCallingIdentity()
-        return try { PasswordAgentAuthenticationRequests.prepare(context, fill, use = use) }
-        finally { Binder.restoreCallingIdentity(identity) }
+    @Test fun statusRequiresCoreCallerAndReportsDeviceVaultAndSaveV1() {
+        val reply = provider.call("status", null, null)
+        assertFalse(reply.getBoolean("has_synced_account"))
+        assertTrue(reply.getStringArrayList("synced_accounts").orEmpty().isEmpty())
+        assertTrue(reply.getBoolean("device_vault_available"))
+        assertTrue(reply.getBoolean("save_v1"))
+        assertEquals(1, PasswordFillBinderIdentityShadow.clears)
+        assertEquals(1, PasswordFillBinderIdentityShadow.restores)
+
+        ShadowBinder.setCallingUid(targetUid)
+        assertThrows(SecurityException::class.java) { provider.call("status", null, null) }
+        ShadowBinder.setCallingUid(coreUid)
     }
 
-    @Test fun strictAuthenticationHasNoUnlockedOrNoScreenLockFallback() {
-        val lock = shadowOf(context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager)
-        lock.setIsDeviceSecure(false)
-        lock.setIsDeviceLocked(false)
-        lock.setKeyguardLocked(false)
-        val request = PasswordAgentFillRequest.from(context, input())
-        assertThrows(SecurityException::class.java) { authentication(request) }
-        lock.setIsDeviceSecure(true)
-        lock.setIsDeviceLocked(true)
-        assertThrows(SecurityException::class.java) { authentication(request) }
-        lock.setIsDeviceLocked(false)
-        lock.setKeyguardLocked(true)
-        assertThrows(SecurityException::class.java) { authentication(request) }
+    @Test fun saveRejectsExcludedInstalledPackageBrowserWithoutOriginAndNonCoreCallerAndZeroesPassword() {
+        val cert = MessageDigest.getInstance("SHA-256").digest(signature.toByteArray())
+        // Install an excluded package so PasswordAgentFillTarget.from succeeds and EXCLUDED_PACKAGES is exercised.
+        val excludedUid = 10444
+        shadowOf(context.packageManager).installPackage(PackageInfo().apply {
+            packageName = "com.cyclon.app"
+            applicationInfo = ApplicationInfo().apply { packageName = "com.cyclon.app"; uid = excludedUid }
+            signingInfo = SigningInfo().also { shadowOf(it).setSignatures(arrayOf(signature)) }
+        })
+        val excludedSecret = "super-secret".toCharArray()
+        val excludedExtras = Bundle().apply {
+            putString("package", "com.cyclon.app")
+            putInt("uid", excludedUid)
+            putByteArray("certificate", cert)
+            putString("username", "alice@example.com")
+            putCharArray("password", excludedSecret)
+        }
+        assertThrows(SecurityException::class.java) { provider.call("save", null, excludedExtras) }
+        assertTrue(excludedSecret.all { it == '\u0000' })
+        assertFalse(excludedExtras.containsKey("password"))
+        assertEquals(1, PasswordFillBinderIdentityShadow.clears)
+        assertEquals(1, PasswordFillBinderIdentityShadow.restores)
+
+        // Chrome without web_origin must be rejected (never saved under android://...@com.android.chrome/).
+        val chromeUid = 10445
+        shadowOf(context.packageManager).installPackage(PackageInfo().apply {
+            packageName = "com.android.chrome"
+            applicationInfo = ApplicationInfo().apply { packageName = "com.android.chrome"; uid = chromeUid }
+            signingInfo = SigningInfo().also { shadowOf(it).setSignatures(arrayOf(signature)) }
+        })
+        val chromeSecret = "chrome-secret".toCharArray()
+        val chromeExtras = Bundle().apply {
+            putString("package", "com.android.chrome")
+            putInt("uid", chromeUid)
+            putByteArray("certificate", cert)
+            putString("username", "alice@example.com")
+            putCharArray("password", chromeSecret)
+        }
+        assertThrows(SecurityException::class.java) { provider.call("save", null, chromeExtras) }
+        assertTrue(chromeSecret.all { it == '\u0000' })
+        assertFalse(chromeExtras.containsKey("password"))
+
+        // Non-Core caller is rejected before broker and still has its supplied password buffer scrubbed.
+        val nonCoreSecret = "caller-secret".toCharArray()
+        val nonCoreExtras = Bundle().apply { putCharArray("password", nonCoreSecret) }
+        ShadowBinder.setCallingUid(targetUid)
+        assertThrows(SecurityException::class.java) { provider.call("save", null, nonCoreExtras) }
+        ShadowBinder.setCallingUid(coreUid)
+        assertTrue(nonCoreSecret.all { it == '\u0000' })
+        assertFalse(nonCoreExtras.containsKey("password"))
     }
 
-    @Test fun strictAuthenticationIsImmutableOneShotRequestBoundAndCancelledWithFill() {
-        val lock = shadowOf(context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager)
-        lock.setIsDeviceSecure(true)
-        lock.setIsDeviceLocked(false)
-        lock.setKeyguardLocked(false)
-        val request = PasswordAgentFillRequest.from(context, input())
-        PasswordAgentFillRequests.put(request)
-        val pendingIntent = authentication(request)
-        val pending = shadowOf(pendingIntent)
-        assertTrue(pending.isImmutable)
-        assertEquals(PendingIntent.FLAG_ONE_SHOT, pending.flags and PendingIntent.FLAG_ONE_SHOT)
-        assertEquals(services, pending.savedIntent.component!!.packageName)
-        assertEquals(PasswordAgentAuthenticationActivity::class.java.name, pending.savedIntent.component!!.className)
-        assertNull(pending.savedIntent.extras)
-        assertEquals("microg-password-agent:/authenticate/$handle", pending.savedIntent.data.toString())
-        val nativeRequest = PasswordAgentAuthenticationRequests.find(pending.savedIntent.data)
-        assertSame(request, nativeRequest.fill)
-        assertEquals(target, nativeRequest.target)
-        assertSame(request, PasswordAgentFillRequests.find(Uri.parse("microg-password-agent:/fill/$handle")))
-        assertTrue(PasswordAgentAuthenticationRequests.claim(nativeRequest))
-        assertFalse(PasswordAgentAuthenticationRequests.claim(nativeRequest))
-        provider.call("cancel", handle, null)
-        shadowOf(android.os.Looper.getMainLooper()).idle()
-        assertFalse(request.valid(context))
-        assertFalse(PasswordAgentAuthenticationRequests.claim(nativeRequest))
-        assertThrows(SecurityException::class.java) { PasswordAgentAuthenticationRequests.find(pending.savedIntent.data) }
-    }
+    @Test fun saveRejectsCategoryAppBrowserWithoutOriginAndDoesNotCrashOnOrdinaryAppBrowserCheck() {
+        val cert = MessageDigest.getInstance("SHA-256").digest(signature.toByteArray())
+        val browserPkg = "org.mozilla.firefox"
+        val browserUid = 10446
+        shadowOf(context.packageManager).installPackage(PackageInfo().apply {
+            packageName = browserPkg
+            applicationInfo = ApplicationInfo().apply { packageName = browserPkg; uid = browserUid }
+            signingInfo = SigningInfo().also { shadowOf(it).setSignatures(arrayOf(signature)) }
+        })
+        val browserActivity = android.content.pm.ResolveInfo().apply {
+            activityInfo = android.content.pm.ActivityInfo().apply {
+                packageName = browserPkg
+                name = "$browserPkg.App"
+            }
+        }
+        val browserQuery = Intent(Intent.ACTION_MAIN)
+            .addCategory(Intent.CATEGORY_APP_BROWSER)
+            .setPackage(browserPkg)
+        shadowOf(context.packageManager).addResolveInfoForIntent(browserQuery, browserActivity)
 
-    @Test fun strictAuthenticationExpiresWithoutEverReturningPassword() {
-        val lock = shadowOf(context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager)
-        lock.setIsDeviceSecure(true)
-        lock.setIsDeviceLocked(false)
-        lock.setKeyguardLocked(false)
-        val request = PasswordAgentFillRequest.from(context, input())
-        PasswordAgentFillRequests.put(request)
-        val pendingIntent = authentication(request)
-        shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(61))
-        assertFalse(request.valid(context))
-        assertThrows(SecurityException::class.java) { PasswordAgentAuthenticationRequests.find(shadowOf(pendingIntent).savedIntent.data) }
-        assertEquals(1, cancelled)
+        val browserSecret = "ff-secret".toCharArray()
+        val browserExtras = Bundle().apply {
+            putString("package", browserPkg)
+            putInt("uid", browserUid)
+            putByteArray("certificate", cert)
+            putString("username", "alice@example.com")
+            putCharArray("password", browserSecret)
+        }
+        assertThrows(SecurityException::class.java) { provider.call("save", null, browserExtras) }
+        assertTrue(browserSecret.all { it == '\u0000' })
+        assertFalse(browserExtras.containsKey("password"))
+
+        // An ordinary non-browser app passes the browser check cleanly (no IllegalArgumentException from selector Intent).
+        val appSecret = "app-secret".toCharArray()
+        val appExtras = Bundle().apply {
+            putString("package", target)
+            putInt("uid", targetUid)
+            putByteArray("certificate", cert)
+            putString("username", "alice@example.com")
+            putCharArray("password", appSecret)
+        }
+        val outcome = runCatching { provider.call("save", null, appExtras) }
+        assertTrue(appSecret.all { it == '\u0000' })
+        assertFalse(appExtras.containsKey("password"))
+        assertFalse(
+            "ordinary app save must not fail with IllegalArgumentException from browser intent check",
+            outcome.exceptionOrNull() is IllegalArgumentException,
+        )
     }
 
 }

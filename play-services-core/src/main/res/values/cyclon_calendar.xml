@@ -3,19 +3,31 @@
 <resources>
     <item name="cyclon_calendar_health_action" type="id" />
     <string name="cyclon_calendar_title">Calendar sync</string>
-    <string name="cyclon_calendar_description">Sync this account’s Google calendars with Android Calendar. Download only, or enable two-way sync to upload event changes in writable calendars selected for syncing. Recurring events, exceptions and reminders are included. Turning sync off keeps downloaded events. Choose calendars to sync in your Calendar app.</string>
+    <string name="cyclon_calendar_description">Sync this account’s Google calendars with Android Calendar. Two-way sync uploads event changes in writable calendars selected for syncing; download only uploads nothing. Recurring events, exceptions, guests and responses, colours and every kind of reminder are included. Turning sync off keeps downloaded events. Choose calendars to sync in your Calendar app.</string>
     <string name="cyclon_calendar_download">Sync calendars</string>
     <string name="cyclon_calendar_two_way">Two-way event sync</string>
     <string name="cyclon_calendar_upload_hold">Uploads are paused after a phone transfer. Downloaded events remain available. Resume when you are ready to upload your local event changes.</string>
     <string name="cyclon_calendar_resume_uploads">Resume uploads</string>
-    <string name="cyclon_calendar_resolve_title">Resolve calendar conflicts</string>
-    <string name="cyclon_calendar_resolve_description">This applies to all event conflicts currently held for this account. Keep phone changes uploads your local edits, replacing conflicting fields in Google Calendar. Use Google changes discards those local edits and uses the current Google events. New conflicts will still need your choice.</string>
-    <string name="cyclon_calendar_keep_phone">Keep phone changes</string>
-    <string name="cyclon_calendar_use_google">Use Google changes</string>
     <string name="cyclon_calendar_enable_failed">Calendar access could not be enabled. Check calendar permissions and reconnect your account.</string>
     <string name="cyclon_calendar_success">Last sync completed</string>
-    <string name="cyclon_calendar_partial">Last sync completed, but some events could not be read and were skipped.</string>
-    <string name="cyclon_calendar_conflict">Some local changes need review or could not be uploaded. Local changes and the Google version were preserved.</string>
+    <string name="cyclon_calendar_partial">Last sync completed, but some events could not be synced and were skipped.</string>
+    <string name="cyclon_calendar_conflict">Some local changes are still waiting to sync. Tap Sync now to try again.</string>
     <string name="cyclon_calendar_local">Calendar data could not be applied. Local data was retained; try again.</string>
+    <string name="cyclon_calendar_google_sync">The Google Calendar app keeps this phone’s calendar in sync with Google. Cyclon’s own calendar sync steps aside while it does, and takes over again if that app is removed, disabled or loses its calendar permission.</string>
+    <string name="cyclon_calendar_google_two_way">Two-way sync was chosen for %1$s, or it still has phone changes to upload, so the Google Calendar app’s sync is not used. Cyclon’s calendar sync keeps every account in sync; the Google Calendar app takes over once no account has two-way sync chosen and every change is uploaded.</string>
+    <string name="cyclon_calendar_google_cleanup">The Google Calendar app could keep this phone’s calendar in sync, but Cyclon’s calendar sync could not remove its own calendars first (it needs calendar permission for that), so it keeps syncing.</string>
+    <string name="cyclon_calendar_google_unclaimed">Android did not give calendar sync to the Google Calendar app, so Cyclon’s calendar sync took over again. It tries again in 15 minutes, up to 4 times; after that, once that app is updated.</string>
+    <string name="cyclon_calendar_google_no_access">Android does not let the Google Calendar app use %1$s, so its sync would not run for it. Cyclon’s calendar sync keeps every account in sync instead. Give the Google Calendar app access to the account to let it take over.</string>
+    <string name="cyclon_calendar_default_on">On by default, syncing both ways. Choose here to turn it off or switch to download only.</string>
+    <string name="cyclon_calendar_default_on_download">On by default, download only. Choose here to turn it off or sync both ways.</string>
+    <string name="cyclon_sync_calendar_google">On: kept in sync by the Google Calendar app</string>
+    <string name="cyclon_calendar_google_account_on">On: the Google Calendar app keeps this account’s calendars in sync.</string>
+    <string name="cyclon_calendar_google_account_off">Off: sync for this account is off in Android’s account settings, so the Google Calendar app does not sync it either.</string>
+    <string name="cyclon_calendar_google_stalled">The Google Calendar app had not synced %1$s after 6 hourly checks online, so Cyclon’s calendar sync took over again. It tries again after that app is updated.</string>
+    <plurals name="cyclon_calendar_stranded">
+        <item quantity="one">%1$d change made while the Google Calendar app was syncing was not uploaded. It stays on this phone only. To upload it, turn the Google Calendar app back on (installed, enabled, with calendar access), or make the change again in Google Calendar on the web.</item>
+        <item quantity="other">%1$d changes made while the Google Calendar app was syncing were not uploaded. They stay on this phone only. To upload them, turn the Google Calendar app back on (installed, enabled, with calendar access), or make the changes again in Google Calendar on the web.</item>
+    </plurals>
+    <string name="cyclon_calendar_two_way_unsent">Download only would replace your unsent calendar changes with Google’s versions. Tap Sync now to upload them, then switch to download only.</string>
     <string name="cyclon_calendar_permissions">Calendar permission is missing. Review permissions in Calendar sync.</string>
 </resources>

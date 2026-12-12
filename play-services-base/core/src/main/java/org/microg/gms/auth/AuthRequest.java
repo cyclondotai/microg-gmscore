@@ -25,7 +25,9 @@ public class AuthRequest extends HttpFormClient.Request {
     @Override
     public boolean isSensitive() { return true; }
     @Override
-    public int networkTimeoutMillis() { return service != null && service.startsWith("weblogin:") ? 15_000 : 0; }
+    public int networkTimeoutMillis() {
+        return service != null && (service.startsWith("weblogin:") || service.startsWith("oauth2:")) ? 15_000 : 30_000;
+    }
 
     private static final String SERVICE_URL = "https://android.googleapis.com/auth";
     private static final String USER_AGENT = "GoogleAuth/1.4 (%s %s); gzip";

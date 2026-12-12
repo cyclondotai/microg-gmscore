@@ -49,11 +49,14 @@ import com.google.android.finsky.classicIntegrityErrorCode
 import com.google.android.finsky.callerAppToIntegrityData
 import com.google.android.finsky.getPlayCoreVersion
 import com.google.android.finsky.encodeBase64
-import com.google.android.finsky.getAuthToken
 import com.google.android.finsky.getPackageInfoCompat
 import com.google.android.finsky.model.IntegrityErrorCode
 import com.google.android.finsky.model.StandardIntegrityException
+import com.google.android.finsky.DefaultAuroraAnonymousAuth
+import com.google.android.finsky.isAnonymousIntegrityAccount
 import com.google.android.finsky.requestIntegritySyncData
+import com.google.android.finsky.resolvePlayIntegrityAuth
+import io.ktor.client.plugins.ClientRequestException
 import com.google.android.finsky.sha256
 import com.google.android.finsky.signaturesCompat
 import com.google.android.finsky.updateAppIntegrityContent
@@ -162,7 +165,8 @@ private class IntegrityServiceImpl(private val context: Context, override val li
                     throw StandardIntegrityException(IntegrityErrorCode.INTERNAL_ERROR, "Content binding size exceeded maximum allowed size.")
                 }
 
-                val authToken = getAuthToken(context, AUTH_TOKEN_SCOPE)
+                val authResult = resolvePlayIntegrityAuth(context, packageName, versionCode)
+                val authToken = authResult.authToken
                 if (TextUtils.isEmpty(authToken)) {
                     Log.w(TAG, "requestIntegrityToken: Got null auth token for type: $AUTH_TOKEN_SCOPE")
                 }
@@ -199,7 +203,14 @@ private class IntegrityServiceImpl(private val context: Context, override val li
                     )
                 )
 
-                val integrityResponse = requestIntegritySyncData(context, authToken, integrityRequest)
+                val integrityResponse = try {
+                    requestIntegritySyncData(context, authToken, integrityRequest)
+                } catch (e: ClientRequestException) {
+                    if (e.response.status.value == 401 && isAnonymousIntegrityAccount(authResult.accountName)) {
+                        DefaultAuroraAnonymousAuth.invalidateToken(context, authToken)
+                    }
+                    throw e
+                }
 
 
                 val integrityToken = integrityResponse.contentWrapper?.content?.token

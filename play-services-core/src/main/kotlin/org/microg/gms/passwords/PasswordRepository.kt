@@ -32,9 +32,9 @@ class PasswordRepository private constructor(context: Context, val account: Acco
 
     init {
         // Cyclon's device account has no password vault for anyone (CYC-927).
-        if (account.type != "com.google" || !accounts.getAccountsByType("com.google").contains(account) ||
-            !DeviceAccount.mayShow(this.context, account)) throw VaultLockedException()
-        userId = accounts.getUserData(account, "GoogleUserId")?.takeIf { it.isNotBlank() } ?: throw VaultLockedException()
+        if (account.type != "com.google" || !accounts.getAccountsByType("com.google").contains(account)) throw AccountUnavailableException()
+        if (!DeviceAccount.mayShow(this.context, account)) throw AccountAccessDeniedException()
+        userId = accounts.getUserData(account, "GoogleUserId")?.takeIf { it.isNotBlank() } ?: throw AccountUnavailableException()
         marker = hash("google:$userId")
         store = AndroidVaultStore(this.context, "google:$userId", ::checkAccount) { state ->
             if (!encryptionOwner && PasswordEncryptionState.fences(state.passwordEncryptionFlow)) throw PendingMutationException()
@@ -43,31 +43,36 @@ class PasswordRepository private constructor(context: Context, val account: Acco
     }
 
     override val enabled: Boolean get() = store.enabled
+    /** GMS has no password sync switch: a first-party call for an account subscribes it and turns its sync on. */
+    fun enableForFirstParty() { if (!enabled) setEnabled(true) }
     override fun setEnabled(value: Boolean): Unit = LocalKeyManager.getInstance(context).withRecoveryAuthority(account.name, userId) {
         checkAccount()
-        store.setEnabled(value)
         if (value) {
             val auth = authManager()
             auth.setPermitted(true)
             authManager(CHROMESYNC_SCOPE).setPermitted(true)
             PasswordDeviceRegistration.requestPushConnection(context)
-            RemoteWorkManager.getInstance(context).enqueueUniquePeriodicWork("password-periodic-$marker", ExistingPeriodicWorkPolicy.KEEP,
-                PeriodicWorkRequestBuilder<PasswordSyncWorker>(1, TimeUnit.HOURS).setInputData(workDataOf("account" to account.name))
-                    .setConstraints(network()).build()).get(30, TimeUnit.SECONDS)
+            syncWork.enqueuePeriodic(context, "password-periodic-$marker", account)
+            // Persist enabled only after permissions and periodic scheduling succeed so failed activation stays retryable.
+            store.setEnabled(true)
             schedule()
         } else {
-            RemoteWorkManager.getInstance(context).cancelUniqueWork("password-periodic-$marker").get(30, TimeUnit.SECONDS)
-            RemoteWorkManager.getInstance(context).cancelUniqueWork("password-now-$marker").get(30, TimeUnit.SECONDS)
+            store.setEnabled(false)
+            syncWork.cancel(context, "password-periodic-$marker")
+            syncWork.cancel(context, "password-now-$marker")
         }
         Unit
     }
 
     fun schedule() {
         if (!enabled) return
-        RemoteWorkManager.getInstance(context).enqueueUniqueWork("password-now-$marker", ExistingWorkPolicy.APPEND_OR_REPLACE,
-            OneTimeWorkRequestBuilder<PasswordSyncWorker>().setInputData(workDataOf("account" to account.name))
-                .setConstraints(network()).setBackoffCriteria(androidx.work.BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build())
-            .get(30, TimeUnit.SECONDS)
+        syncWork.enqueueNow(context, "password-now-$marker", account)
+    }
+
+    /** Schedules sync off the caller thread after a local commit; periodic sync covers any transient WorkManager failure. */
+    private fun scheduleAsync() {
+        if (!enabled) return
+        Thread({ runCatching { schedule() } }, "password-sync-schedule").apply { isDaemon = true }.start()
     }
 
     // Capture and consume cached recovery keys under the same account lock as reset.
@@ -99,10 +104,10 @@ class PasswordRepository private constructor(context: Context, val account: Acco
 
     override fun list(ensureInitialSync: Boolean): List<PasswordView> {
         checkEnabled()
-        if (ensureInitialSync && store.locked { it.load().metadata == null }) refresh()
+        if (ensureInitialSync && store.locked { VaultRecovery.needsCustomKeyRefresh(it.load()) }) refresh()
         return store.locked { session ->
             val state = session.load()
-            val metadata = state.metadata ?: throw VaultLockedException()
+            val metadata = requireMetadata(state)
             checkSnapshotParent(metadata)
             val keys = unlock(metadata, state.customKey, state.trustedVaultKeys)
             try {
@@ -114,6 +119,97 @@ class PasswordRepository private constructor(context: Context, val account: Acco
                 }
             } finally { keys.destroy() }
         }
+    }
+
+    /** Fast lock-free, local-keys-only check that this synced vault is enabled, initialized, and unlockable (CYC-4329). */
+    internal fun isUnlockedForSave(): Boolean = runCatching {
+        checkEnabled()
+        val (snapshot, _) = store.readCheckedSnapshot()
+        checkEnabled()
+        val metadata = requireMetadata(snapshot)
+        checkSnapshotParent(metadata)
+        val keys = unlockLocalOnly(metadata, snapshot.customKey, snapshot.trustedVaultKeys)
+        try { true } finally { keys.destroy() }
+    }.getOrDefault(false)
+
+    /**
+     * Transactional agent password save inside `store.locked` (CYC-4329): reads and updates all matching non-blocked
+     * entries atomically (tolerating unrelated corrupt records, unblocking a colliding blocked tag on explicit save,
+     * skipping no-op writes when unchanged) and schedules sync asynchronously after commit.
+     */
+    internal fun saveAgentPassword(
+        realm: String,
+        username: String,
+        password: CharArray,
+        nowMillis: Long,
+        createIfMissing: Boolean,
+        verifyBeforeCommit: () -> Unit,
+    ): AgentPasswordSave.VaultSaveOutcome {
+        checkEnabled()
+        val secret = String(password)
+        var committedWrite = false
+        val outcome = store.locked { session ->
+            val state = session.load()
+            val metadata = requireMetadata(state)
+            checkSnapshotParent(metadata)
+            val keys = unlockLocalOnly(metadata, state.customKey, state.trustedVaultKeys)
+            try {
+                val visible = visibleRecords(state)
+                val decoded = visible.values.mapNotNull { raw ->
+                    runCatching { PasswordResourceCodec.read(raw, keys) }.getOrNull()
+                }
+                val plan = AgentPasswordSave.planVaultWrites(
+                    entries = decoded,
+                    realm = realm,
+                    username = username,
+                    secret = secret,
+                    nowMillis = nowMillis,
+                    createIfMissing = createIfMissing,
+                )
+                if (plan.writes.isNotEmpty()) {
+                    verifyBeforeCommit()
+                    checkEnabled()
+                    var pendingState = state
+                    val buffered = object : VaultSession {
+                        override fun load() = pendingState
+                        override fun save(state: VaultState) { pendingState = state }
+                    }
+                    for (entry in plan.writes) {
+                        val tag = entry.tag()
+                        val base = pendingState.records.singleOrNull { Proto.decode(it).string(2) == tag }
+                        val currentVisible = visible[tag]
+                        val merged = currentVisible?.let { PasswordResourceCodec.read(it, keys).mergeFrom(entry) } ?: entry
+                        val desired = PasswordResourceCodec.encrypt(merged, keys, base ?: currentVisible)
+                        localEngine().enqueue(buffered, if (base == null) MutationKind.CREATE else MutationKind.UPDATE, tag, desired)
+                    }
+                    session.save(pendingState)
+                    committedWrite = true
+                }
+                AgentPasswordSave.VaultSaveOutcome(
+                    hadMatch = plan.hadMatch,
+                    updatedCount = plan.updatedCount,
+                    created = plan.created,
+                )
+            } finally {
+                keys.destroy()
+            }
+        }
+        if (committedWrite) scheduleAsync()
+        return outcome
+    }
+
+    /** Single lock-free snapshot read for candidate matching; skips per-entry branding decodes (CYC-4290). */
+    internal fun readLookupSnapshot(): VaultLookupSnapshot {
+        checkEnabled()
+        val (snapshot, digest) = store.readCheckedSnapshot()
+        checkEnabled()
+        val metadata = requireMetadata(snapshot)
+        checkSnapshotParent(metadata)
+        val keys = unlock(metadata, snapshot.customKey, snapshot.trustedVaultKeys)
+        try {
+            val visible = visibleRecords(snapshot.records, snapshot.mutations)
+            return VaultLookupSnapshot(snapshot, visible.map { (tag, entity) -> tag to PasswordResourceCodec.read(entity, keys) }, digest)
+        } finally { keys.destroy() }
     }
 
     /** Keep deletion, account reset and private assistant handover in the same vault transaction. */
@@ -137,12 +233,12 @@ class PasswordRepository private constructor(context: Context, val account: Acco
         checkEnabled()
         val wrapper = Proto.decode(chromePassword)
         val data = PasswordData.decode(wrapper.one(1))
-        val local = wrapper.optional(3)
-        if (local != null && Proto.decode(local).optional(2) != null) throw ProtocolException()
+        // Like GMS, a synced account never stores the "previously associated sync account" (field 2) of Chrome's local data.
+        val local = wrapper.optional(3)?.let { Proto.decode(it).replace(2, null).encode() }
         val tag = data.tag()
         store.locked { session ->
             val state = session.load()
-            val keys = unlock(state.metadata ?: throw VaultLockedException(), state.customKey, state.trustedVaultKeys)
+            val keys = unlock(requireMetadata(state), state.customKey, state.trustedVaultKeys)
             try {
                 if (automatic) for (raw in visibleRecords(state).values) {
                     val existing = PasswordResourceCodec.read(raw, keys)
@@ -166,9 +262,11 @@ class PasswordRepository private constructor(context: Context, val account: Acco
         schedule()
     }
 
-    private fun visibleRecords(state: VaultState): Map<String, ByteArray> {
-        val visible = state.records.associateBy { Proto.decode(it).string(2) }.toMutableMap()
-        state.mutations.filter { it.phase != MutationPhase.CONFLICT }.forEach { pending ->
+    private fun visibleRecords(state: VaultState): Map<String, ByteArray> = visibleRecords(state.records, state.mutations)
+
+    private fun visibleRecords(records: List<ByteArray>, mutations: List<Mutation>): Map<String, ByteArray> {
+        val visible = records.associateBy { Proto.decode(it).string(2) }.toMutableMap()
+        mutations.filter { it.phase != MutationPhase.CONFLICT }.forEach { pending ->
             if (pending.kind == MutationKind.DELETE) visible.remove(pending.tag)
             else pending.desired?.let { visible[pending.tag] = it }
         }
@@ -177,9 +275,8 @@ class PasswordRepository private constructor(context: Context, val account: Acco
 
     override fun delete(chromePassword: ByteArray) {
         checkEnabled()
-        val data = PasswordData.decode(Proto.decode(chromePassword).one(1))
-        localEngine().enqueue(MutationKind.DELETE, data.tag())
-        schedule()
+        val tag = PasswordData.decode(Proto.decode(chromePassword).one(1)).tag()
+        if (queueDeletion(store, tag, { refresh() }) { session -> localEngine().enqueue(session, MutationKind.DELETE, tag) }) schedule()
     }
 
     /** Read only the authenticated server snapshot, not optimistic local edits. */
@@ -254,18 +351,21 @@ class PasswordRepository private constructor(context: Context, val account: Acco
     override fun acceptRemoteReset() { checkEnabled(); store.locked(VaultRecovery::acceptRemoteReset); schedule() }
 
     override fun setCustomKey(encryption: ByteArray, mac: ByteArray) {
-        checkEnabled()
-        val candidate = NigoriKey(encryption, mac)
-        val exported = candidate.export()
-        candidate.destroy()
-        try {
-            store.locked { session ->
-                val state = session.load()
-                VaultKeys.unlock(state.pendingMetadata ?: state.metadata ?: throw VaultLockedException(), customKey = exported).destroy()
-                state.customKey = exported.copyOf()
-                session.save(state)
-            }
-        } finally { exported.fill(0) }
+        LocalKeyManager.getInstance(context).withRecoveryAuthority(account.name, userId) {
+            checkEnabled()
+            val candidate = NigoriKey(encryption, mac)
+            val exported = candidate.export()
+            candidate.destroy()
+            try {
+                VaultRecovery.acceptCustomKey(
+                    store = store,
+                    exported = exported,
+                    expectedVaultParent = expectedVaultParent,
+                    authorize = ::checkEnabled,
+                    fetchMetadata = { PasswordApi(authenticatedTransport()).metadata() }
+                )
+            } finally { exported.fill(0) }
+        }
         schedule()
     }
 
@@ -288,7 +388,7 @@ class PasswordRepository private constructor(context: Context, val account: Acco
     }
 
     /** Settings never require Nigori keys; they remain usable while password recovery is pending. */
-    fun refreshPreferences(): SyncReceipt {
+    override fun refreshPreferences(): SyncReceipt {
         checkEnabled()
         val registration = registration()
         val api = PasswordApi(authenticatedTransport())
@@ -299,6 +399,10 @@ class PasswordRepository private constructor(context: Context, val account: Acco
     override fun getPreference(name: String): String? {
         checkEnabled()
         if (store.locked { it.load().preferenceParent == null }) refreshPreferences()
+        return localPreferences().value(name)
+    }
+    override fun cachedPreference(name: String): String? {
+        checkEnabled()
         return localPreferences().value(name)
     }
     override fun setPreference(name: String, value: String) {
@@ -383,14 +487,52 @@ class PasswordRepository private constructor(context: Context, val account: Acco
         } }
     }
     private fun checkTrustedVaultDomainAuthority() {
-        if (LocalKeyManager.getInstance(context).hasPendingDomainReset(account.name, "chromesync")) throw VaultLockedException()
+        if (LocalKeyManager.getInstance(context).hasPendingDomainReset(account.name, "chromesync")) throw KeyRetrievalRequiredException()
     }
+    private fun unlockLocalOnly(metadata: ByteArray, customKey: ByteArray?, cachedTrustedKeys: List<ByteArray>): VaultKeys {
+        val type = Proto.decode(Proto.decode(metadata).one(3)).integer(2)
+        if (type == 5L) {
+            checkTrustedVaultDomainAuthority()
+            val localKeys = runCatching {
+                LocalKeyManager.getInstance(context).getKeysForDomain(
+                    account.name,
+                    "chromesync",
+                    validateLegacyKeys = { candidates ->
+                        val raw = candidates.mapNotNull { it.keyMaterial?.toByteArray() }
+                        try { runCatching { VaultKeys.unlock(metadata, trustedVaultKeys = raw).destroy() }.isSuccess }
+                        finally { raw.forEach { it.fill(0) } }
+                    },
+                ).mapNotNull { it.keyMaterial?.toByteArray() }
+            }.getOrDefault(emptyList())
+            val combined = ArrayList<ByteArray>(cachedTrustedKeys.size + localKeys.size)
+            cachedTrustedKeys.forEach { combined.add(it.copyOf()) }
+            combined.addAll(localKeys)
+            val keys = try {
+                if (combined.isEmpty()) throw VaultLockedException()
+                VaultKeys.unlock(metadata, trustedVaultKeys = combined)
+            } finally {
+                combined.forEach { it.fill(0) }
+            }
+            return try {
+                checkTrustedVaultDomainAuthority()
+                keys
+            } catch (failure: Exception) {
+                keys.destroy()
+                throw failure
+            }
+        }
+        return VaultKeys.unlock(metadata, customKey = customKey)
+    }
+
     private fun unlock(metadata: ByteArray, customKey: ByteArray? = null, cachedTrustedKeys: List<ByteArray> = emptyList()): VaultKeys {
         val type = Proto.decode(Proto.decode(metadata).one(3)).integer(2)
         if (type == 5L) checkTrustedVaultDomainAuthority()
         return if (type == 5L) VaultKeys.unlockTrustedVault(metadata) { force ->
             checkEnabled(); checkTrustedVaultDomainAuthority()
-            if (!force && cachedTrustedKeys.isNotEmpty()) cachedTrustedKeys.map { it.copyOf() } else runBlocking {
+            // Keys a recovery page just delivered live in the local key store, next to any older cached copy.
+            if (!force && cachedTrustedKeys.isNotEmpty()) cachedTrustedKeys.map { it.copyOf() } + runCatching {
+                LocalKeyManager.getInstance(context).getKeysForDomain(account.name, "chromesync").mapNotNull { it.keyMaterial?.toByteArray() }
+            }.getOrDefault(emptyList()) else runBlocking {
                 LocalKeyManager.getInstance(context).getLocalKeysOrSync(context, account.name, "chromesync", "password-sync", forceRefresh = force,
                     validateLegacyKeys = { candidates ->
                         val raw = candidates.mapNotNull { it.keyMaterial?.toByteArray() }
@@ -426,13 +568,22 @@ class PasswordRepository private constructor(context: Context, val account: Acco
         setPackageSignature(Constants.GMS_PACKAGE_SIGNATURE_SHA1)
     }
     private fun checkAccount() {
-        if (!accounts.getAccountsByType("com.google").contains(account) || accounts.getUserData(account, "GoogleUserId") != userId ||
-            !DeviceAccount.mayShow(context, account)) throw VaultLockedException()
+        if (!accounts.getAccountsByType("com.google").contains(account) || accounts.getUserData(account, "GoogleUserId") != userId)
+            throw AccountUnavailableException()
+        if (!DeviceAccount.mayShow(context, account)) throw AccountAccessDeniedException()
+    }
+    private fun requireMetadata(state: VaultState): ByteArray {
+        VaultRecovery.checkPendingPassphrase(state)
+        return state.metadata ?: throw VaultNotSyncedException()
+    }
+    private fun requireMetadata(snapshot: VaultSnapshot): ByteArray {
+        snapshot.checkPendingPassphrase()
+        return snapshot.metadata ?: throw VaultNotSyncedException()
     }
     private fun checkSnapshotParent(metadata: ByteArray) {
         if (expectedVaultParent != null && Proto.decode(metadata).string(1) != expectedVaultParent) throw VaultResetException()
     }
-    private fun checkEnabled() { checkAccount(); if (!enabled) throw VaultLockedException() }
+    private fun checkEnabled() { checkAccount(); if (!enabled) throw PasswordSyncDisabledException() }
     private fun localEngine() = VaultSync(PasswordApi(PasswordTransport { _, _ -> error("enqueue is local") }), store)
     private fun localPreferences() = PreferenceSync(PasswordApi(PasswordTransport { _, _ -> error("enqueue is local") }), store)
     override fun toString(): String = "PasswordRepository[redacted]"
@@ -443,7 +594,50 @@ class PasswordRepository private constructor(context: Context, val account: Acco
         internal fun hash(value: String) = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it.toInt() and 255) }
         private fun network() = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+
+        /** Host tests replace this: RemoteWorkManager binds to its service, which they cannot run. */
+        @Volatile internal var syncWork: PasswordSyncWork = RemoteSyncWork
+
+        private object RemoteSyncWork : PasswordSyncWork {
+            override fun enqueuePeriodic(context: Context, name: String, account: Account) {
+                RemoteWorkManager.getInstance(context).enqueueUniquePeriodicWork(name, ExistingPeriodicWorkPolicy.KEEP,
+                    PeriodicWorkRequestBuilder<PasswordSyncWorker>(1, TimeUnit.HOURS).setInputData(workDataOf("account" to account.name))
+                        .setConstraints(network()).build()).get(30, TimeUnit.SECONDS)
+            }
+            override fun enqueueNow(context: Context, name: String, account: Account) {
+                RemoteWorkManager.getInstance(context).enqueueUniqueWork(name, ExistingWorkPolicy.APPEND_OR_REPLACE,
+                    OneTimeWorkRequestBuilder<PasswordSyncWorker>().setInputData(workDataOf("account" to account.name))
+                        .setConstraints(network()).setBackoffCriteria(androidx.work.BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build())
+                    .get(30, TimeUnit.SECONDS)
+            }
+            override fun cancel(context: Context, name: String) {
+                RemoteWorkManager.getInstance(context).cancelUniqueWork(name).get(30, TimeUnit.SECONDS)
+            }
+        }
+
+        /**
+         * Queues the deletion of [tag] with [enqueue] and says whether it did. Deleting a password that is already gone
+         * succeeds without a change, as in GMS, but only a synced vault knows what is gone: before the first sync [refresh]
+         * runs, and its failure is the deletion's.
+         */
+        internal fun queueDeletion(store: VaultStore, tag: String, refresh: () -> Unit, enqueue: (VaultSession) -> Unit): Boolean {
+            if (store.locked { val s = it.load(); s.metadata == null || s.lastSyncMillis <= 0L }) refresh()
+            return store.locked { session ->
+                val state = session.load()
+                if (state.metadata == null || state.lastSyncMillis <= 0L) throw VaultNotSyncedException()
+                if (state.records.none { Proto.decode(it).optionalString(2) == tag } && state.mutations.none { it.tag == tag }) return@locked false
+                enqueue(session)
+                true
+            }
+        }
     }
+}
+
+/** The account's background sync work, by unique work name. */
+internal interface PasswordSyncWork {
+    fun enqueuePeriodic(context: Context, name: String, account: Account)
+    fun enqueueNow(context: Context, name: String, account: Account)
+    fun cancel(context: Context, name: String)
 }
 
 class PasswordView(val id: String, val data: PasswordData, val chromeBytes: ByteArray, val brandName: String? = null) {

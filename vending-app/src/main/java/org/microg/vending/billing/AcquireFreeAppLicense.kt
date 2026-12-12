@@ -4,7 +4,7 @@ import android.accounts.Account
 import android.content.Context
 import android.util.Log
 import io.ktor.client.plugins.ClientRequestException
-import io.ktor.utils.io.errors.IOException
+import kotlinx.coroutines.CancellationException
 import org.microg.gms.checkin.DeviceConfig
 import org.microg.gms.checkin.DeviceFeature
 import org.microg.gms.common.DeviceConfiguration
@@ -15,81 +15,121 @@ import org.microg.vending.billing.core.GooglePlayApi.Companion.URL_UPLOAD_DEVICE
 import org.microg.vending.billing.core.HeaderProvider
 import org.microg.vending.billing.core.HttpClient
 import org.microg.vending.billing.proto.BuyResponse
+import org.microg.vending.billing.proto.DetailsResponse
 import org.microg.vending.billing.proto.GoogleApiResponse
 
-suspend fun HttpClient.acquireFreeAppLicense(context: Context, account: Account, packageName: String): Boolean {
-    val authData = AuthManager.getAuthData(context, account)
-
-    val deviceInfo = createDeviceEnvInfo(context)
-    if (deviceInfo == null || authData == null) {
-        Log.e(TAG, "Unable to auto-purchase $packageName when deviceInfo = $deviceInfo and authData = $authData")
-        return false
-    }
-
-    var headers = HeaderProvider.getDefaultHeaders(authData, deviceInfo)
-
-    // Check if app is free
-    val detailsResult = try {
-        get(
-            url = URL_DETAILS,
-            headers = headers,
-            params = mapOf("doc" to packageName),
-            adapter = GoogleApiResponse.ADAPTER
-        ).payload?.detailsResponse
-    } catch (e: IOException) {
-        Log.e(TAG, "Unable to auto-purchase $packageName because of a network error or unexpected response when gathering app data", e)
-        return false
-    }
-
+internal fun extractFreeAppPurchaseParameters(
+    packageName: String,
+    detailsResult: DetailsResponse?,
+): Map<String, String>? {
     val item = detailsResult?.item
     val appDetails = item?.details?.appDetails
     val versionCode = appDetails?.versionCode
     if (detailsResult == null || versionCode == null || appDetails.packageName != packageName) {
         Log.e(TAG, "Unable to auto-purchase $packageName because the server did not send sufficient or matching details")
-        return false
+        return null
     }
 
     val offer = item.offer
     if (offer == null) {
         Log.e(TAG, "Unable to auto-purchase $packageName because the app is not being offered at the store")
+        return null
     }
 
-    val freeApp = item.offer?.micros == 0L
-    if (!freeApp) {
+    if (offer.micros != 0L) {
         Log.e(TAG, "Unable to auto-purchase $packageName because it is not a free app")
+        return null
+    }
+
+    val offerType = offer.offerType?.takeIf { it > 0 }
+    if (offerType == null) {
+        Log.e(TAG, "Unable to auto-purchase $packageName because the free offer has no valid offerType")
+        return null
+    }
+
+    return mapOf(
+        "ot" to offerType.toString(),
+        "doc" to packageName,
+        "vc" to versionCode.toString(),
+    )
+}
+
+private fun safeErrorSummary(error: Exception): String = when (error) {
+    is ClientRequestException -> "HTTP ${error.response.status.value}"
+    else -> error.javaClass.simpleName
+}
+
+internal fun fillMissingDeviceIdentity(
+    authData: org.microg.vending.billing.core.AuthData,
+    fallbackGsfId: String,
+    fallbackConsistencyToken: String,
+): org.microg.vending.billing.core.AuthData = authData.copy(
+    gsfId = authData.gsfId.ifBlank { fallbackGsfId },
+    deviceCheckInConsistencyToken = authData.deviceCheckInConsistencyToken.ifBlank { fallbackConsistencyToken },
+)
+
+internal suspend fun acquireFreeAppLicenseWithTransport(
+    packageName: String,
+    buildHeaders: (deviceConfigToken: String?) -> Map<String, String>,
+    fetchDetails: suspend (headers: Map<String, String>) -> DetailsResponse?,
+    submitPurchase: suspend (headers: Map<String, String>, parameters: Map<String, String>) -> BuyResponse?,
+    uploadConfig: suspend (headers: Map<String, String>) -> String?,
+    isDeviceConfigRetryable: (Exception) -> Boolean = { it is ClientRequestException && it.response.status.value == 400 },
+): Boolean {
+    var headers = buildHeaders(null)
+
+    // Check if app is free
+    val detailsResult = try {
+        fetchDetails(headers)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.e(TAG, "Unable to auto-purchase $packageName: details request failed (${safeErrorSummary(e)})")
         return false
     }
 
-    // Purchase app
-    val parameters = mapOf(
-        "ot" to (offer?.offerType ?: 1).toString(),
-        "doc" to packageName,
-        "vc" to versionCode.toString()
-    )
+    val parameters = extractFreeAppPurchaseParameters(packageName, detailsResult) ?: return false
 
-    var buyResult : BuyResponse?
-    try {
-        buyResult = purchase(headers, parameters)
+    // Purchase app
+    val buyResult: BuyResponse? = try {
+        submitPurchase(headers, parameters)
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
-        Log.w(TAG, "acquireFreeAppLicense: purchase failed!", e)
-        if (e is ClientRequestException && e.response.status.value == 400) {
-            val deviceConfigResultToken = runCatching { uploadDeviceConfig(context, headers) }.getOrNull()
+        Log.w(TAG, "acquireFreeAppLicense: purchase failed (${safeErrorSummary(e)})")
+        if (isDeviceConfigRetryable(e)) {
+            val deviceConfigResultToken = try {
+                uploadConfig(headers)
+            } catch (uploadError: CancellationException) {
+                throw uploadError
+            } catch (uploadError: Exception) {
+                Log.w(TAG, "acquireFreeAppLicense: device config upload failed (${safeErrorSummary(uploadError)})")
+                null
+            }
             if (deviceConfigResultToken == null) {
-                Log.e(TAG, "Unable to auto-purchase $packageName because of a network error or unexpected response during device config upload")
+                Log.e(TAG, "Unable to auto-purchase $packageName: device config upload produced no token")
                 return false
             }
-            deviceConfigResultToken.let {
-                authData.deviceConfigToken = it
-                headers = HeaderProvider.getDefaultHeaders(authData, deviceInfo)
+            headers = buildHeaders(deviceConfigResultToken)
+            val refreshedDetails = try {
+                fetchDetails(headers)
+            } catch (detailsError: CancellationException) {
+                throw detailsError
+            } catch (detailsError: Exception) {
+                Log.e(TAG, "Unable to auto-purchase $packageName: details refresh failed (${safeErrorSummary(detailsError)})")
+                return false
             }
-            buyResult = try {
-                purchase(headers, parameters)
-            } catch (e: Exception) {
-                Log.e(TAG, "Unable to auto-purchase $packageName because of a network error or unexpected response during purchase", e)
+            val refreshedParameters = extractFreeAppPurchaseParameters(packageName, refreshedDetails) ?: return false
+            try {
+                submitPurchase(headers, refreshedParameters)
+            } catch (retryError: CancellationException) {
+                throw retryError
+            } catch (retryError: Exception) {
+                Log.e(TAG, "Unable to auto-purchase $packageName: retry purchase failed (${safeErrorSummary(retryError)})")
                 return false
             }
         } else {
-            Log.e(TAG, "Unable to auto-purchase $packageName because of a network error or unexpected response during purchase", e)
+            Log.e(TAG, "Unable to auto-purchase $packageName: purchase request failed (${safeErrorSummary(e)})")
             return false
         }
     }
@@ -102,6 +142,92 @@ suspend fun HttpClient.acquireFreeAppLicense(context: Context, account: Account,
     }
 
     return true
+}
+
+suspend fun HttpClient.acquireFreeAppLicense(context: Context, account: Account, packageName: String): Boolean {
+    val authData = try {
+        AuthManager.getAuthData(context, account)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.w(TAG, "Unable to auto-purchase $packageName because authentication failed", e)
+        return false
+    }
+
+    val deviceInfo = try {
+        createDeviceEnvInfo(context)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.w(TAG, "Unable to auto-purchase $packageName because device environment info failed", e)
+        return false
+    }
+
+    if (deviceInfo == null || authData == null) {
+        Log.e(
+            TAG,
+            "Unable to auto-purchase $packageName (deviceInfoAvailable=${deviceInfo != null}, authDataAvailable=${authData != null})"
+        )
+        return false
+    }
+
+    return acquireFreeAppLicenseWithAuthData(context, authData, packageName)
+}
+
+suspend fun HttpClient.acquireFreeAppLicenseWithAuthData(
+    context: Context,
+    authData: org.microg.vending.billing.core.AuthData,
+    packageName: String,
+): Boolean {
+    val deviceInfo = try {
+        createDeviceEnvInfo(context)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.w(TAG, "Unable to auto-purchase $packageName because device environment info failed (${safeErrorSummary(e)})")
+        return false
+    } ?: return false
+
+    val effectiveAuthData = if (authData.gsfId.isBlank() || authData.deviceCheckInConsistencyToken.isBlank()) {
+        val fallbackGsfId = runCatching {
+            GServices.getString(context.contentResolver, "android_id", "0")
+                ?.toBigIntegerOrNull()
+                ?.takeIf { it > java.math.BigInteger.ZERO }
+                ?.toString(16)
+                .orEmpty()
+        }.getOrDefault("")
+        val fallbackConsistencyToken = runCatching {
+            CheckinServiceClient.getConsistencyToken(context)
+        }.getOrDefault("")
+        fillMissingDeviceIdentity(authData, fallbackGsfId, fallbackConsistencyToken)
+    } else {
+        authData
+    }
+
+    return acquireFreeAppLicenseWithTransport(
+        packageName = packageName,
+        buildHeaders = { deviceConfigToken ->
+            if (deviceConfigToken != null) {
+                effectiveAuthData.deviceConfigToken = deviceConfigToken
+            }
+            HeaderProvider.getDefaultHeaders(effectiveAuthData, deviceInfo)
+        },
+        fetchDetails = { headers ->
+            get(
+                url = URL_DETAILS,
+                headers = headers,
+                params = mapOf("doc" to packageName),
+                adapter = GoogleApiResponse.ADAPTER,
+                cache = false,
+            ).payload?.detailsResponse
+        },
+        submitPurchase = { headers, parameters ->
+            purchase(headers, parameters)
+        },
+        uploadConfig = { headers ->
+            uploadDeviceConfig(context, headers)
+        },
+    )
 }
 
 private suspend fun HttpClient.purchase(headers: Map<String, String> = emptyMap(), parameters: Map<String, String> = emptyMap()) = post(

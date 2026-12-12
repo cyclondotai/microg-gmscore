@@ -59,6 +59,8 @@ class MigrateHelperService : Service() {
 internal class EmptyMigrateHelper(uid: Int, private val context: Context? = null) : MigrationBinder(HELPER, uid) {
     private val store by lazy { context?.let { MigrationArtifactStore(it) } }
     @Volatile private var stagingStarted = false
+    @Volatile private var pmStaged = false
+    @Volatile private var transportAcquired = false
     private data class Write(val file: ParcelFileDescriptor, val completed: CompletableFuture<Unit>, val id: String = java.util.UUID.randomUUID().toString())
     private val writes = mutableMapOf<String, Write>()
     @Synchronized private fun startWrite(name: String, file: ParcelFileDescriptor) {
@@ -74,11 +76,27 @@ internal class EmptyMigrateHelper(uid: Int, private val context: Context? = null
         }
     }
     @Synchronized private fun finishWrite(name: String, remoteSuccess: Boolean) {
+        ensureBatchNotified()
         val write = requireNotNull(writes.remove(name)) { "No migration write to complete" }
         try {
             check(remoteSuccess) { "Peer reported migration failure" }
             write.completed.get(5, TimeUnit.SECONDS)
             requireNotNull(store).publish(name, write.id)
+            // Android D2D SystemRestoreService opens BackupManager.beginRestoreSession(null, null)
+            // directly without invoking iOS tx 7; acquire the migration restore transport lease once the
+            // peer-staged @pm@ is published so SMS/call logs/settings restore (CYC-3889). Only an Android
+            // source stages @pm@ through tx 3/4 (an iPhone copy's @pm@ is synthesized in tx 7), so this
+            // never moves an iPhone copy's transport before tx 7. If a transient failure skips the @pm@
+            // acquire, retry on subsequent writes of the same Android copy once pmStaged is set. A run
+            // outside Transfer Phone has no companion lease: its failure must not fail the staged write.
+            if (name == ANDROID_SOURCE_PM_ARTIFACT) pmStaged = true
+            if (pmStaged && !transportAcquired) {
+                context?.let {
+                    runCatching { acquireRestoreTransport(it) }
+                        .onSuccess { transportAcquired = true }
+                        .onFailure { err -> Log.w("GmsSwitchSupport", "D2D restore transport acquire skipped (${err.javaClass.simpleName})") }
+                }
+            }
         } finally {
             write.file.close()
             if (!write.completed.isDone) write.completed.cancel(true)
@@ -86,7 +104,26 @@ internal class EmptyMigrateHelper(uid: Int, private val context: Context? = null
         }
     }
     @Synchronized private fun beginStaging() {
-        if (!stagingStarted) { requireNotNull(store).startBatch(); stagingStarted = true }
+        if (!stagingStarted) {
+            requireNotNull(store).startBatch()
+            stagingStarted = true
+            context?.let { MigrationRestoreTransport(it).publishNewBatch() }
+        } else {
+            ensureBatchNotified()
+        }
+    }
+    private fun ensureBatchNotified() {
+        context?.let { MigrationRestoreTransport(it).ensureBatchNotified() }
+    }
+    /**
+     * This helper publishes every staging batch through `batchStarted` (retried with its original staging time on
+     * each later transaction), so the lease is taken with `batchPublished = true` right after that publication:
+     * Transfer Phone then never marks a second batch from `acquire` and stales FakeStore's recorded session.
+     */
+    private fun acquireRestoreTransport(context: Context) {
+        val transport = MigrationRestoreTransport(context)
+        transport.ensureBatchNotified()
+        transport.acquire(batchPublished = true)
     }
     private val io get() = MigrationHelperIo.executor
     private fun complete(callback: IBinder, action: () -> Unit) {
@@ -114,6 +151,7 @@ internal class EmptyMigrateHelper(uid: Int, private val context: Context? = null
                 val callback = requireNotNull(data.readStrongBinder()); data.requireEnd()
                 io.execute {
                     runCatching {
+                        ensureBatchNotified()
                         MigrationSystemRestore(requireNotNull(context)).start { success ->
                             runCatching { sendCallback(callback, VOID_CALLBACK, if (success) 1 else 2) }
                         }
@@ -131,7 +169,7 @@ internal class EmptyMigrateHelper(uid: Int, private val context: Context? = null
                         "scan_volume", "external_primary", null)
                     // Switch's iOS peer opens the current transport, rather than helper tx6.
                     if (requireNotNull(store).contains("com.android.providers.telephony"))
-                        MigrationRestoreTransport(requireNotNull(context)).acquire()
+                        acquireRestoreTransport(requireNotNull(context))
                 }
             }
             3 -> {
@@ -167,6 +205,10 @@ internal class EmptyMigrateHelper(uid: Int, private val context: Context? = null
         }
         reply?.writeNoException()
         return true
+    }
+    companion object {
+        /** Package-metadata set an Android source stages before Switch's SystemRestoreService runs. */
+        private const val ANDROID_SOURCE_PM_ARTIFACT = "@pm@"
     }
 }
 

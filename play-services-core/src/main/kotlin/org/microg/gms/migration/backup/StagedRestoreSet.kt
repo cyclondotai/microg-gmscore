@@ -37,7 +37,7 @@ internal class StagedRestoreSet(private val directory: File) : Closeable {
         try {
             if (token != token() || requested.size !in 1..MAX_PACKAGES) return false
             if (requested.map { it.name }.distinct().size != requested.size || !file("@pm@").isFile) return false
-            packages = requested.filter { runCatching { file(it.name).isFile }.getOrDefault(false) }
+            packages = requested.filter { !isExcludedPackage(it.name) && runCatching { file(it.name).isFile }.getOrDefault(false) }
                 .sortedBy { if (it.name == "@pm@") 0 else 1 }
             if (packages.isEmpty()) return false
             index = -1; active = true; consumed = true; sessionToken = token
@@ -48,7 +48,10 @@ internal class StagedRestoreSet(private val directory: File) : Closeable {
 
     @Synchronized fun next(): Package? {
         check(active)
-        check(consumed) { "Previous restore artifact has not completed" }
+        // BackupManagerService skips ineligible packages (version/signature/allowBackup mismatch)
+        // by calling nextRestorePackage() without reading any bytes from the previous artifact;
+        // only reject advancing past a partially read stream (CYC-3889).
+        check(consumed || bytesRead == 0L) { "Previous restore artifact has not completed" }
         check(token() == sessionToken) { "Migration batch changed during restore" }
         stream?.close(); stream = null
         index++
@@ -90,5 +93,19 @@ internal class StagedRestoreSet(private val directory: File) : Closeable {
     }
     companion object {
         private const val MAX_PACKAGES = 10000
+        // Never restore or allow BackupManagerService to clear-data microG, FakeStore, Switch,
+        // Aurora, Seedvault, or Cyclon's own packages during a D2D transfer (CYC-3889): restoring
+        // com.google.android.gms clears migration-staging/ and destroys staged third-party app backups.
+        private val EXCLUDED_PACKAGES = setOf(
+            "com.google.android.gms",
+            "com.android.vending",
+            "com.google.android.gsf",
+            "com.google.android.apps.restore",
+            "com.aurora.store",
+            "com.stevesoltys.seedvault",
+        )
+        private val EXCLUDED_PREFIXES = listOf("ai.cyclon.", "com.cyclon.", "com.textgavel.")
+        internal fun isExcludedPackage(name: String): Boolean =
+            name in EXCLUDED_PACKAGES || EXCLUDED_PREFIXES.any { name.startsWith(it) }
     }
 }

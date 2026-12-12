@@ -25,9 +25,9 @@ object ContactPhotos {
             !it.optBoolean("default") && it.optJSONObject("metadata")?.optJSONObject("source")?.optString("type") == "CONTACT"
         }
         if (candidates.isEmpty()) return null
-        val photo = if (candidates.size == 1) candidates.single() else candidates.singleOrNull {
+        val photo = if (candidates.size == 1) candidates.single() else candidates.firstOrNull {
             it.optJSONObject("metadata")?.optBoolean("sourcePrimary") == true
-        } ?: throw UnreadableContact()
+        } ?: candidates.first()
         return photo
     }
     fun reference(person: Person): String? = selected(person)?.getString("url")?.also { if (!safeUrl(it) && !PrivatePeopleApi.isPhotoReference(it)) throw UnreadableContact() }
@@ -55,6 +55,10 @@ data class PhotoContact(val contact: LocalContact, val token: String, val baseli
     /** The last metadata read recorded that Google has no photo for this contact. */
     val remoteKnownNone: Boolean = false)
 interface PhotoStore {
+    /**
+     * Every owned contact's photo state. A store may leave [LocalContact.fields] and [LocalContact.baseline] unread here
+     * (photo sync needs only identity, version, flags and journal) and must then reload the row in the write methods.
+     */
     fun photoContacts(): List<PhotoContact>
     fun photoBytes(existing: PhotoContact): ByteArray?
     fun beginPhoto(existing: PhotoContact, pending: JSONObject): PhotoContact
@@ -69,7 +73,8 @@ interface PhotoStore {
 }
 
 class PhotosSync(private val api: ContactsApi, private val photos: PhotosApi,
-    private val store: PhotoStore, private val now: () -> Long = System::currentTimeMillis, private val mode: () -> SyncMode) {
+    private val store: PhotoStore, private val now: () -> Long = System::currentTimeMillis,
+    private val diagnostics: SyncDiagnostics? = null, private val mode: () -> SyncMode) {
     companion object {
         /** A write still unseen this long after sending is treated as lost and sent again. */
         const val RETRY_AFTER_MILLIS = 10 * 60 * 1000L
@@ -79,7 +84,7 @@ class PhotosSync(private val api: ContactsApi, private val photos: PhotosApi,
         var downloaded = 0; var uploaded = 0; var conflicts = 0; var uncertain = 0; var skipped = 0
         for (local in store.photoContacts()) try {
             val contact = local.contact
-            if (local.unreadable) { skipped++; continue }
+            if (local.unreadable) { skipped++; diagnostics?.recordSkip("photo_local_unreadable"); continue }
             if (contact.deleted && contact.pending == null || contact.resource == null || contact.pending != null && contact.pending.optString("kind") != "photo") continue
             val pending = contact.pending
             // No photo here, none removed here, and none on Google as of the metadata pass:
@@ -91,6 +96,7 @@ class PhotosSync(private val api: ContactsApi, private val photos: PhotosApi,
             val current = api.get(contact.resource)
             if (current == null || current.deleted) { if (pending != null) store.rejectPhoto(local); conflicts++; continue }
             val remote = ContactPhotos.reference(current)
+            if (current.photoUnreadable() && remote == null) { uncertain++; continue }
             if (pending != null) {
                 if (pending.optBoolean("conflict")) { conflicts++; continue }
                 val remoteBytes = remote?.let(photos::readPhoto)
@@ -149,6 +155,7 @@ class PhotosSync(private val api: ContactsApi, private val photos: PhotosApi,
             try {
                 if (mode() != SyncMode.TWO_WAY) throw UploadDisabled()
                 val response = photos.writePhoto(contact.resource, bytes)
+                if (bytes == null && response.photoUnreadable()) throw UnreadableContact("photo_unreadable")
                 val responsePhoto = ContactPhotos.reference(response)
                 if ((bytes == null) != (responsePhoto == null)) throw UnreadableContact()
                 // The mutation receipt is authoritative even if an optional
@@ -168,10 +175,11 @@ class PhotosSync(private val api: ContactsApi, private val photos: PhotosApi,
                 if (error.status in listOf(400, 409, 412)) { conflicts++; continue }
                 throw error
             }
-        } catch (error: UnreadableContact) { skipped++ }
+        } catch (error: UnreadableContact) { skipped++; diagnostics?.recordSkip(error.reason ?: "photo_unreadable") }
         return SyncReport(downloaded, uploaded, conflicts, uncertain, skipped)
     }
 }
 
 operator fun SyncReport.plus(other: SyncReport) = SyncReport(downloaded + other.downloaded, uploaded + other.uploaded,
-    conflicts + other.conflicts, uncertain + other.uncertain, skipped + other.skipped, unverifiedImports + other.unverifiedImports)
+    conflicts + other.conflicts, uncertain + other.uncertain, skipped + other.skipped, unverifiedImports + other.unverifiedImports,
+    partialFailure || other.partialFailure)

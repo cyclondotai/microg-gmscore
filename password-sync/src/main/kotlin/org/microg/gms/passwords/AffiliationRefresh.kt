@@ -110,5 +110,15 @@ class AffiliationRefresh(private val store: AffiliationCacheStore, private val t
         const val REFRESH_MILLIS = 24 * 60 * 60 * 1000L
         const val FRESH_MILLIS = 14 * 24 * 60 * 60 * 1000L
         private fun add(value: Long, increment: Long): Long = if (value > Long.MAX_VALUE - increment) throw ProtocolException() else value + increment
+
+        /** Cache-only lookup directly from a snapshot's raw [VaultState.affiliationCache] bytes. */
+        fun cached(raw: ByteArray?, facets: Collection<AffiliationFacet>,
+            now: () -> Long = System::currentTimeMillis): AffiliationResponse? {
+            if (raw == null || facets.isEmpty()) return null
+            return AffiliationRefresh(object : AffiliationCacheStore {
+                override fun read() = raw
+                override fun write(value: ByteArray) { throw UnsupportedOperationException() }
+            }, null, now).cached(facets)
+        }
     }
 }

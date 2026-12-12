@@ -5,7 +5,6 @@
 
 package com.google.android.finsky.expressintegrityservice
 
-import android.accounts.AccountManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -50,17 +49,22 @@ import com.google.android.finsky.buildInstallSourceMetaData
 import com.google.android.finsky.callerAppToIntegrityData
 import com.google.android.finsky.encodeBase64
 import com.google.android.finsky.ensureContainsLockBootloader
-import com.google.android.finsky.getAuthToken
+import com.google.android.finsky.getAuthTokenWithAccount
 import com.google.android.finsky.getExpirationTime
-import com.google.android.finsky.getIntegrityRequestWrapper
 import com.google.android.finsky.getPackageInfoCompat
 import com.google.android.finsky.getPlayCoreVersion
+import com.google.android.finsky.DefaultAuroraAnonymousAuth
+import com.google.android.finsky.isAnonymousIntegrityAccount
 import com.google.android.finsky.isNetworkConnected
+import io.ktor.client.plugins.ClientRequestException
 import com.google.android.finsky.md5
 import com.google.android.finsky.model.IntegrityErrorCode
 import com.google.android.finsky.model.StandardIntegrityException
 import com.google.android.finsky.readAes128GcmBuilderFromClientKey
+import com.google.android.finsky.recordExpressWarmUpSession
 import com.google.android.finsky.requestIntermediateIntegrity
+import com.google.android.finsky.resolveIntegrityRequestWrapperForSession
+import com.google.android.finsky.resolvePlayIntegrityAuth
 import com.google.android.finsky.sha256
 import com.google.android.finsky.signaturesCompat
 import com.google.android.finsky.updateAppIntegrityContent
@@ -77,7 +81,6 @@ import okio.ByteString.Companion.toByteString
 import org.microg.gms.common.PackageUtils
 import org.microg.gms.profile.ProfileManager
 import org.microg.gms.vending.PlayIntegrityData
-import org.microg.vending.billing.DEFAULT_ACCOUNT_TYPE
 import org.microg.vending.proto.Timestamp
 import kotlin.random.Random
 
@@ -138,13 +141,39 @@ private class ExpressIntegrityServiceImpl(private val context: Context, override
 
                 val clientKey = updateExpressClientKey(context)
 
-                val authToken = getAuthToken(context, AUTH_TOKEN_SCOPE)
+                val packageInfo = context.packageManager.getPackageInfoCompat(
+                    expressIntegritySession.packageName, PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES
+                )
+
+                val authResult = resolvePlayIntegrityAuth(
+                    context = context,
+                    packageName = expressIntegritySession.packageName,
+                    versionCode = packageInfo.versionCode,
+                    webViewRequestMode = expressIntegritySession.webViewRequestMode,
+                )
+                val (deviceTokenAuthIdentity, authToken) = if (expressIntegritySession.webViewRequestMode != 0) {
+                    getAuthTokenWithAccount(context, AUTH_TOKEN_SCOPE)
+                } else {
+                    authResult.accountName to authResult.authToken
+                }
                 if (TextUtils.isEmpty(authToken)) {
                     Log.w(TAG, "warmUpIntegrityToken: Got null auth token for type: $AUTH_TOKEN_SCOPE")
                 }
-                Log.d(TAG, "Standard integrity authentication available: ${authToken.isNotEmpty()}")
+                Log.d(TAG, "Standard integrity authentication available: ${authToken.isNotEmpty()}, licensed: ${authResult.licensed}")
 
-                val expressFilePB = updateExpressAuthTokenWrapper(context, expressIntegritySession, authToken, clientKey)
+                val defaultAccountName: String = if (expressIntegritySession.webViewRequestMode != 0) {
+                    RESULT_UN_AUTH
+                } else {
+                    authResult.accountName
+                }
+
+                val expressFilePB = updateExpressAuthTokenWrapper(
+                    context = context,
+                    expressIntegritySession = expressIntegritySession,
+                    authToken = authToken,
+                    clientKey = clientKey,
+                    authIdentity = deviceTokenAuthIdentity,
+                )
 
                 val tokenWrapper = expressFilePB.tokenWrapper ?: AuthTokenWrapper()
                 val tokenClientKey = tokenWrapper.clientKey ?: ClientKey()
@@ -174,9 +203,6 @@ private class ExpressIntegrityServiceImpl(private val context: Context, override
                     deviceIntegrity, false, deviceKeyMd5, deviceIntegrityAndExpiredKey.expiredDeviceKey
                 )
 
-                val packageInfo = context.packageManager.getPackageInfoCompat(
-                    expressIntegritySession.packageName, PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES
-                )
                 val certificateSha256Hashes = packageInfo.signaturesCompat.map {
                     it.toByteArray().sha256().encodeBase64(noPadding = true, noWrap = true, urlSafe = true)
                 }
@@ -200,8 +226,15 @@ private class ExpressIntegrityServiceImpl(private val context: Context, override
 
                 Log.d(TAG, "Sending intermediate integrity request")
 
-                val intermediateIntegrityResponse = requestIntermediateIntegrity(context, authToken, intermediateIntegrityRequest).intermediateIntegrityResponseWrapper?.intermediateIntegrityResponse
-                    ?: IntermediateIntegrityResponse()
+                val intermediateIntegrityResponse = try {
+                    requestIntermediateIntegrity(context, authToken, intermediateIntegrityRequest).intermediateIntegrityResponseWrapper?.intermediateIntegrityResponse
+                        ?: IntermediateIntegrityResponse()
+                } catch (e: ClientRequestException) {
+                    if (e.response.status.value == 401 && isAnonymousIntegrityAccount(defaultAccountName)) {
+                        DefaultAuroraAnonymousAuth.invalidateToken(context, authToken)
+                    }
+                    throw e
+                }
 
                 Log.d(TAG, "Received intermediate integrity response")
 
@@ -214,14 +247,6 @@ private class ExpressIntegrityServiceImpl(private val context: Context, override
                         throw StandardIntegrityException(error.errorCode, "Server-specified exception")
                     } else null
                 }
-
-                val defaultAccountName: String = runCatching {
-                    if (expressIntegritySession.webViewRequestMode != 0) {
-                        RESULT_UN_AUTH
-                    } else {
-                        AccountManager.get(context).getAccountsByType(DEFAULT_ACCOUNT_TYPE).firstOrNull()?.name ?: RESULT_UN_AUTH
-                    }
-                }.getOrDefault(RESULT_UN_AUTH)
 
                 val callerKeyMd5 = clientKey.encode().md5() ?: throw StandardIntegrityException("Null callerKeyMd5")
                 val refreshClientKey = clientKey.newBuilder()
@@ -251,6 +276,7 @@ private class ExpressIntegrityServiceImpl(private val context: Context, override
                 validateIntermediateIntegrityResponse(intermediateIntegrityResponseData)
 
                 updateLocalExpressFilePB(context, intermediateIntegrityResponseData)
+                recordExpressWarmUpSession(context, expressIntegritySession, defaultAccountName)
 
                 visitData?.updateAppIntegrityContent(context, System.currentTimeMillis(), "$TAG visited success.", true)
                 callback?.onWarmResult(bundleOf(KEY_WARM_UP_SID to expressIntegritySession.sessionId))
@@ -313,15 +339,7 @@ private class ExpressIntegrityServiceImpl(private val context: Context, override
 
                 updateExpressSessionTime(context, expressIntegritySession, refreshWarmUpMethodTime = false, refreshRequestMethodTime = true)
 
-                val defaultAccountName: String = runCatching {
-                    if (expressIntegritySession.webViewRequestMode != 0) {
-                        RESULT_UN_AUTH
-                    } else {
-                        AccountManager.get(context).getAccountsByType(DEFAULT_ACCOUNT_TYPE).firstOrNull()?.name ?: RESULT_UN_AUTH
-                    }
-                }.getOrDefault(RESULT_UN_AUTH)
-
-                val integrityRequestWrapper = getIntegrityRequestWrapper(context, expressIntegritySession, defaultAccountName)
+                val integrityRequestWrapper = resolveIntegrityRequestWrapperForSession(context, expressIntegritySession)
                 if (integrityRequestWrapper == null) {
                     Log.w(TAG, "integrityRequestWrapper is null")
                     callback?.onRequestResult(bundleOf(KEY_ERROR to IntegrityErrorCode.INTEGRITY_TOKEN_PROVIDER_INVALID))

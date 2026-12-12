@@ -84,8 +84,13 @@ public class CheckinService extends IntentService {
                     Log.d(TAG, "Checked in as " + Long.toHexString(info.getAndroidId()));
                     String accountType = AuthConstants.DEFAULT_ACCOUNT_TYPE;
                     for (Account account : AccountManager.get(this).getAccountsByType(accountType)) {
-                        PeopleManager.loadUserInfo(this, account);
+                        if (org.microg.gms.cyclon.DeviceAccount.INSTANCE.mayShow(this, account)) {
+                            org.microg.gms.mdisync.MdiProfileSyncManager.syncAccountAsync(this, account);
+                        } else {
+                            PeopleManager.loadUserInfo(this, account);
+                        }
                     }
+                    org.microg.gms.mdisync.MdiProfilePeriodicSyncWorker.schedule(this);
                     McsService.scheduleReconnect(this);
                     if (intent.hasExtra(EXTRA_RESULT_RECEIVER)) {
                         ResultReceiver receiver = intent.getParcelableExtra(EXTRA_RESULT_RECEIVER);
@@ -119,7 +124,9 @@ public class CheckinService extends IntentService {
 
     static void schedule(Context context) {
         AlarmManager alarmManager = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
-        PendingIntent pendingIntent = PendingIntentCompat.getService(context, TriggerReceiver.class.getName().hashCode(), new Intent(context, TriggerReceiver.class), PendingIntent.FLAG_ONE_SHOT | PendingIntent.FLAG_UPDATE_CURRENT, false);
-        alarmManager.set(AlarmManager.RTC, Math.max(LastCheckinInfo.read(context).getLastCheckin() + REGULAR_CHECKIN_INTERVAL, System.currentTimeMillis() + BACKUP_CHECKIN_DELAY), pendingIntent);
+        PendingIntent pendingIntent = PendingIntentCompat.getBroadcast(context, TriggerReceiver.class.getName().hashCode(), new Intent(context, TriggerReceiver.class), PendingIntent.FLAG_ONE_SHOT | PendingIntent.FLAG_UPDATE_CURRENT, false);
+        LastCheckinInfo info = LastCheckinInfo.read(context);
+        long interval = CheckinManager.needsGServicesResync(context, info) ? CheckinManager.MIN_CHECKIN_INTERVAL : REGULAR_CHECKIN_INTERVAL;
+        alarmManager.set(AlarmManager.RTC, Math.max(info.getLastCheckin() + interval, System.currentTimeMillis() + BACKUP_CHECKIN_DELAY), pendingIntent);
     }
 }

@@ -5,8 +5,10 @@
 
 package com.google.android.gms.credential.manager.common;
 
+import android.app.PendingIntent;
+import com.google.android.gms.common.api.ApiMetadata;
 import com.google.android.gms.common.api.Status;
 
 interface IPendingIntentCallback {
-    void onPendingIntent(in Status status, in PendingIntent pendingIntent);
+    oneway void onPendingIntent(in Status status, in PendingIntent pendingIntent, in ApiMetadata apiMetadata) = 0;
 }

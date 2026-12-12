@@ -84,6 +84,27 @@
       "modules": [
         "play-services-core"
       ]
+    },
+    {
+      "title": "Chromium Open Screen (Cast mirroring)",
+      "license": "BSD-3-Clause",
+      "texts": [
+        "openscreen.txt"
+      ],
+      "modules": [
+        "play-services-core"
+      ]
+    },
+    {
+      "title": "BoringSSL (Cast mirroring)",
+      "license": "Apache-2.0",
+      "texts": [
+        "openscreen-boringssl.txt",
+        "Apache-2.0.txt"
+      ],
+      "modules": [
+        "play-services-core"
+      ]
     }
   ],
   "dependencies": {
@@ -231,6 +252,17 @@
       ]
     },
     "androidx.autofill:autofill:1.0.0": {
+      "licenses": [
+        "Apache-2.0"
+      ],
+      "texts": [
+        "Apache-2.0.txt"
+      ],
+      "metadataSources": [
+        "http://www.apache.org/licenses/LICENSE-2.0.txt"
+      ]
+    },
+    "androidx.autofill:autofill:1.1.0": {
       "licenses": [
         "Apache-2.0"
       ],
@@ -1878,17 +1910,6 @@
         "http://www.apache.org/licenses/LICENSE-2.0.txt"
       ]
     },
-    "com.google.protobuf:protobuf-java:2.6.0": {
-      "licenses": [
-        "BSD-3-Clause"
-      ],
-      "texts": [
-        "protobuf-2.6.0.txt"
-      ],
-      "metadataSources": [
-        "http://www.opensource.org/licenses/bsd-license.php"
-      ]
-    },
     "com.google.protobuf:protobuf-javalite:3.25.5": {
       "licenses": [
         "BSD-3-Clause"
@@ -1992,17 +2013,6 @@
       ]
     },
     "de.hdodenhof:circleimageview:1.3.0": {
-      "licenses": [
-        "Apache-2.0"
-      ],
-      "texts": [
-        "Apache-2.0.txt"
-      ],
-      "metadataSources": [
-        "http://www.apache.org/licenses/LICENSE-2.0.txt"
-      ]
-    },
-    "info.armills.chromecast-java-api-v2:api-v2-raw-request:0.10.4-raw-request-1": {
       "licenses": [
         "Apache-2.0"
       ],
@@ -2209,39 +2219,6 @@
       ],
       "metadataSources": [
         "https://www.apache.org/licenses/LICENSE-2.0.txt"
-      ]
-    },
-    "javax.jmdns:jmdns:3.4.1": {
-      "licenses": [
-        "Apache-2.0"
-      ],
-      "texts": [
-        "Apache-2.0.txt"
-      ],
-      "metadataSources": [
-        "http://www.apache.org/licenses/LICENSE-2.0.txt"
-      ]
-    },
-    "org.codehaus.jackson:jackson-core-asl:1.9.13": {
-      "licenses": [
-        "Apache-2.0"
-      ],
-      "texts": [
-        "Apache-2.0.txt"
-      ],
-      "metadataSources": [
-        "META-INF/LICENSE and META-INF/NOTICE in cached runtime JAR"
-      ]
-    },
-    "org.codehaus.jackson:jackson-mapper-asl:1.9.13": {
-      "licenses": [
-        "Apache-2.0"
-      ],
-      "texts": [
-        "Apache-2.0.txt"
-      ],
-      "metadataSources": [
-        "META-INF/LICENSE and META-INF/NOTICE in cached runtime JAR"
       ]
     },
     "org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.9.22": {
@@ -2535,15 +2512,6 @@
       "texts": [
         "slf4j-1.7.36.txt"
       ],
-      "metadataSources": [
-        "http://www.opensource.org/licenses/mit-license.php"
-      ]
-    },
-    "org.slf4j:slf4j-api:2.1.0-alpha1": {
-      "licenses": [
-        "MIT"
-      ],
-      "texts": [],
       "metadataSources": [
         "http://www.opensource.org/licenses/mit-license.php"
       ]

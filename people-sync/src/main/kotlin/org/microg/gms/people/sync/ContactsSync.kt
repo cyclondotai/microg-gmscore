@@ -15,10 +15,19 @@ interface ContactStore {
     fun checkpoint(): String?
     fun checkpoint(token: String)
     fun contacts(): List<LocalContact>
+    /** Owned contacts linked to any of [resources]; an incremental pull reads only these instead of every row. */
+    fun contacts(resources: Set<String>): List<LocalContact> = contacts().filter { it.resource in resources }
+    /** Owned contacts with a local edit or an open journal: the only rows an upload pass visits. */
+    fun dirtyOrPendingContacts(): List<LocalContact> = contacts().filter { it.dirty || it.pending != null }
+    /**
+     * True when [apply] of [remote] over the clean [existing] row would write back exactly what is stored (baseline,
+     * photo state and flags). The caller has already matched the etag and the projected fields.
+     */
+    fun isUpToDate(existing: LocalContact, remote: Person): Boolean = false
     // Imported rows have no trustworthy baseline. Reconcile against a complete,
     // account-scoped snapshot before a pull can insert a second raw contact.
     fun hasImportCandidates(): Boolean = false
-    fun reconcileImports(people: List<Person>, full: Boolean): Int = 0
+    fun reconcileImports(people: List<Person>, full: Boolean, fetch: ((String) -> Person?)? = null): Int = 0
     fun project(person: Person): Fields
     fun apply(person: Person, existing: LocalContact?, readOnly: Boolean)
     fun remove(existing: LocalContact)
@@ -34,11 +43,13 @@ interface ContactStore {
 }
 
 data class SyncReport(val downloaded: Int, val uploaded: Int, val conflicts: Int, val uncertain: Int, val skipped: Int = 0,
-    val unverifiedImports: Int = 0)
+    val unverifiedImports: Int = 0, val partialFailure: Boolean = false)
 
 class ContactsSync(private val api: ContactsApi, private val store: ContactStore,
-    private val mode: () -> SyncMode) {
-    private data class Snapshot(val people: List<Person>, val token: String, val full: Boolean, val skipped: Int, val unreadable: Set<String>)
+    private val diagnostics: SyncDiagnostics?, private val mode: () -> SyncMode) {
+    constructor(api: ContactsApi, store: ContactStore, mode: () -> SyncMode) : this(api, store, null, mode)
+    private data class Snapshot(val people: List<Person>, val token: String, val full: Boolean, val skipped: Int,
+        val unreadable: Set<String>, val partialFailure: Boolean = false)
     private fun acknowledgeReadback(existing: LocalContact, person: Person?) {
         val pending = existing.pending!!
         val sent = jsonFields(pending.getJSONObject("local"))
@@ -48,24 +59,54 @@ class ContactsSync(private val api: ContactsApi, private val store: ContactStore
         store.acknowledge(if (unchanged) existing else existing.copy(version = Long.MIN_VALUE), person)
     }
 
+    /**
+     * A pull that matches the stored copy exactly is skipped: rewriting it would bump the row version (breaking
+     * compare-and-set and undo for other writers), drop IS_SUPER_PRIMARY defaults and replace every data row ID.
+     */
+    private fun unchanged(existing: LocalContact?, remote: Person): Boolean {
+        if (existing == null || existing.dirty || existing.pending != null || existing.deleted || existing.unsupported ||
+            existing.etag != remote.etag) return false
+        val projected = store.project(remote)
+        val incomplete = remote.incompleteFields()
+        val fieldsMatch = if (incomplete.isEmpty()) existing.fields == projected else {
+            (existing.fields.keys + projected.keys).all { key ->
+                key in incomplete || existing.fields[key] == projected[key]
+            }
+        }
+        return fieldsMatch && store.isUpToDate(existing, remote)
+    }
+
     private fun download(token: String?): Snapshot {
         val people = linkedMapOf<String, Person>()
         val pages = mutableSetOf<String>()
         var pageToken: String? = null
         var skipped = 0
+        var partialFailure = false
         val unreadable = mutableSetOf<String>()
         do {
             check(mode() != SyncMode.OFF) { "Contacts sync disabled" }
             val page = api.list(token, pageToken)
             skipped += page.skipped
+            partialFailure = partialFailure || page.partialFailure
             unreadable.addAll(page.unreadableResources)
             for (person in page.people) {
-                check(people.put(person.resource, person) == null) { "Duplicate remote contact" }
+                if (person.resource in unreadable) continue
+                val existing = people[person.resource]
+                if (existing != null) {
+                    if (canonical(existing.json) == canonical(person.json)) continue
+                    // Conflicting versions of the same contact across pages: quarantine only this contact.
+                    people.remove(person.resource)
+                    unreadable.add(person.resource)
+                    skipped++
+                    diagnostics?.recordSkip("duplicate_conflict")
+                    continue
+                }
+                people[person.resource] = person
                 check(people.size <= 100_000) { "Contact snapshot too large" }
             }
             pageToken = page.nextPage
             if (pageToken == null) return Snapshot(people.values.toList(),
-                page.nextSync ?: throw IOException("Missing contacts checkpoint"), token == null, skipped, unreadable)
+                page.nextSync ?: throw IOException("Missing contacts checkpoint"), token == null, skipped, unreadable, partialFailure)
             check(pages.add(pageToken) && pages.size <= 1_000) { "Invalid contact pagination" }
         } while (true)
     }
@@ -78,24 +119,28 @@ class ContactsSync(private val api: ContactsApi, private val store: ContactStore
             if (saved != null && e.expired) download(null) else throw e
         }
         check(mode() != SyncMode.OFF) { "Contacts sync disabled" }
-        val unverifiedImports = if (snapshot.skipped == 0) store.reconcileImports(snapshot.people, snapshot.full) else 0
+        val incomplete = snapshot.skipped > 0 || snapshot.partialFailure
+        val unverifiedImports = if (!incomplete) store.reconcileImports(snapshot.people, snapshot.full, api::get) else 0
         var skipped = snapshot.skipped
+        var partialFailure = snapshot.partialFailure
         var downloaded = 0
         var uploaded = 0
         var conflicts = 0
         var uncertain = 0
-        val local = store.contacts()
+        val seen = snapshot.people.map { it.resource }.toSet()
+        // Only a full snapshot can prove a row absent, so only it needs every owned row; an incremental pull
+        // (usually empty when idle) reads just the rows it names.
+        val local = if (snapshot.full) store.contacts() else store.contacts(seen)
         val byResource = local.filter { it.resource != null }.associateBy { it.resource!! }
         check(byResource.size == local.count { it.resource != null }) { "Duplicate local remote identifier" }
-        val seen = snapshot.people.map { it.resource }.toSet()
         val removals = mutableListOf<LocalContact>()
-        val pendingCreates = local.filter { it.pending?.optString("kind") == "create" }
+        val pendingCreates = store.dirtyOrPendingContacts().filter { it.pending?.optString("kind") == "create" }
 
         for (remote in snapshot.people) try {
-            if (remote.resource in snapshot.unreadable || remote.deleted && skipped > 0) continue
+            if (remote.resource in snapshot.unreadable || remote.deleted && (skipped > 0 || partialFailure)) continue
             val createOwner = pendingCreates.singleOrNull { it.pending!!.optString("creationId") == remote.creationId() }
             if (createOwner != null) {
-                if (!remote.deleted && snapshot.skipped == 0 && snapshot.people.count { it.creationId() == remote.creationId() } == 1) {
+                if (!remote.deleted && !incomplete && remote.incompleteFields().isEmpty() && snapshot.people.count { it.creationId() == remote.creationId() } == 1) {
                     acknowledgeReadback(createOwner, remote)
                     uploaded++
                 }
@@ -104,34 +149,35 @@ class ContactsSync(private val api: ContactsApi, private val store: ContactStore
             val existing = byResource[remote.resource]
             // A partial import snapshot cannot prove that a new remote person
             // has no unowned copy. Existing owned contacts can still progress.
-            if (existing == null && importing && snapshot.skipped > 0) continue
+            if (existing == null && importing && incomplete) continue
             // Never overwrite pending requests or local edits with a pull.
             if (existing?.pending != null || existing?.dirty == true) continue
             if (remote.deleted) {
                 if (existing != null) removals.add(existing)
             } else {
+                if (unchanged(existing, remote)) continue
                 val current = if (existing != null && existing.etag != remote.etag) api.get(remote.resource) else remote
                 if (current == null || current.deleted) {
                     if (existing != null) removals.add(existing)
                 } else store.apply(current, existing, mode() != SyncMode.TWO_WAY)
                 downloaded++
             }
-        } catch (e: UnreadableContact) { skipped++ }
-        if (snapshot.full && skipped == 0) for (existing in local) try {
+        } catch (e: UnreadableContact) { skipped++; diagnostics?.recordSkip(e.reason ?: "contact_pull_unreadable") }
+        if (snapshot.full && skipped == 0 && !partialFailure) for (existing in local) try {
             if (existing.resource == null || existing.resource in seen || existing.dirty || existing.pending != null) continue
             // List reads lag behind writes. Verify absence using a direct read
             // before removing a row after a full snapshot or token reset.
             val current = api.get(existing.resource)
             if (current == null || current.deleted) removals.add(existing)
-            else store.apply(current, existing, mode() != SyncMode.TWO_WAY)
-        } catch (e: UnreadableContact) { skipped++ }
+            else if (!unchanged(existing, current)) store.apply(current, existing, mode() != SyncMode.TWO_WAY)
+        } catch (e: UnreadableContact) { skipped++; diagnostics?.recordSkip(e.reason ?: "contact_absence_unreadable") }
 
         // Validate all pull reads before deleting anything. A late unreadable
         // direct read must also preserve earlier deletion candidates.
-        if (skipped == 0) for (existing in removals) store.remove(existing)
+        if (skipped == 0 && !partialFailure) for (existing in removals) store.remove(existing)
 
-        for (existing in store.contacts().filter { it.dirty || it.pending != null }) try {
-            if (existing.resource in snapshot.unreadable || existing.deleted && skipped > 0) continue
+        for (existing in store.dirtyOrPendingContacts()) try {
+            if (existing.resource in snapshot.unreadable || existing.deleted && (skipped > 0 || partialFailure)) continue
             if (existing.pending?.optString("kind") == "photo") {
                 // Photo recovery does not apply metadata skipped above. Hold the
                 // checkpoint so a later pass revisits it after the journal clears.
@@ -145,15 +191,20 @@ class ContactsSync(private val api: ContactsApi, private val store: ContactStore
                         // A lost create reply must never trigger a second POST.
                         // The unique clientData marker allows eventual readback.
                         val recovery = if (snapshot.full) snapshot else download(null)
-                        if (!snapshot.full) skipped += recovery.skipped
-                        val all = if (recovery.skipped == 0) recovery.people else emptyList()
-                        val matches = all.filter { !it.deleted && it.creationId() == pending.getString("creationId") }
+                        if (!snapshot.full) {
+                            skipped += recovery.skipped
+                            partialFailure = partialFailure || recovery.partialFailure
+                        }
+                        val all = if (recovery.skipped == 0 && !recovery.partialFailure) recovery.people else emptyList()
+                        val matches = all.filter { !it.deleted && it.incompleteFields().isEmpty() && it.creationId() == pending.getString("creationId") }
                         if (matches.size == 1) { acknowledgeReadback(existing, matches.single()); true } else false
                     }
                     "update" -> {
                         val current = api.get(pending.getString("resource"))
                         val expected = jsonFields(pending.getJSONObject("expected"))
-                        if (current != null && expected.all { (key, value) -> (store.project(current)[key] ?: "[]") == value }) {
+                        val incompleteRemote = current?.incompleteFields() ?: emptySet()
+                        if (current != null && expected.keys.none { it in incompleteRemote } &&
+                            expected.all { (key, value) -> (store.project(current)[key] ?: "[]") == value }) {
                             acknowledgeReadback(existing, current); true
                         } else false
                     }
@@ -234,10 +285,10 @@ class ContactsSync(private val api: ContactsApi, private val store: ContactStore
                 if (e.status in listOf(400, 409, 412)) { conflicts++; continue }
                 throw e
             }
-        } catch (e: UnreadableContact) { skipped++ }
+        } catch (e: UnreadableContact) { skipped++; diagnostics?.recordSkip(e.reason ?: "contact_upload_unreadable") }
         // Retrying the old checkpoint revisits any pull skipped for dirty rows.
-        if (conflicts == 0 && uncertain == 0 && skipped == 0 && mode() != SyncMode.OFF) store.checkpoint(snapshot.token)
-        return SyncReport(downloaded, uploaded, conflicts, uncertain, skipped, unverifiedImports)
+        if (conflicts == 0 && uncertain == 0 && skipped == 0 && !partialFailure && mode() != SyncMode.OFF) store.checkpoint(snapshot.token)
+        return SyncReport(downloaded, uploaded, conflicts, uncertain, skipped, unverifiedImports, partialFailure)
     }
 
     companion object {

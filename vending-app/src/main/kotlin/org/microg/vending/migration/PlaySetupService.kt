@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.os.IBinder
 import android.os.Parcel
 import android.os.ResultReceiver
+import android.util.Log
 import org.microg.gms.common.GooglePackagePermission
 import org.microg.gms.utils.ExtendedPackageInfo
 import java.util.concurrent.Executors
@@ -32,7 +33,7 @@ class PlaySetupService : Service() {
     override fun onDestroy() { protocol.close(); work.shutdown(); super.onDestroy() }
     companion object {
         const val DESCRIPTOR = "com.android.vending.setup.IPlaySetupServiceV2"
-        private const val SWITCH = "com.google.android.apps.restore"
+        internal const val SWITCH = "com.google.android.apps.restore"
         internal fun catalog(documents: List<Bundle>) = Bundle().apply {
             fun group(items: List<Bundle>) = arrayOf(Bundle().apply {
                 putString("title", "Apps from your previous phone")
@@ -75,8 +76,9 @@ internal class PlaySetupProtocol(open: () -> MigrationInstallQueue,
                     val options = readBundle(data); end(data)
                     val docs = options.getParcelableArray("documents")?.map { it as Bundle }.orEmpty()
                     queue.recordOptions(options)
-                    // Only Play application documents can be installed by the Aurora bridge.
-                    if (!queue.storeReady()) storeUpdateError() else if (options.getInt("documents_type", 0) !in setOf(0, 3)) Bundle().apply {
+                    // Only Play application documents can be installed by the Aurora bridge: the iPhone copy's matched
+                    // apps (3) and the Android copy's Play backup (2, eko.c: AppDetails.y as eqc.o read them, CYC-3889).
+                    if (!queue.storeReady()) storeUpdateError() else if (options.getInt("documents_type", 0) !in SETUP_DOCUMENT_TYPES) Bundle().apply {
                         putBoolean("accepted", false); putBundle("error", Bundle().apply { putString("reason", "unsupported_documents_type"); putString("exception_type", "UnsupportedOperationException") })
                     } else { select(docs); Bundle().apply { putBoolean("accepted", true) } }
                 }
@@ -88,9 +90,9 @@ internal class PlaySetupProtocol(open: () -> MigrationInstallQueue,
                     execute { publish() }
                     reply?.writeNoException(); return true
                 }
-                // There is no Google backup, paid account library or recommended preinstall claim.
+                // There is no paid account library or recommended preinstall claim.
                 4, 5 -> { data.readString(); end(data); emptyDocuments() }
-                6 -> { data.readString(); data.readLong(); end(data); emptyDocuments() }
+                6 -> { val account = data.readString(); val androidId = data.readLong(); end(data); backup(account, androidId) }
                 21 -> { end(data); emptyDocuments() }
                 1 -> { val r = readReceiver(data); end(data); r?.send(1, Bundle()); reply?.writeNoException(); return true }
                 2 -> { end(data); reply?.writeNoException(); return true }
@@ -147,6 +149,7 @@ internal class PlaySetupProtocol(open: () -> MigrationInstallQueue,
         val prepared = queue.control(6)
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(catalogSeconds)
         fun preparationFailures(results: List<Bundle>) = results.onEach { result ->
+            if (result.getString("error") == "store_unavailable") result.putBoolean("recoverable", true)
             if (!prepared.getBoolean("ready") && result.getString("error") in setOf("anonymous_sign_in_required", "store_unavailable")) {
                 result.putBoolean("recoverable", true)
                 result.putString("error", prepared.getString("error", "store_unavailable"))
@@ -186,14 +189,66 @@ internal class PlaySetupProtocol(open: () -> MigrationInstallQueue,
             catch (_: Exception) { task.cancel(true); MigrationInstallQueue.unavailable(names[index], "lookup_timeout").apply { putBoolean("recoverable", true) } }
         }
     }
+    /**
+     * CYC-3889: Switch's getBackupDocuments in an Android-to-Android copy. Right after the other phone's summary,
+     * MigrationManager.fetchAppData asks it once for each of the phone's Google accounts with the other phone's Android ID
+     * and shows the Apps row only when one lists apps; with no Google account it asks nothing. Aurora reads Play's backup
+     * of that phone for the account (op 9: Play's own getBackupDocumentChoices) and the answer takes the Play Store's shape
+     * (Play 50.7.37 apov, atbp.B, aprk.a). An answer Switch should ask again for (a store outage, the network, a token
+     * still coming) is Play's error alone (atbp.y): Switch's client (lxp, lxt.k) throws on it and asks twice more, 4 s
+     * apart (backup_max_get_packages_for_device_retry_calls). An account with no backup, or none Aurora can ask with,
+     * answers no apps without an error, so Switch moves on to the next account at once.
+     */
+    private fun backup(account: String?, androidId: Long): Bundle {
+        val session = queue.catalogSession()
+        if (account.isNullOrBlank() || androidId == 0L) return emptyDocuments()
+        if (!queue.storeReady()) return playError("Update App Store before transferring apps", "StoreUpdateRequiredException")
+        val call = lookups.submit<Bundle> { queue.backupDocuments(account, androidId) }
+        val answer = try { call.get(backupSeconds, TimeUnit.SECONDS) } catch (_: Exception) {
+            call.cancel(true)
+            return playError("network_failure", "TimeoutException")
+        }
+        if (!answer.getBoolean("success")) {
+            val reason = answer.getString("error") ?: "unknown"
+            // A store without the backup (an older Aurora), no such account or no backup: asking again changes nothing.
+            if (answer.getBoolean("unsupported") || !answer.getBoolean("recoverable")) {
+                Log.i(TAG, "No Play backup of the other phone for this account: $reason")
+                return emptyDocuments()
+            }
+            return playError(reason, "BackupDocumentsUnavailableException")
+        }
+        fun documents(key: String) = answer.getParcelableArrayList<Bundle>(key).orEmpty()
+            .filter {
+                val pkg = it.getString("package_name")
+                !pkg.isNullOrBlank() && pkg != PlaySetupService.SWITCH && pkg.length <= 255 && PACKAGE.matches(pkg) && !it.getString("title").isNullOrBlank()
+            }
+            .map { switchDocument(it, account) }
+        val restorable = documents("documents")
+        // Switch keeps the first account's answer for an app another account also lists (fetchAppData's sets): an app an
+        // earlier account of this copy restores is not left out of it because a later one cannot.
+        val listed = synchronized(backupLock) {
+            ((if (backupSession == session) backupRestorable else emptySet()) + restorable.map { it.getString("package_name")!! })
+                .also { backupSession = session; backupRestorable = it }
+        }
+        val unrestorable = documents("unrestorable").filter { it.getString("package_name") !in listed }
+        val all = restorable + unrestorable
+        queue.recordCatalog(all, expectedSession = session)
+        Log.i(TAG, "Play backup of the other phone: ${restorable.size} apps, ${unrestorable.size} it cannot restore")
+        return PlaySetupService.catalog(all)
+    }
+    private val backupLock = Any()
+    private var backupSession: String? = null
+    private var backupRestorable: Set<String> = emptySet()
     private fun Bundle.retryable() = getInt("availability") != 1 && getBoolean("recoverable") && getString("error") != "lookup_timeout"
     private fun unchecked(name: String) = Bundle().apply {
         putString("package_name", name); putString("title", name); putInt("availability", 1)
         putLong("install_size", 0); putBoolean("is_paid", false); putBoolean("unchecked", true)
     }
     private fun select(documents: List<Bundle>) {
-        validate(documents.map { requireNotNull(it.getString("package_name")) })
-        queue.select(documents)
+        // Never allow Switch to queue a self-update over the pinned system Android Switch mid-transfer (CYC-3889).
+        val filtered = documents.filter { it.getString("package_name") != PlaySetupService.SWITCH }
+        validate(filtered.map { requireNotNull(it.getString("package_name")) })
+        queue.select(filtered)
     }
     fun publish() = MigrationSetupReceivers.publish(queue)
     companion object {
@@ -203,6 +258,11 @@ internal class PlaySetupProtocol(open: () -> MigrationInstallQueue,
          * call, AppDetailsHelper.getCompatibleDocuments); this bounds its "checking apps" wait.
          */
         @VisibleForTesting internal var catalogSeconds = 75L
+        /** How long Aurora may take for one account's backup (a token for the account, then one Play request). */
+        @VisibleForTesting internal var backupSeconds = 45L
+        private const val TAG = "PlaySetupService"
+        /** setupDocuments' documents_type for Play backup documents (2) and matched iPhone apps (3); 0 when Switch sends none. */
+        private val SETUP_DOCUMENT_TYPES = setOf(0, 2, 3)
         private const val LOOKUPS = 12
         /** Time left in the catalog deadline needed for a second lookup of apps that failed for a passing reason. */
         private const val RETRY_MIN_SECONDS = 5L
@@ -221,5 +281,25 @@ internal class PlaySetupProtocol(open: () -> MigrationInstallQueue,
             })
         }
         private fun emptyDocuments() = Bundle().apply { putParcelableArray("document_groups", emptyArray<Bundle>()) }
+        /** Play's error answer (atbp.y): Switch's getBackupDocuments client asks again on it. */
+        private fun playError(reason: String, exceptionType: String) = Bundle().apply {
+            putBundle("error", Bundle().apply { putString("reason", reason); putString("exception_type", exceptionType) })
+        }
+        /**
+         * One app of Play's backup as the Play Store hands it to Switch (atbp.B over aqzq.s): a backup document (doc_type 2)
+         * of [account], default-selected, with Play's priority (1 when Play wants it before setup completes or ranks it under
+         * 100, else 3) and network_type as Play sets them. Switch hands it back in setupDocuments as it is.
+         */
+        internal fun switchDocument(document: Bundle, account: String) = Bundle(document).apply {
+            val first = document.getBoolean("install_before_setup")
+            putInt("doc_type", 2)
+            putString("authAccount", account)
+            putBoolean("is_required", false)
+            putBoolean("is_default", true)
+            putBoolean("install_before_setup_complete", first)
+            putInt("priority", if (first || (document.containsKey("backup_priority") && document.getInt("backup_priority") < 100)) 1 else 3)
+            putInt("network_type", if (first) 1 else 0)
+            putBoolean("is_visible", true)
+        }
     }
 }

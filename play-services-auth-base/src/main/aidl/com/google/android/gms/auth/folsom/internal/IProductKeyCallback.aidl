@@ -9,6 +9,6 @@ import com.google.android.gms.common.api.Status;
 import com.google.android.gms.auth.folsom.ProductKey;
 import com.google.android.gms.common.api.ApiMetadata;
 
-interface IProductKeyCallback {
+oneway interface IProductKeyCallback {
     void onResult(in Status status, in ProductKey[] productKeyArr, in ApiMetadata apiMetadata);
 }

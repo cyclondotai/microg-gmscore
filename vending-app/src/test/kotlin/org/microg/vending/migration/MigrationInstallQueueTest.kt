@@ -69,7 +69,7 @@ class MigrationInstallQueueTest {
             if (operation == 3) state("none") else answer(installs.last())
         }.apply { sentOptions = { operation, options -> if (operation == 2) installs += options!!.getBoolean("owner_account_approved") } }
     @Test fun anonymousRefusalFallsBackToThePhonesGoogleAccountByItself() {
-        for (error in listOf("rate_limited", "not_found", "anonymous_sign_in_required")) {
+        for (error in listOf("rate_limited", "not_found", "app_not_supported", "anonymous_sign_in_required")) {
             clear()
             val installs = mutableListOf<Boolean>()
             val queue = fallbackQueue(true, installs) { owner -> if (owner) state("queued") else MigrationInstallQueue.unavailable("org.example.app", error) }
@@ -108,6 +108,60 @@ class MigrationInstallQueueTest {
             assertEquals(2, installs.size)
         }
     }
+    /** 11-17 founders-02: refused apps waited for the end of a 287-app pass before their Google-account retry. */
+    @Test fun aLongPassQueuesARefusedAppForTheGoogleAccountWithinAMinute() {
+        val names = (1..5).map { "org.example.app$it" }
+        val downloads = names.associateWith { state("none") }.toMutableMap()
+        val ownerInstalls = mutableListOf<String>()
+        var now = 0L
+        var handoffs = 0
+        var refusedPendingAtEnd = false
+        fun lastHandoff() = ++handoffs == names.size
+        val queue = MigrationInstallQueue(context, { _, _ -> Bundle().apply { putBoolean("owner_account_fallback", true) } }) { operation, name ->
+            if (operation == 3) Bundle(downloads.getValue(name))
+            else {
+                now += 20_000 // each handoff takes 20 s
+                // The first app is refused the anonymous session as soon as it was queued.
+                (if (name == names[0]) state("failed").apply { putString("error", "failed"); putString("errorCode", "app_not_purchased") }
+                    else state("queued")).also { downloads[name] = it }
+            }
+        }.apply { sentOptions = { operation, options ->
+            if (operation == 2 && options!!.getBoolean("owner_account_approved")) ownerInstalls += "x"
+            // By the last handoff of the pass (80 s in), the refusal is already queued again for the Google account.
+            if (operation == 2 && options!!.getString("session_id") != null && lastHandoff()) refusedPendingAtEnd = names[0] in pending()
+        } }
+        queue.select(names.map { name -> Bundle().apply { putString("package_name", name); putLong("version_code", 12) } })
+        queue.dispatchRound(clock = { now })
+        // CYC-2499: queued again within the pass, and handed to the Google account in that same pass (not the next round).
+        assertEquals("retried with the Google account in the same pass", 1, ownerInstalls.size)
+        assertFalse(names[0] in queue.pending())
+        assertFalse("the retry is not the pass's last handoff", refusedPendingAtEnd)
+    }
+
+    /** #100 review: a status Aurora gave before an install was recorded must not freeze the app for owner review. */
+    @Test fun aStatusAskedBeforeAnInstallWasRecordedIsNotApplied() {
+        val asked = java.util.concurrent.CountDownLatch(1); val go = java.util.concurrent.CountDownLatch(1)
+        var installed = false
+        val queue = MigrationInstallQueue(context) { operation, _ ->
+            when {
+                operation == 2 -> { installed = true; state("queued") }
+                Thread.currentThread().name == "summary" -> { val before = installed; asked.countDown(); go.await(5, java.util.concurrent.TimeUnit.SECONDS); if (before) state("queued") else state("none") }
+                else -> if (installed) state("queued") else state("none")
+            }
+        }
+        queue.select(selected())
+        var summary: Bundle? = null
+        val thread = Thread({ summary = queue.summary() }, "summary").apply { start() }
+        assertTrue(asked.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        assertTrue(queue.dispatch("org.example.app"))   // queued meanwhile
+        go.countDown(); thread.join(5000)
+        val app = summary!!.getParcelableArray("cyclon_app_results")!!.map { it as Bundle }.single()
+        assertNotEquals("owner_action_required", app.getString("status"))
+        assertFalse(app.getBoolean("terminal"))
+        // The next summary sees the queued install.
+        assertEquals("queued", queue.summary().getParcelableArray("cyclon_app_results")!!.map { it as Bundle }.single().getString("status"))
+    }
+
     /** 10-30 customer-98: the Google account's Play offered an older version than Switch listed (Blindmate, Tinder). */
     @Test fun theGoogleAccountFallbackAcceptsTheVersionPlayOffersThatAccount() {
         val minimums = mutableListOf<Long>()
@@ -447,6 +501,139 @@ class MigrationInstallQueueTest {
         assertTrue(queue.pending(id).isEmpty())
         repeat(3) { queue.dispatch("org.example.app", id); queue.summary(id) }
         assertEquals(1, installs)
+    }
+
+    @Test fun installedSatisfyingTargetNormalizesStaleInstallingStatusAndHealsSavedRow() {
+        val queue = MigrationInstallQueue(context) { operation, _ ->
+            if (operation == 2) state("installing", false, 0)
+            else state("installing", true, 12).apply { putBoolean("package_present", true) }
+        }
+        val id = queue.beginTransfer()
+        queue.select(selected())
+        queue.finishSelection(id)
+        queue.dispatch("org.example.app", id)
+        val summary = queue.summary(id)
+        assertTrue(summary.getBoolean("all_installed"))
+        assertTrue(summary.getBoolean("complete"))
+        val receipt = summary.getParcelableArray("cyclon_app_results")!!.single() as Bundle
+        assertEquals("installed", receipt.getString("status"))
+        assertTrue(receipt.getBoolean("installed"))
+        assertTrue(receipt.getBoolean("terminal"))
+
+        // Also self-heals a previously persisted terminal row frozen with status="installing".
+        val prefs = context.getSharedPreferences("migration-installs", Context.MODE_PRIVATE)
+        prefs.edit().putString("$id:org.example.app:status", "installing").commit()
+        val healed = queue.summary(id).getParcelableArray("cyclon_app_results")!!.single() as Bundle
+        assertEquals("installed", healed.getString("status"))
+        // And handoff() must also report "installed" for a previously persisted installed=true / status="installing" row.
+        val run = "11111111-1111-1111-1111-111111111111"
+        prefs.edit().putString("handoff_run", run).putString("handoff_session", id)
+            .putStringSet("$id:handoff_packages", setOf("org.example.app")).commit()
+        assertEquals(listOf("installed"), queue.handoff(run).getStringArrayList("statuses"))
+    }
+
+    private val app = "org.example.app"
+    private fun selectedAt(version: Long) = listOf(Bundle().apply { putString("package_name", app); putLong("version_code", version) })
+    private fun copy(status: String, version: Long, offer: Long) = state(status, true, version).apply {
+        putLong("version_code", offer); putBoolean("package_present", true)
+    }
+    private fun row(receipt: Bundle) = receipt.getParcelableArray("cyclon_app_results")!!.single() as Bundle
+    /** A row as save() wrote it before it applied the version floor: installed=true kept for any copy on the phone. */
+    private fun legacyRow(id: String, status: String, installedVersion: Long) {
+        check(context.getSharedPreferences("migration-installs", Context.MODE_PRIVATE).edit()
+            .putString("$id:$app:status", status).putBoolean("$id:$app:installed", true)
+            .putBoolean("$id:$app:terminal", true).putLong("$id:$app:installedVersion", installedVersion).commit())
+    }
+    private fun handoffStatus(queue: MigrationInstallQueue, id: String): String {
+        val run = "22222222-2222-2222-2222-222222222222"
+        check(context.getSharedPreferences("migration-installs", Context.MODE_PRIVATE).edit()
+            .putString("handoff_run", run).putString("handoff_session", id)
+            .putStringSet("$id:handoff_packages", setOf(app)).commit())
+        return queue.handoff(run).getStringArrayList("statuses")!!.single()
+    }
+
+    @Test fun lowerVersionCopyIsNeverReportedInstalled() {
+        // Aurora installs the selected 13 while the phone still has 12 (installed=true below the floor).
+        val queue = MigrationInstallQueue(context) { _, _ -> copy("installing", version = 12, offer = 13) }
+        val id = queue.beginTransfer()
+        queue.select(selectedAt(13))
+        queue.finishSelection(id)
+        queue.dispatch(app, id) // record() saves Aurora's answer
+        val prefs = context.getSharedPreferences("migration-installs", Context.MODE_PRIVATE)
+        assertFalse(prefs.getBoolean("$id:$app:installed", true))
+        assertEquals("installing", handoffStatus(queue, id))
+        for (receipt in listOf(queue.summary(id, reschedule = false), queue.cachedSummary(id))) {
+            assertNotEquals("installed", row(receipt).getString("status"))
+            assertFalse(row(receipt).getBoolean("installed"))
+            assertFalse(receipt.getBoolean("all_installed"))
+        }
+
+        // save() with a terminal receipt: summary() then returns document() as saved.
+        queue.save(app, copy("installing", version = 12, offer = 13).apply { putBoolean("terminal", true) }, true, id)
+        assertFalse(prefs.getBoolean("$id:$app:installed", true))
+        assertEquals("installing", row(queue.summary(id, reschedule = false)).getString("status"))
+
+        // A row saved before the floor existed: document(), summary(), cachedSummary() and handoff() apply it on read.
+        legacyRow(id, "installing", installedVersion = 12)
+        assertEquals("installing", handoffStatus(queue, id))
+        for (receipt in listOf(queue.summary(id, reschedule = false), queue.cachedSummary(id))) {
+            assertEquals("installing", row(receipt).getString("status"))
+            assertFalse(row(receipt).getBoolean("installed"))
+            assertFalse(receipt.getBoolean("all_installed"))
+        }
+
+        // A saved status="installed" below a raised floor (for example, another selection chunk raised expectedVersion)
+        // must never leak as "installed" from handoff(), cachedSummary(), or summary().
+        legacyRow(id, "installed", installedVersion = 12)
+        assertEquals("queued", handoffStatus(queue, id))
+        val cachedStale = queue.cachedSummary(id)
+        assertEquals("queued", row(cachedStale).getString("status"))
+        assertFalse(row(cachedStale).getBoolean("installed"))
+        assertFalse(row(cachedStale).getBoolean("terminal"))
+        assertFalse(cachedStale.getBoolean("all_installed"))
+        val liveStale = queue.summary(id, reschedule = false)
+        assertNotEquals("installed", row(liveStale).getString("status"))
+        assertFalse(row(liveStale).getBoolean("installed"))
+        assertFalse(liveStale.getBoolean("all_installed"))
+    }
+
+    @Test fun satisfyingCopyNormalizesStaleStatusAtTheOwnerAccountFloorAndKeepsRemovedAndRestoringData() {
+        val queue = MigrationInstallQueue(context) { _, _ -> copy("installing", version = 12, offer = 12) }
+        val id = queue.beginTransfer()
+        queue.select(selectedAt(13))
+        queue.finishSelection(id)
+        val prefs = context.getSharedPreferences("migration-installs", Context.MODE_PRIVATE)
+        // The app fell back to the phone's Google account, whose Play offer (12) is the floor instead of the listed 13.
+        check(prefs.edit().putBoolean("$id:$app:owner_account", true).putLong("$id:$app:ownerVersion", 12).commit())
+
+        queue.save(app, copy("installing", version = 12, offer = 12).apply { putBoolean("terminal", true) }, true, id)
+        assertEquals("installed", prefs.getString("$id:$app:status", null))
+        assertTrue(prefs.getBoolean("$id:$app:installed", false))
+        assertEquals("installed", handoffStatus(queue, id))
+        for (receipt in listOf(queue.summary(id, reschedule = false), queue.cachedSummary(id))) {
+            assertEquals("installed", row(receipt).getString("status"))
+            assertTrue(row(receipt).getBoolean("installed"))
+            assertTrue(receipt.getBoolean("all_installed"))
+        }
+
+        // A stale saved status at the floor reads as installed.
+        legacyRow(id, "installing", installedVersion = 12)
+        assertEquals("installed", handoffStatus(queue, id))
+        assertEquals("installed", row(queue.summary(id, reschedule = false)).getString("status"))
+
+        // Removed and owner review stay what they are.
+        for (kept in listOf("removed", "owner_action_required")) {
+            legacyRow(id, kept, installedVersion = 12)
+            assertEquals(kept, handoffStatus(queue, id))
+            assertEquals(kept, row(queue.summary(id, reschedule = false)).getString("status"))
+        }
+
+        // An Android-to-Android copy still restoring the app's data stays restoring_data.
+        legacyRow(id, "installing", installedVersion = 12)
+        check(prefs.edit().putString("$id:option:restore_source", "1").putBoolean("$id:start_acknowledged", true)
+            .putStringSet("$id:app_data_restore_pending", setOf(app)).commit())
+        assertEquals("restoring_data", handoffStatus(queue, id))
+        assertTrue(row(queue.cachedSummary(id)).getBoolean("restoring_data"))
     }
 
 }
