@@ -42,7 +42,8 @@ internal class GuardUnavailableException(message: String) : Exception(message)
 
 /** An opened DroidGuard handle. [snapshot] blocks; [close] must be safe to call more than once. */
 internal interface RecaptchaBaseGuardHandle {
-    fun snapshot(input: Map<String, String>): String
+    /** Null means the process was already gone and no snapshot was sent. */
+    fun snapshot(input: Map<String, String>): String?
     fun close()
 }
 
@@ -131,7 +132,10 @@ internal class DroidGuardRecaptchaBaseGuard(
         fun isInitialized(): Boolean =
             if (handle is DroidGuardClientHandle) handle.isInitialized else handle.isOpened
 
-        override fun snapshot(input: Map<String, String>): String = handle.snapshot(input)
+        override fun snapshot(input: Map<String, String>): String? {
+            if (handle is DroidGuardClientHandle && !handle.hasLiveBinder()) return null
+            return checkNotNull(handle.snapshot(input))
+        }
 
         override fun close() {
             if (closed.compareAndSet(false, true)) handle.close()
@@ -231,5 +235,5 @@ private suspend fun Task<String>.awaitResult(): String =
     }
 
 /** Runs a blocking snapshot off the caller's thread; cancellation interrupts the wait. */
-internal suspend fun RecaptchaBaseGuardHandle.snapshotInterruptible(input: Map<String, String>): String =
+internal suspend fun RecaptchaBaseGuardHandle.snapshotInterruptible(input: Map<String, String>): String? =
     runInterruptible(Dispatchers.IO) { snapshot(input) }

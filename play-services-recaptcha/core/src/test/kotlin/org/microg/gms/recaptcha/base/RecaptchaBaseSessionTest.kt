@@ -153,6 +153,7 @@ class RecaptchaBaseSessionTest {
         val reply = callbacks.nextExecute()
         assertEquals(CommonStatusCodes.INTERNAL_ERROR, reply.status.statusCode)
         assertNull(reply.result)
+        assertTrue(guard.results.isEmpty())
         assertEquals(1, guard.handles.single().closeCount.get())
     }
 

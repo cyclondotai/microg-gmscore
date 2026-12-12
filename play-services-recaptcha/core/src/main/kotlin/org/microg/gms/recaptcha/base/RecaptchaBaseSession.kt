@@ -101,16 +101,15 @@ internal class RecaptchaBaseSession(
             val input = mapOf(KEY_TOKEN to nonce)
             val outcome = try {
                 val guardResult = withTimeout(timeoutMillis) {
-                    val handle = takeInitialized()
-                    if (handle != null) {
+                    val snapshot = takeInitialized()?.let { handle ->
                         try {
                             handle.snapshotInterruptible(input)
                         } finally {
                             handle.close()
                         }
-                    } else {
-                        guard.results(callerPackage, input)
                     }
+                    // A process may have exited while the client was idle. Only start fresh before dispatch.
+                    snapshot ?: guard.results(callerPackage, input)
                 }
                 val payload = RecaptchaBasePayloads.build(guardResult, id)
                 Status.SUCCESS to ExecuteResult(payload.payload, payload.payloadBytes)

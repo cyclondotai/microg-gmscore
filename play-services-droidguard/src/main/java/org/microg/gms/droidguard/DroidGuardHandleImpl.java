@@ -97,6 +97,12 @@ public class DroidGuardHandleImpl implements DroidGuardHandle {
         return handle != null && error == null && handle.asBinder().pingBinder();
     }
 
+    /** Check a retained handle for known process death without sending another synchronous transaction. */
+    public boolean hasLiveBinder() {
+        IDroidGuardHandle current = handle;
+        return current != null && current.asBinder().isBinderAlive();
+    }
+
     /**
      * Whether the service's handle initialized its DroidGuard runtime. {@link #isOpened()} only shows that the handle's
      * Binder is alive: the service keeps an initialization failure to itself and answers later snapshots with error

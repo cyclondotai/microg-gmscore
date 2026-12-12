@@ -80,10 +80,13 @@ class RecaptchaBaseDroidGuardClientTest {
         private val codes: MutableList<Int> = Collections.synchronizedList(ArrayList())
         val proxy: IDroidGuardHandle = IDroidGuardHandle.Stub.asInterface(this)
 
+        @Volatile var alive = true
+        override fun isBinderAlive(): Boolean = alive
         override fun queryLocalInterface(descriptor: String): IInterface? = null
 
         override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
             codes += code
+            if (!alive) throw android.os.DeadObjectException()
             if (code in unknownCodes) return false
             return target.transact(code, data, reply, flags)
         }
@@ -126,8 +129,8 @@ class RecaptchaBaseDroidGuardClientTest {
         }
 
         override fun close() {
-            closes.incrementAndGet()
             current = null
+            closes.incrementAndGet()
         }
 
         override fun getInitState(): Int =
@@ -300,6 +303,30 @@ class RecaptchaBaseDroidGuardClientTest {
     // --- a present reply without supplemental action ---
 
     @Test
+    fun serviceDeathBeforeFirstExecuteUsesAFreshHandleOnce() {
+        val original = RemoteHandle(RecordingServiceHandle { DroidGuardInitReply(null, null) })
+        val restarted = RecordingServiceHandle { DroidGuardInitReply(null, null) }
+        val replacement = RemoteHandle(restarted)
+        val guard = DroidGuardRecaptchaBaseGuard({
+            clientFor(apiClient(if (original.alive) original else replacement))
+        }, { true }, workers())
+        val session = RecaptchaBaseSession(CALLER, guard, scope)
+        val callbacks = RecordingCallbacks()
+        session.init(callbacks)
+        assertEquals(CommonStatusCodes.SUCCESS, callbacks.nextInit().status.statusCode)
+        original.alive = false
+        session.execute(callbacks, "synthetic-nonce", "synthetic-id")
+        assertEquals(CommonStatusCodes.SUCCESS, nextIdlingMainLooper(callbacks).status.statusCode)
+        assertEquals(0, original.count(SNAPSHOT))
+        assertEquals(1, replacement.count(INIT_WITH_REQUEST))
+        assertEquals(CALLER, restarted.runtimes.single().caller)
+        assertEquals("synthetic-nonce", restarted.snapshots.single().second[KEY_TOKEN])
+        awaitTrue("close after service restart") { original.count(CLOSE) == 1 && restarted.closes.get() == 1 }
+        session.close()
+        assertEquals(2, callbacks.count.get())
+    }
+
+    @Test
     fun emptyReplyKeepsOneRuntimeWithTheVerifiedCallerThroughSnapshotAndClose() {
         val service = RecordingServiceHandle { DroidGuardInitReply(null, null) }
         val remote = RemoteHandle(service)
@@ -394,6 +421,8 @@ class RecaptchaBaseDroidGuardClientTest {
         val service = RecordingServiceHandle { DroidGuardInitReply(null, null) }
         val client = clientFor(apiClient(RemoteHandle(service)))
         assertArrayEquals("synthetic-dg-runtime-1-null".toByteArray(), decodeResult(client.getResults("synthetic-other-flow", emptyMap(), null).result!!))
+        // This fixture reuses one service handle. Let its queued close finish before reinitializing it.
+        awaitTrue("one-shot close") { service.closes.get() == 1 }
         val handle = client.init("synthetic-other-flow", null).result!!
         assertArrayEquals("synthetic-dg-runtime-2-null".toByteArray(), decodeResult(handle.snapshot(emptyMap())))
         handle.close()
