@@ -6,7 +6,6 @@
 package org.microg.gms.recaptcha.base
 
 import android.content.Context
-import com.google.android.gms.droidguard.DroidGuard
 import com.google.android.gms.droidguard.DroidGuardClient
 import com.google.android.gms.droidguard.DroidGuardHandle
 import com.google.android.gms.droidguard.internal.DroidGuardResultsRequest
@@ -74,7 +73,7 @@ internal class DroidGuardRecaptchaBaseGuard(
     private val workers: Executor = SHARED_WORKERS,
 ) : RecaptchaBaseGuard {
     constructor(context: Context) : this(
-        context.applicationContext.let { app -> { DroidGuard.getClient(app) } },
+        BaseDroidGuardClient(context.applicationContext).let { client -> { client } },
         context.applicationContext.let { app -> { DroidGuardPreferences.isAvailable(app) } },
     )
 

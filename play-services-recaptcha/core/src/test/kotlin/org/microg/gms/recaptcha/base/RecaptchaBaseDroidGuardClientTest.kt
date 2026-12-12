@@ -46,6 +46,8 @@ import org.robolectric.shadows.ShadowLooper
 import java.io.File
 import java.util.Collections
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -196,6 +198,103 @@ class RecaptchaBaseDroidGuardClientTest {
         val file = File.createTempFile("synthetic-dg", ".apk", context.cacheDir)
         file.writeText("synthetic")
         return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+    }
+
+    // Use the production Base client, replacing only the service transport. A callback can
+    // arrive inline for a warm binding, or on the main thread after a cold connection.
+    @Test
+    fun repeatedOpensShareOneHandlerAndCloseIndependently() {
+        val threads = mutableSetOf<Thread>()
+        val disconnects = AtomicInteger()
+        val handles = mutableListOf<RecordingServiceHandle>()
+        val client = BaseDroidGuardClient { callback, failure, handler ->
+            threads.add(handler.looper.thread)
+            val remote = RecordingServiceHandle { DroidGuardInitReply(null, null) }
+            handles += remote
+            object : DroidGuardApiClient(context, callback, failure, handler) {
+                override fun connect() = callback.onConnected(null)
+                override fun isConnected() = true
+                override fun getServiceInterface(): IDroidGuardService = HandleService(remote)
+                override fun disconnect() { disconnects.incrementAndGet() }
+            }
+        }
+        val held = client.init(RECAPTCHA_BASE_FLOW, null).result
+        repeat(100) {
+            val request = DroidGuardResultsRequest().apply { bundle.putString(KEY_THIRD_PARTY_CALLER, "caller.$it") }
+            client.getResults(RECAPTCHA_BASE_FLOW, emptyMap(), request)
+            assertEquals("caller.$it", handles.last().runtimes.single().caller)
+        }
+        awaitTrue("one-shot disconnects") { disconnects.get() == 100 }
+        assertEquals(0, handles.first().closes.get())
+        assertEquals(1, threads.size)
+        held.close()
+        awaitTrue("last disconnect") { disconnects.get() == 101 }
+        assertTrue(handles.all { it.closes.get() == 1 })
+    }
+
+    @Test
+    fun coldCallbackReturnsWhileOpenIsBlockedAndTimeoutClosesLateHandle() {
+        val connected = LinkedBlockingQueue<ConnectionCallbacks>()
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val disconnected = CountDownLatch(1)
+        val remote = RecordingServiceHandle {
+            started.countDown()
+            release.awaitOrFail()
+            DroidGuardInitReply(null, null)
+        }
+        val client = BaseDroidGuardClient { callback, failure, handler ->
+            object : DroidGuardApiClient(context, callback, failure, handler) {
+                override fun connect() { connected.add(callback) }
+                override fun isConnected() = true
+                override fun getServiceInterface(): IDroidGuardService = HandleService(remote)
+                override fun disconnect() = disconnected.countDown()
+            }
+        }
+        val guard = DroidGuardRecaptchaBaseGuard({ client }, { true }, workers())
+        val session = RecaptchaBaseSession(CALLER, guard, scope, timeoutMillis = 1000)
+        val replies = RecordingCallbacks()
+        try {
+            session.init(replies)
+            val callback = connected.poll(5, TimeUnit.SECONDS) ?: error("missing connection")
+            callback.onConnected(null)
+            started.awaitOrFail()
+            assertEquals(CommonStatusCodes.TIMEOUT, replies.nextInit().status.statusCode)
+            assertEquals(0, remote.closes.get())
+        } finally {
+            release.countDown()
+            session.close()
+        }
+        disconnected.awaitOrFail()
+        assertEquals(1, remote.closes.get())
+        assertEquals(1, replies.count.get())
+    }
+
+    @Test
+    fun failureOrTimeoutDisconnectsWithoutOpening() {
+        val disconnects = AtomicInteger()
+        for (reportFailure in listOf(true, false)) {
+            val client = BaseDroidGuardClient { callback, failure, handler ->
+                object : DroidGuardApiClient(context, callback, failure, handler) {
+                    override fun connect() {
+                        state = ConnectionState.CONNECTING
+                        if (reportFailure) failure.onConnectionFailed(ConnectionResult(ConnectionResult.API_UNAVAILABLE))
+                    }
+                    override fun disconnect() {
+                        super.disconnect()
+                        assertEquals(ConnectionState.NOT_CONNECTED, state)
+                        disconnects.incrementAndGet()
+                    }
+                }
+            }
+            try {
+                client.init(RECAPTCHA_BASE_FLOW, DroidGuardResultsRequest().setTimeoutMillis(20))
+                fail("opened a disconnected client")
+            } catch (_: GuardUnavailableException) {
+                // Expected.
+            }
+        }
+        assertEquals(2, disconnects.get())
     }
 
     // --- a present reply without supplemental action ---
