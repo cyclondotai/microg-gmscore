@@ -295,7 +295,7 @@ internal object JibeProvisioning {
         val step2Url = queryUrl(acsBase, device, includeDroidGuardSupport = false)
         val step2 = transport.execute(Ts43HttpRequest("POST", step2Url, step2Headers, body, 30))
         val summary = if (step2.code == 200) summarizeXml(step2.body) else "step2_http=${step2.code}"
-        val diag = "acs=${acsBase.host} op=${device.simOperator} gid1=${device.gid1} fullImsi=${device.fullImsi} hasImei=${device.imei.isNotEmpty()} hasInstId=${device.instanceIdToken.isNotEmpty()} hasIid=${iidToken.isNotEmpty()} iidS1=$includeIidOnStep1 iidS2=$includeIidOnStep2 profile=${device.rcsProfile}/${device.rcsVersion} port=${device.smsPort} cookieLen=${challenge.jibeCookieValue.length} tempTokLen=${tempToken.length} dgLen=${dgResult.length} dgPkg=${device.dgPackage}"
+        val diag = "acs=${acsBase.host} op=${device.simOperator} gid1=${device.gid1} imsiMode=${device.imsiMode.ifEmpty { if (device.fullImsi) "full" else "prefix" }} imsiLen=${imsiParam(device).length} hasImei=${device.imei.isNotEmpty()} hasInstId=${device.instanceIdToken.isNotEmpty()} hasIid=${iidToken.isNotEmpty()} iidS1=$includeIidOnStep1 iidS2=$includeIidOnStep2 profile=${device.rcsProfile}/${device.rcsVersion} port=${device.smsPort} cookieLen=${challenge.jibeCookieValue.length} tempTokLen=${tempToken.length} dgLen=${dgResult.length} dgPkg=${device.dgPackage}"
         return Result(step1.code, step2.code, true, summary, if (step2.code == 200) step2.body else "", diag)
     }
 

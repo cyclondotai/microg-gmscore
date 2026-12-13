@@ -24,6 +24,8 @@ import android.telephony.TelephonyManager
 import android.util.Log
 import kotlinx.coroutines.runBlocking
 import org.microg.gms.constellation.ConstellationIidTokens
+import org.microg.gms.droidguard.DroidGuardClientTrace
+import org.microg.gms.droidguard.DroidGuardResponseFrame
 import org.microg.gms.droidguard.GuardCallback
 import org.microg.gms.droidguard.Utils as DroidGuardUtils
 import org.microg.gms.droidguard.core.DroidGuardPreferences
@@ -238,6 +240,8 @@ class RcsEntitlementService : Service() {
         )
         val iccid = info.iccId.orEmpty()
         val gmsVersion = ownVersionName()
+        val frameDg = opts.getBoolean("frame_dg", true)
+        val dgB64 = opts.getString("dg_b64").orEmpty()
 
         val result = JibeProvisioning.provision(
             acsBase = acsBase,
@@ -253,12 +257,12 @@ class RcsEntitlementService : Service() {
                 ) ?: throw IOException("Empty TS.43 temporary token")
             },
             runDroidGuard = { bindingMap ->
-                runDroidGuardRcsProvisioning(dgPkg, bindingMap)
+                runDroidGuardRcsProvisioning(dgPkg, bindingMap, frameDg, dgB64)
             },
             includeIidOnStep1 = includeIidS1,
             includeIidOnStep2 = includeIidS2,
         )
-        val fullSummary = "step1=${result.step1Http} step2=${result.step2Http} challenge=${result.hasChallenge}\ndiag: ${result.diag}\n${result.summary}"
+        val fullSummary = "step1=${result.step1Http} step2=${result.step2Http} challenge=${result.hasChallenge}\ndiag: ${result.diag} frameDg=$frameDg dgB64=$dgB64\n${result.summary}"
         Log.i(TAG, "Jibe result: $fullSummary")
         reply.result(
             status = if (result.step2Http == 200) 0 else SERVICE_NOT_AVAILABLE,
@@ -268,18 +272,34 @@ class RcsEntitlementService : Service() {
         )
     }
 
-    private fun runDroidGuardRcsProvisioning(pkg: String, bindingMap: Map<String, String>): String {
+    private fun runDroidGuardRcsProvisioning(
+        pkg: String,
+        bindingMap: Map<String, String>,
+        frameDg: Boolean,
+        dgB64: String,
+    ): String {
         HardwareAttestationBlockingProvider.ensureEnabled(DroidGuardPreferences.isHardwareAttestationBlocked(this))
         SerialUnflaky.fetch()
+        val trace = DroidGuardClientTrace.start()
         val factory = NetworkHandleProxyFactory(this)
         val handle = factory.createHandle(pkg, "rcs_provisioning", GuardCallback(this, pkg), null)
         try {
             if (!handle.init()) throw IOException("DroidGuard init failed for rcs_provisioning")
-            val bytes = handle.handle::class.java
+            trace.record(DroidGuardClientTrace.INIT_END)
+            trace.record(DroidGuardClientTrace.SNAPSHOT_START)
+            val rawBytes = handle.handle::class.java
                 .getDeclaredMethod("ss", Map::class.java)
                 .invoke(handle.handle, bindingMap) as ByteArray
-            val token = DroidGuardUtils.toBase64(bytes)
-            Log.d(TAG, "DroidGuard rcs_provisioning snapshot ok (len=${token.length})")
+            trace.record(DroidGuardClientTrace.SNAPSHOT_END)
+            val bytes = if (frameDg && DroidGuardResponseFrame.shouldFrame(rawBytes)) {
+                DroidGuardResponseFrame.frame(rawBytes, trace, DroidGuardResponseFrame.clientUuid(this))
+            } else rawBytes
+            val token = when (dgB64.lowercase()) {
+                "std" -> android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+                "url_pad" -> android.util.Base64.encodeToString(bytes, android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP)
+                else -> DroidGuardUtils.toBase64(bytes)
+            }
+            Log.d(TAG, "DroidGuard rcs_provisioning snapshot ok (raw=${rawBytes.size} framed=$frameDg len=${token.length})")
             return token
         } finally {
             runCatching { handle.close() }
