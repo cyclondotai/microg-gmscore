@@ -501,8 +501,7 @@ class RcsEntitlementService : Service() {
             currentVersion = opts.getInt("current_version", 0),
             provisioningToken = opts.getString("provisioning_token").orEmpty(),
         )
-        val simNumber = runCatching { subscriptions.getPhoneNumber(sub).trim() }.getOrDefault("")
-            .ifEmpty { runCatching { phone.line1Number.orEmpty().trim() }.getOrDefault("") }
+        val simNumber = readSimPhoneNumber(subscriptions, phone, sub)
         val providedMsisdn = opts.getString("msisdn")?.trim().orEmpty()
         val resolvedMsisdn = providedMsisdn.ifEmpty { simNumber }
         val resolvedSource = when {
@@ -591,6 +590,33 @@ class RcsEntitlementService : Service() {
                 clearOtpSession(sub)
                 reply.result(status = SERVICE_NOT_AVAILABLE, http = outcome.httpCode, what = responseWhat, summary = outcome.reason)
             }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun readSimPhoneNumber(
+        subscriptions: SubscriptionManager,
+        phone: TelephonyManager,
+        sub: Int,
+    ): String {
+        val modern = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            try {
+                subscriptions.getPhoneNumber(sub).trim()
+            } catch (_: SecurityException) {
+                ""
+            } catch (_: RuntimeException) {
+                ""
+            }
+        } else {
+            ""
+        }
+        if (modern.isNotEmpty()) return modern
+        return try {
+            phone.line1Number.orEmpty().trim()
+        } catch (_: SecurityException) {
+            ""
+        } catch (_: RuntimeException) {
+            ""
         }
     }
 
