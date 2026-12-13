@@ -23,7 +23,7 @@ class JibeProvisioningTest {
     }
 
     @Test fun parseChallengeExtractsMethodChallengeNonceAndJibeCookie() {
-        val xml = """<client-authenticity-request xmlns="urn:gsma:params:xml:ns:cfg:clientauth:req">
+        val xml = """<!-- Google Jibe ACS challenge --><client-authenticity-request xmlns="urn:gsma:params:xml:ns:cfg:clientauth:req">
             <method id="1" name="goog-droidguard"><param name="challenge">chal-uuid-1</param></method>
             <nonce>nonce-uuid-2</nonce>
             </client-authenticity-request>"""
@@ -33,6 +33,7 @@ class JibeProvisioningTest {
         )
         assertNotNull(parsed)
         assertEquals("1", parsed!!.methodId)
+        assertEquals(null, JibeProvisioning.parseChallenge("<!DOCTYPE foo>$xml", emptyList()))
         assertEquals("chal-uuid-1", parsed.challenge)
         assertEquals("nonce-uuid-2", parsed.nonce)
         assertEquals("cookie-val-xyz", parsed.jibeCookieValue)

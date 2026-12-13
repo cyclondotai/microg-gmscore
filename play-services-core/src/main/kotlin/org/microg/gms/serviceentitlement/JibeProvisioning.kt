@@ -343,7 +343,9 @@ internal object JibeProvisioning {
     }
 
     private fun parseXml(xml: String): Element? {
-        if (xml.isBlank() || "<!" in xml || '\u0000' in xml) return null
+        if (xml.isBlank() || '\u0000' in xml) return null
+        val upper = xml.uppercase(Locale.US)
+        if ("<!DOCTYPE" in upper || "<!ENTITY" in upper) return null
         return try {
             val factory = DocumentBuilderFactory.newInstance().apply {
                 isExpandEntityReferences = false

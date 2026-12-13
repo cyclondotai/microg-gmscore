@@ -32,6 +32,7 @@ import org.microg.gms.droidguard.Utils as DroidGuardUtils
 import org.microg.gms.droidguard.core.DroidGuardPreferences
 import org.microg.gms.droidguard.core.HardwareAttestationBlockingProvider
 import org.microg.gms.droidguard.core.NetworkHandleProxyFactory
+import org.microg.gms.droidguard.core.RemoteHandleImpl
 import org.microg.gms.droidguard.core.SerialUnflaky
 import org.microg.gms.droidguard.core.ServiceCallProxy
 import org.microg.gms.serviceentitlement.ServiceEntitlementStatusCodes.INVALID_ES_URL
@@ -268,6 +269,9 @@ class RcsEntitlementService : Service() {
         )
         val fullSummary = "step1=${result.step1Http} step2=${result.step2Http} challenge=${result.hasChallenge}\ndiag: ${result.diag} frameDg=$frameDg dgB64=$dgB64\n${result.summary}"
         Log.i(TAG, "Jibe result: $fullSummary")
+        if (!current()) {
+            return reply.result(INVALID_SUBSCRIPTION_ID, what = PROVISION_JIBE, summary = "subscription changed during provisioning")
+        }
         reply.result(
             status = if (result.step2Http == 200) 0 else SERVICE_NOT_AVAILABLE,
             http = if (result.step2Http != -1) result.step2Http else result.step1Http,
@@ -321,30 +325,51 @@ class RcsEntitlementService : Service() {
         ServiceCallProxy.maySetBlockDumpForService(this, "activity")
         val trace = DroidGuardClientTrace.start()
         val request = DroidGuardResultsRequest().setOpenHandles(1)
-        val factory = NetworkHandleProxyFactory(this)
-        val handle = factory.createHandle(pkg, flow, GuardCallback(this, pkg), request)
-        try {
-            if (!handle.init()) throw IOException("DroidGuard init failed for $flow")
-            val rb = runCatching { handle.handle.javaClass.getDeclaredMethod("rb").invoke(handle.handle) }.getOrNull()
-            trace.record(DroidGuardClientTrace.INIT_END)
-            trace.record(DroidGuardClientTrace.SNAPSHOT_START)
-            val rawBytes = handle.handle::class.java
-                .getDeclaredMethod("ss", Map::class.java)
-                .invoke(handle.handle, bindingMap) as ByteArray
-            trace.record(DroidGuardClientTrace.SNAPSHOT_END)
-            val bytes = if (frameDg && DroidGuardResponseFrame.shouldFrame(rawBytes)) {
-                DroidGuardResponseFrame.frame(rawBytes, trace, DroidGuardResponseFrame.clientUuid(this))
-            } else rawBytes
-            val token = when (dgB64.lowercase()) {
-                "std" -> android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
-                "url_pad" -> android.util.Base64.encodeToString(bytes, android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP)
-                else -> DroidGuardUtils.toBase64(bytes)
+        val rawBytes: ByteArray
+        val hasRb: Boolean
+        when (DroidGuardPreferences.getMode(this)) {
+            DroidGuardPreferences.Mode.Network -> {
+                val remote = RemoteHandleImpl(this, pkg)
+                try {
+                    remote.initWithRequest(flow, request)
+                    trace.record(DroidGuardClientTrace.INIT_END)
+                    trace.record(DroidGuardClientTrace.SNAPSHOT_START)
+                    rawBytes = remote.snapshot(HashMap<Any?, Any?>(bindingMap))
+                        ?: throw IOException("Remote DroidGuard snapshot returned null for $flow")
+                    trace.record(DroidGuardClientTrace.SNAPSHOT_END)
+                    hasRb = false
+                } finally {
+                    runCatching { remote.close() }
+                }
             }
-            Log.i(TAG, "DroidGuard $flow ok: keys=${bindingMap.keys} rb=${rb != null} raw=${rawBytes.size} framed=$frameDg len=${token.length}")
-            return token
-        } finally {
-            runCatching { handle.close() }
+            DroidGuardPreferences.Mode.Embedded -> {
+                val factory = NetworkHandleProxyFactory(this)
+                val handle = factory.createHandle(pkg, flow, GuardCallback(this, pkg), request)
+                try {
+                    if (!handle.init()) throw IOException("DroidGuard init failed for $flow")
+                    val rb = runCatching { handle.handle.javaClass.getDeclaredMethod("rb").invoke(handle.handle) }.getOrNull()
+                    hasRb = rb != null
+                    trace.record(DroidGuardClientTrace.INIT_END)
+                    trace.record(DroidGuardClientTrace.SNAPSHOT_START)
+                    rawBytes = handle.handle::class.java
+                        .getDeclaredMethod("ss", Map::class.java)
+                        .invoke(handle.handle, bindingMap) as ByteArray
+                    trace.record(DroidGuardClientTrace.SNAPSHOT_END)
+                } finally {
+                    runCatching { handle.close() }
+                }
+            }
         }
+        val bytes = if (frameDg && DroidGuardResponseFrame.shouldFrame(rawBytes)) {
+            DroidGuardResponseFrame.frame(rawBytes, trace, DroidGuardResponseFrame.clientUuid(this))
+        } else rawBytes
+        val token = when (dgB64.lowercase()) {
+            "std" -> android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+            "url_pad" -> android.util.Base64.encodeToString(bytes, android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP)
+            else -> DroidGuardUtils.toBase64(bytes)
+        }
+        Log.i(TAG, "DroidGuard $flow ok: keys=${bindingMap.keys} rb=$hasRb raw=${rawBytes.size} framed=$frameDg len=${token.length}")
+        return token
     }
 
     private fun Messenger.result(
