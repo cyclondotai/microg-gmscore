@@ -11,6 +11,8 @@ dependencies {
     implementation project(':play-services-base-core')
 
     implementation "androidx.appcompat:appcompat:$appcompatVersion"
+    testImplementation "junit:junit:4.13.2"
+    testImplementation "org.robolectric:robolectric:4.16.1"
 }
 
 android {
@@ -27,6 +29,7 @@ android {
 
     sourceSets {
         main.java.srcDirs += 'src/main/kotlin'
+        test.java.srcDirs += 'src/test/kotlin'
     }
 
     compileOptions {
