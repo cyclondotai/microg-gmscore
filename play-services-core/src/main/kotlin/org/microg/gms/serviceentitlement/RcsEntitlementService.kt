@@ -242,6 +242,8 @@ class RcsEntitlementService : Service() {
             consentVersion = opts.getString("consent_version").orEmpty(),
             supportedProvisioningTypes = opts.getString("supported_provisioning_types").orEmpty(),
             dgPackage = dgPkg,
+            currentVersion = opts.getInt("current_version", 0),
+            provisioningToken = opts.getString("provisioning_token").orEmpty(),
         )
         val iccid = info.iccId.orEmpty()
         val gmsVersion = ownVersionName()
@@ -405,10 +407,21 @@ class RcsEntitlementService : Service() {
         private const val JIBE_IID_PROJECT = 466216207879L
         private const val JIBE_GCM_SENDER = 496232013492L
         const val TACHYON_PUSH_SENDER = "357317899610"
+        const val JIBE_PUSH_SENDER = "496232013492"
         const val ACTION_RCS_TICKLE = "org.microg.gms.serviceentitlement.RCS_TICKLE"
 
         @JvmStatic
-        fun forwardTickleIfDefaultSms(context: android.content.Context, messageId: String?) {
+        fun isRcsPushSender(from: String?): Boolean =
+            TACHYON_PUSH_SENDER == from || JIBE_PUSH_SENDER == from
+
+        @JvmStatic
+        @JvmOverloads
+        fun forwardTickleIfDefaultSms(
+            context: android.content.Context,
+            messageId: String?,
+            from: String? = null,
+            appData: Map<String, String> = emptyMap(),
+        ) {
             if (Telephony.Sms.getDefaultSmsPackage(context) != RcsEntitlement.PACKAGE) return
             try {
                 context.packageManager.getPackageUid(RcsEntitlement.PACKAGE, PackageManager.MATCH_SYSTEM_ONLY)
@@ -419,8 +432,12 @@ class RcsEntitlementService : Service() {
                 setPackage(RcsEntitlement.PACKAGE)
                 addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES or Intent.FLAG_RECEIVER_FOREGROUND)
                 if (!messageId.isNullOrEmpty()) putExtra("message_id", messageId)
+                if (!from.isNullOrEmpty()) putExtra("from", from)
+                for ((k, v) in appData) {
+                    if (k.isNotEmpty()) putExtra("rcs_data_$k", v)
+                }
             }
-            Log.d(TAG, "Forwarding Tachyon RCS push tickle to ${RcsEntitlement.PACKAGE}")
+            Log.d(TAG, "Forwarding RCS push tickle (from=$from keys=${appData.keys}) to ${RcsEntitlement.PACKAGE}")
             context.sendBroadcast(intent)
         }
     }

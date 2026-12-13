@@ -63,6 +63,8 @@ internal object JibeProvisioning {
         val consentVersion: String = "",
         val supportedProvisioningTypes: String = "",
         val dgPackage: String = MESSAGES_PACKAGE,
+        val currentVersion: Int = 0,
+        val provisioningToken: String = "",
     )
 
     data class Result(
@@ -114,7 +116,7 @@ internal object JibeProvisioning {
         val sanitize = Regex(SANITIZE_REGEX)
         val params = buildList {
             if (includeDroidGuardSupport) add("client_authenticity_support" to "goog-droidguard")
-            add("vers" to "0")
+            add("vers" to device.currentVersion.coerceAtLeast(0).toString())
             add("rcs_state" to "0")
             if (device.instanceIdToken.isNotEmpty()) add("instance_id_token" to device.instanceIdToken)
             val imsiVal = imsiParam(device)
@@ -129,7 +131,7 @@ internal object JibeProvisioning {
             add("client_version" to CLIENT_VERSION)
             add("rcs_profile" to device.rcsProfile)
             add("rcs_version" to device.rcsVersion)
-            add("token" to "")
+            add("token" to device.provisioningToken)
             add("SMS_port" to device.smsPort)
         }
         val query = params.joinToString("&") { (k, v) ->
