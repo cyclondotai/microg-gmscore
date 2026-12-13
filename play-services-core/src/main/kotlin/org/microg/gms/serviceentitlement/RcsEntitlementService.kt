@@ -51,7 +51,7 @@ class RcsEntitlementService : Service() {
     @Volatile private var active: HttpURLConnection? = null
 
     override fun onBind(intent: Intent) = Messenger(Handler(Looper.getMainLooper()) { request ->
-        if ((request.what == ACQUIRE || request.what == PROVISION_JIBE) && bound) handle(request)
+        if (request.what in setOf(ACQUIRE, PROVISION_JIBE, DROIDGUARD_SNAPSHOT, GCM_TOKEN) && bound) handle(request)
         true
     }).binder.also { bound = true }
 
@@ -81,14 +81,16 @@ class RcsEntitlementService : Service() {
         val what = request.what
         val sub = request.arg1
         val opts = request.data
-        val network = opts.getParcelable("network", Network::class.java) ?: return
+        val network = opts.getParcelable("network", Network::class.java)
+        if ((what == ACQUIRE || what == PROVISION_JIBE) && network == null) return
         if (!busy.compareAndSet(false, true)) return reply.result(SERVICE_NOT_AVAILABLE, what = what)
         worker.execute {
             try {
-                if (what == PROVISION_JIBE) {
-                    provisionJibe(uid, sub, network, opts, reply)
-                } else {
-                    verify(uid, sub, network, reply)
+                when (what) {
+                    PROVISION_JIBE -> provisionJibe(uid, sub, network!!, opts, reply)
+                    DROIDGUARD_SNAPSHOT -> droidGuardSnapshot(uid, opts, reply)
+                    GCM_TOKEN -> gcmToken(uid, opts, reply)
+                    else -> verify(uid, sub, network!!, reply)
                 }
             } catch (failure: RcsEntitlement.Failure) {
                 Log.w(TAG, "TS.43 failed: stage=${failure.stage} status=${failure.statusCode} http=${failure.httpStatus} method=${failure.method} retryAfter=${failure.retryAfterSeconds}")
@@ -232,7 +234,7 @@ class RcsEntitlementService : Service() {
             imei = imei,
             instanceIdToken = instanceIdToken,
             fullImsi = fullImsi,
-            imsiMode = opts.getString("imsi_mode").orEmpty(),
+            imsiMode = opts.getString("imsi_mode")?.takeIf { it.isNotBlank() } ?: "full",
             smsPort = opts.getString("sms_port")?.takeIf { it.isNotBlank() } ?: "0",
             rcsProfile = opts.getString("rcs_profile")?.takeIf { it.isNotBlank() } ?: "UP_T",
             rcsVersion = opts.getString("rcs_version")?.takeIf { it.isNotBlank() } ?: "5.1B",
@@ -271,11 +273,43 @@ class RcsEntitlementService : Service() {
             http = if (result.step2Http != -1) result.step2Http else result.step1Http,
             what = PROVISION_JIBE,
             summary = fullSummary,
+            xml = result.rawXml.takeIf { result.step2Http == 200 && it.isNotEmpty() },
         )
+    }
+
+    private fun droidGuardSnapshot(uid: Int, opts: android.os.Bundle, reply: Messenger) {
+        if (!bound || !allowed(uid)) return reply.result(SERVICE_NOT_AVAILABLE, what = DROIDGUARD_SNAPSHOT)
+        val flow = opts.getString("flow")?.takeIf { it.isNotBlank() } ?: return reply.result(SERVICE_NOT_AVAILABLE, what = DROIDGUARD_SNAPSHOT)
+        val dgPkg = opts.getString("dg_pkg")?.takeIf { it.isNotBlank() } ?: ServiceEntitlementPolicy.MESSAGES_PACKAGE
+        val frameDg = opts.getBoolean("frame_dg", true)
+        val dgB64 = opts.getString("dg_b64").orEmpty()
+        val keys = opts.getStringArrayList("binding_keys").orEmpty()
+        val vals = opts.getStringArrayList("binding_vals").orEmpty()
+        val binding = linkedMapOf<String, String>()
+        for (i in 0 until minOf(keys.size, vals.size)) {
+            binding[keys[i]] = vals[i]
+        }
+        val token = runDroidGuardFlow(dgPkg, flow, binding, frameDg, dgB64)
+        reply.result(status = 0, what = DROIDGUARD_SNAPSHOT, token = token)
+    }
+
+    private fun gcmToken(uid: Int, opts: android.os.Bundle, reply: Messenger) {
+        if (!bound || !allowed(uid)) return reply.result(SERVICE_NOT_AVAILABLE, what = GCM_TOKEN)
+        val senderId = opts.getLong("sender_id", JIBE_GCM_SENDER)
+        val token = runBlocking { ConstellationIidTokens.get(this@RcsEntitlementService).token(senderId).token }
+        reply.result(status = 0, what = GCM_TOKEN, token = token)
     }
 
     private fun runDroidGuardRcsProvisioning(
         pkg: String,
+        bindingMap: Map<String, String>,
+        frameDg: Boolean,
+        dgB64: String,
+    ): String = runDroidGuardFlow(pkg, "rcs_provisioning", bindingMap, frameDg, dgB64)
+
+    private fun runDroidGuardFlow(
+        pkg: String,
+        flow: String,
         bindingMap: Map<String, String>,
         frameDg: Boolean,
         dgB64: String,
@@ -288,9 +322,9 @@ class RcsEntitlementService : Service() {
         val trace = DroidGuardClientTrace.start()
         val request = DroidGuardResultsRequest().setOpenHandles(1)
         val factory = NetworkHandleProxyFactory(this)
-        val handle = factory.createHandle(pkg, "rcs_provisioning", GuardCallback(this, pkg), request)
+        val handle = factory.createHandle(pkg, flow, GuardCallback(this, pkg), request)
         try {
-            if (!handle.init()) throw IOException("DroidGuard init failed for rcs_provisioning")
+            if (!handle.init()) throw IOException("DroidGuard init failed for $flow")
             val rb = runCatching { handle.handle.javaClass.getDeclaredMethod("rb").invoke(handle.handle) }.getOrNull()
             trace.record(DroidGuardClientTrace.INIT_END)
             trace.record(DroidGuardClientTrace.SNAPSHOT_START)
@@ -306,7 +340,7 @@ class RcsEntitlementService : Service() {
                 "url_pad" -> android.util.Base64.encodeToString(bytes, android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP)
                 else -> DroidGuardUtils.toBase64(bytes)
             }
-            Log.i(TAG, "DroidGuard rcs_provisioning ok: keys=${bindingMap.keys} rb=${rb != null} raw=${rawBytes.size} framed=$frameDg len=${token.length}")
+            Log.i(TAG, "DroidGuard $flow ok: keys=${bindingMap.keys} rb=${rb != null} raw=${rawBytes.size} framed=$frameDg len=${token.length}")
             return token
         } finally {
             runCatching { handle.close() }
@@ -321,6 +355,7 @@ class RcsEntitlementService : Service() {
         failure: RcsEntitlement.Failure? = null,
         what: Int = ACQUIRE,
         summary: String? = null,
+        xml: String? = null,
     ) {
         try {
             send(Message.obtain(null, what, status, http).apply {
@@ -329,6 +364,7 @@ class RcsEntitlementService : Service() {
                 failure?.retryAfterSeconds?.let { data.putLong("retryAfterSeconds", it) }
                 if (token != null) data.putString("proof", token)
                 if (summary != null) data.putString("summary", summary)
+                if (xml != null) data.putString("xml", xml)
             })
         } catch (_: RemoteException) {
             // The requesting line closed.
@@ -339,6 +375,8 @@ class RcsEntitlementService : Service() {
         const val TAG = "GmsRcsEntitlement"
         const val ACQUIRE = 1
         const val PROVISION_JIBE = 2
+        const val DROIDGUARD_SNAPSHOT = 3
+        const val GCM_TOKEN = 4
         const val JIBE_IID_PROJECT = 466216207879L
         const val JIBE_GCM_SENDER = 496232013492L
     }

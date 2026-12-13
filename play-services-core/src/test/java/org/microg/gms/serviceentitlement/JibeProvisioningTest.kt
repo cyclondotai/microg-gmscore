@@ -15,8 +15,8 @@ import java.util.Base64
 
 class JibeProvisioningTest {
     @Test fun acsUrlDerivesJibeCloudHostFromSimOperator() {
-        assertEquals(URI("https://config.rcs.mnc240.mcc310.jibecloud.net/"), JibeProvisioning.acsUrl("310240"))
-        assertEquals(URI("https://config.rcs.mnc260.mcc310.jibecloud.net/"), JibeProvisioning.acsUrl("310260"))
+        assertEquals(URI("https://rcs-acs-tmo-us.jibe.google.com/"), JibeProvisioning.acsUrl("310240"))
+        assertEquals(URI("https://rcs-acs-tmo-us.jibe.google.com/"), JibeProvisioning.acsUrl("310260"))
         assertEquals(URI("https://config.rcs.mnc005.mcc208.jibecloud.net/"), JibeProvisioning.acsUrl("20805"))
     }
 

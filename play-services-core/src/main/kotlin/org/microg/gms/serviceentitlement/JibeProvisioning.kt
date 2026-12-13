@@ -79,6 +79,9 @@ internal object JibeProvisioning {
         val mcc = simOperator.take(3)
         if (mcc == "000") return null
         val mnc = simOperator.drop(3).padStart(3, '0')
+        if (mcc == "310" && mnc in setOf("160", "200", "210", "220", "230", "240", "250", "260", "270", "310", "490", "580", "660", "800")) {
+            return URI("https://rcs-acs-tmo-us.jibe.google.com/")
+        }
         return URI("https://config.rcs.mnc$mnc.mcc$mcc.jibecloud.net/")
     }
 
