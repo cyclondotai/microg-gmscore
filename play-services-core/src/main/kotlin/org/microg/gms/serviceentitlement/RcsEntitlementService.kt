@@ -22,6 +22,7 @@ import android.telephony.CarrierConfigManager
 import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
 import android.util.Log
+import com.google.android.gms.droidguard.internal.DroidGuardResultsRequest
 import kotlinx.coroutines.runBlocking
 import org.microg.gms.constellation.ConstellationIidTokens
 import org.microg.gms.droidguard.DroidGuardClientTrace
@@ -32,6 +33,7 @@ import org.microg.gms.droidguard.core.DroidGuardPreferences
 import org.microg.gms.droidguard.core.HardwareAttestationBlockingProvider
 import org.microg.gms.droidguard.core.NetworkHandleProxyFactory
 import org.microg.gms.droidguard.core.SerialUnflaky
+import org.microg.gms.droidguard.core.ServiceCallProxy
 import org.microg.gms.serviceentitlement.ServiceEntitlementStatusCodes.INVALID_ES_URL
 import org.microg.gms.serviceentitlement.ServiceEntitlementStatusCodes.INVALID_SUBSCRIPTION_ID
 import org.microg.gms.serviceentitlement.ServiceEntitlementStatusCodes.MALFORMED_HTTP_RESPONSE
@@ -280,11 +282,16 @@ class RcsEntitlementService : Service() {
     ): String {
         HardwareAttestationBlockingProvider.ensureEnabled(DroidGuardPreferences.isHardwareAttestationBlocked(this))
         SerialUnflaky.fetch()
+        ServiceCallProxy.maySetBlockDumpForService(this, "SurfaceFlinger")
+        ServiceCallProxy.maySetBlockDumpForService(this, "thermalservice")
+        ServiceCallProxy.maySetBlockDumpForService(this, "activity")
         val trace = DroidGuardClientTrace.start()
+        val request = DroidGuardResultsRequest().setOpenHandles(1)
         val factory = NetworkHandleProxyFactory(this)
-        val handle = factory.createHandle(pkg, "rcs_provisioning", GuardCallback(this, pkg), null)
+        val handle = factory.createHandle(pkg, "rcs_provisioning", GuardCallback(this, pkg), request)
         try {
             if (!handle.init()) throw IOException("DroidGuard init failed for rcs_provisioning")
+            val rb = runCatching { handle.handle.javaClass.getDeclaredMethod("rb").invoke(handle.handle) }.getOrNull()
             trace.record(DroidGuardClientTrace.INIT_END)
             trace.record(DroidGuardClientTrace.SNAPSHOT_START)
             val rawBytes = handle.handle::class.java
@@ -299,7 +306,7 @@ class RcsEntitlementService : Service() {
                 "url_pad" -> android.util.Base64.encodeToString(bytes, android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP)
                 else -> DroidGuardUtils.toBase64(bytes)
             }
-            Log.d(TAG, "DroidGuard rcs_provisioning snapshot ok (raw=${rawBytes.size} framed=$frameDg len=${token.length})")
+            Log.i(TAG, "DroidGuard rcs_provisioning ok: keys=${bindingMap.keys} rb=${rb != null} raw=${rawBytes.size} framed=$frameDg len=${token.length}")
             return token
         } finally {
             runCatching { handle.close() }
