@@ -348,8 +348,10 @@ internal object JibeOtpFallback {
         initialCookies: CookieJar = CookieJar(),
         runDroidGuard: ((Map<String, String>) -> String)? = null,
         nowMs: () -> Long = System::currentTimeMillis,
+        requestSalt: String = UUID.randomUUID().toString(),
     ): Step1Outcome {
         val now = nowMs()
+        val effectiveSalt = requestSalt.ifEmpty { config.salt }
         val dgToken = if (config.includeDroidGuard && runDroidGuard != null) {
             val binding = droidGuardOtpBindingMap(
                 imsiParam = JibeProvisioning.imsiParam(config.device),
@@ -357,7 +359,7 @@ internal object JibeOtpFallback {
                 iidToken = config.iidToken,
                 jibeCookieValue = initialCookies.jibeAcsCookie(now),
                 sessionId = config.sessionId,
-                salt = config.salt,
+                salt = effectiveSalt,
                 imei = config.device.imei,
                 appName = config.device.dgPackage,
             )
@@ -370,7 +372,7 @@ internal object JibeOtpFallback {
             cookies = initialCookies,
             includeMsisdnSource = includeMsisdn,
             droidGuardToken = dgToken,
-            droidGuardSalt = if (dgToken.isNotEmpty()) config.salt else "",
+            droidGuardSalt = if (dgToken.isNotEmpty()) effectiveSalt else "",
             nowMs = now,
         )
         val resp = transport.execute(Ts43HttpRequest("GET", url, headers, null, 30))
@@ -409,6 +411,7 @@ internal object JibeOtpFallback {
         runDroidGuard: ((Map<String, String>) -> String)? = null,
         kdsParams: Map<String, String> = emptyMap(),
         nowMs: () -> Long = System::currentTimeMillis,
+        requestSalt: String = UUID.randomUUID().toString(),
     ): OtpVerifyOutcome {
         val cleanOtp = otp.trim()
         if (cleanOtp.isEmpty() || cleanOtp.any { it.isISOControl() }) {
@@ -419,14 +422,16 @@ internal object JibeOtpFallback {
             // Exact match to `etrl.java` lines 89-94: refusing OTP verify when saved cookies are empty.
             return OtpVerifyOutcome.MissingCookies()
         }
+        val effectiveSalt = requestSalt.ifEmpty { config.salt }
         val dgToken = if (config.includeDroidGuard && runDroidGuard != null) {
+            // Exact match to GM `etrl.java:89-92`: VerifyOtp binds ONLY PROVISIONING_SESSION_ID & JIBE_ACS_COOKIE (not GMSCORE_IID_TOKEN).
             val binding = droidGuardOtpBindingMap(
                 imsiParam = "",
                 msisdn = "",
-                iidToken = config.iidToken,
+                iidToken = "",
                 jibeCookieValue = cookies.jibeAcsCookie(now),
                 sessionId = config.sessionId,
-                salt = config.salt,
+                salt = effectiveSalt,
                 appName = config.device.dgPackage,
             )
             runDroidGuard(binding)
@@ -438,7 +443,7 @@ internal object JibeOtpFallback {
             cookies = cookies,
             includeMsisdnSource = false,
             droidGuardToken = dgToken,
-            droidGuardSalt = if (dgToken.isNotEmpty()) config.salt else "",
+            droidGuardSalt = if (dgToken.isNotEmpty()) effectiveSalt else "",
             nowMs = now,
         )
         val resp = transport.execute(Ts43HttpRequest("GET", url, headers, null, 30))

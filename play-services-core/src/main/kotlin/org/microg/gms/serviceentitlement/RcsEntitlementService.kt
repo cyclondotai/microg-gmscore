@@ -41,9 +41,13 @@ import org.microg.gms.serviceentitlement.ServiceEntitlementStatusCodes.MALFORMED
 import org.microg.gms.serviceentitlement.ServiceEntitlementStatusCodes.SERVICE_NOT_AVAILABLE
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
+import org.json.JSONArray
+import org.json.JSONObject
 
 /** Explicit bind from Cyclon Messaging. The Google-compatible service 359 has a separate caller policy. */
 class RcsEntitlementService : Service() {
@@ -51,9 +55,11 @@ class RcsEntitlementService : Service() {
     private val busyBySub = ConcurrentHashMap<Int, AtomicBoolean>()
     private val activeBySub = ConcurrentHashMap<Int, HttpURLConnection>()
     private val otpSessionsBySub = ConcurrentHashMap<Int, PendingOtpSession>()
+    private val droidGuardLock = ReentrantLock()
     @Volatile private var bound = false
 
     private data class PendingOtpSession(
+        val iccId: String,
         val config: JibeOtpFallback.OtpProvisioningConfig,
         val cookies: JibeOtpFallback.CookieJar,
         val dgPkg: String,
@@ -61,6 +67,95 @@ class RcsEntitlementService : Service() {
         val dgB64: String,
         val createdAtMs: Long = System.currentTimeMillis(),
     )
+
+    private fun saveOtpSession(sub: Int, session: PendingOtpSession) {
+        otpSessionsBySub[sub] = session
+        runCatching {
+            val cookiesArr = JSONArray()
+            for (c in session.cookies.activeCookies()) {
+                cookiesArr.put(JSONObject().apply {
+                    put("n", c.name)
+                    put("v", c.value)
+                    put("m", c.maxAgeSeconds)
+                    put("t", c.createdAtMs)
+                })
+            }
+            val j = JSONObject().apply {
+                put("iccid", session.iccId)
+                put("acs", session.config.acsBase.toString())
+                put("sid", session.config.sessionId)
+                put("msisdn", session.config.msisdn)
+                put("sms_port", session.config.smsPort)
+                put("prov_id", session.config.provisionId)
+                put("inc_dg", session.config.includeDroidGuard)
+                put("dg_pkg", session.dgPkg)
+                put("frame_dg", session.frameDg)
+                put("dg_b64", session.dgB64)
+                put("created", session.createdAtMs)
+                put("cookies", cookiesArr)
+            }
+            getSharedPreferences(OTP_PREFS_NAME, MODE_PRIVATE)
+                .edit().putString("otp_$sub", j.toString()).apply()
+        }
+    }
+
+    private fun loadOtpSession(sub: Int, expectedIccId: String): PendingOtpSession? {
+        val now = System.currentTimeMillis()
+        val cached = otpSessionsBySub[sub]
+        if (cached != null && now - cached.createdAtMs <= OTP_SESSION_TTL_MS &&
+            (expectedIccId.isEmpty() || cached.iccId.isEmpty() || cached.iccId == expectedIccId)
+        ) {
+            return cached
+        }
+        val raw = getSharedPreferences(OTP_PREFS_NAME, MODE_PRIVATE).getString("otp_$sub", null) ?: return null
+        return runCatching {
+            val j = JSONObject(raw)
+            val created = j.optLong("created", 0L)
+            val savedIccId = j.optString("iccid", "")
+            if (now - created > OTP_SESSION_TTL_MS ||
+                (expectedIccId.isNotEmpty() && savedIccId.isNotEmpty() && savedIccId != expectedIccId)
+            ) {
+                clearOtpSession(sub)
+                return null
+            }
+            val arr = j.optJSONArray("cookies") ?: JSONArray()
+            val entries = mutableListOf<JibeOtpFallback.CookieEntry>()
+            for (i in 0 until arr.length()) {
+                val c = arr.getJSONObject(i)
+                entries.add(JibeOtpFallback.CookieEntry(c.getString("n"), c.getString("v"), c.optLong("m", -1L), c.optLong("t", created)))
+            }
+            val dgPkg = j.optString("dg_pkg", ServiceEntitlementPolicy.MESSAGES_PACKAGE)
+            val cfg = JibeOtpFallback.OtpProvisioningConfig(
+                acsBase = URI(j.getString("acs")),
+                device = JibeProvisioning.DeviceParams(
+                    simOperator = "", imsi = "", gid1 = "",
+                    vendor = Build.MANUFACTURER, model = Build.MODEL, release = Build.VERSION.RELEASE,
+                    dgPackage = dgPkg,
+                ),
+                msisdn = j.optString("msisdn", ""),
+                smsPort = j.optInt("sms_port", 0),
+                provisionId = j.optString("prov_id", ""),
+                sessionId = j.optString("sid", ""),
+                includeDroidGuard = j.optBoolean("inc_dg", true),
+            )
+            PendingOtpSession(
+                iccId = savedIccId,
+                config = cfg,
+                cookies = JibeOtpFallback.CookieJar(entries),
+                dgPkg = dgPkg,
+                frameDg = j.optBoolean("frame_dg", true),
+                dgB64 = j.optString("dg_b64", ""),
+                createdAtMs = created,
+            ).also { otpSessionsBySub[sub] = it }
+        }.getOrNull()
+    }
+
+    private fun clearOtpSession(sub: Int) {
+        otpSessionsBySub.remove(sub)
+        runCatching {
+            getSharedPreferences(OTP_PREFS_NAME, MODE_PRIVATE).edit().remove("otp_$sub").apply()
+        }
+    }
 
     override fun onBind(intent: Intent) = Messenger(Handler(Looper.getMainLooper()) { request ->
         if (request.what in setOf(ACQUIRE, PROVISION_JIBE, DROIDGUARD_SNAPSHOT, GCM_TOKEN, PROVISION_JIBE_OTP_START, PROVISION_JIBE_OTP_VERIFY) && bound) {
@@ -102,9 +197,9 @@ class RcsEntitlementService : Service() {
         val network = opts.getParcelable("network", Network::class.java)
         val needsNetwork = what in setOf(ACQUIRE, PROVISION_JIBE, PROVISION_JIBE_OTP_START, PROVISION_JIBE_OTP_VERIFY)
         if (needsNetwork && network == null) return
-        val lockKey = if (what == DROIDGUARD_SNAPSHOT || what == GCM_TOKEN) -what else sub
-        val busy = busyBySub.computeIfAbsent(lockKey) { AtomicBoolean(false) }
-        if (!busy.compareAndSet(false, true)) return reply.result(SERVICE_NOT_AVAILABLE, what = what)
+        val isPerSub = what != DROIDGUARD_SNAPSHOT && what != GCM_TOKEN
+        val busy = if (isPerSub) busyBySub.computeIfAbsent(sub) { AtomicBoolean(false) } else null
+        if (busy != null && !busy.compareAndSet(false, true)) return reply.result(SERVICE_NOT_AVAILABLE, what = what)
         worker.execute {
             try {
                 when (what) {
@@ -122,8 +217,8 @@ class RcsEntitlementService : Service() {
                 Log.w(TAG, "RCS provisioning failed: ${e.javaClass.simpleName}: ${e.message}")
                 reply.result(SERVICE_NOT_AVAILABLE, what = what, summary = "${e.javaClass.simpleName}: ${e.message}")
             } finally {
-                activeBySub.remove(lockKey)
-                busy.set(false)
+                if (isPerSub) activeBySub.remove(sub)
+                busy?.set(false)
             }
         }
     }
@@ -193,8 +288,7 @@ class RcsEntitlementService : Service() {
             if (activeInfo() == null) return false
             val caps = connectivity.getNetworkCapabilities(network) ?: return false
             return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                    (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
-                            sub == SubscriptionManager.getActiveDataSubscriptionId())
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
         }
 
         val info = activeInfo()
@@ -350,8 +444,7 @@ class RcsEntitlementService : Service() {
             if (activeInfo() == null) return false
             val caps = connectivity.getNetworkCapabilities(network) ?: return false
             return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                    (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
-                            sub == SubscriptionManager.getActiveDataSubscriptionId())
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
         }
 
         val info = activeInfo()
@@ -408,7 +501,8 @@ class RcsEntitlementService : Service() {
             currentVersion = opts.getInt("current_version", 0),
             provisioningToken = opts.getString("provisioning_token").orEmpty(),
         )
-        val simNumber = runCatching { phone.line1Number.orEmpty().trim() }.getOrDefault("")
+        val simNumber = runCatching { subscriptions.getPhoneNumber(sub).trim() }.getOrDefault("")
+            .ifEmpty { runCatching { phone.line1Number.orEmpty().trim() }.getOrDefault("") }
         val providedMsisdn = opts.getString("msisdn")?.trim().orEmpty()
         val resolvedMsisdn = providedMsisdn.ifEmpty { simNumber }
         val resolvedSource = when {
@@ -417,7 +511,7 @@ class RcsEntitlementService : Service() {
             else -> JibeOtpFallback.MsisdnSource.UNKNOWN
         }
         val includeDg = opts.getBoolean("include_dg", true)
-        var otpConfig = JibeOtpFallback.OtpProvisioningConfig(
+        val otpConfig = JibeOtpFallback.OtpProvisioningConfig(
             acsBase = acsBase,
             device = device,
             msisdn = resolvedMsisdn,
@@ -453,11 +547,11 @@ class RcsEntitlementService : Service() {
         }
         when (outcome) {
             is JibeOtpFallback.Step1Outcome.Configured -> {
-                otpSessionsBySub.remove(sub)
+                clearOtpSession(sub)
                 reply.result(status = 0, http = 200, what = responseWhat, summary = outcome.summary, xml = outcome.rawXml)
             }
             is JibeOtpFallback.Step1Outcome.WaitingForOtp -> {
-                otpSessionsBySub[sub] = PendingOtpSession(otpConfig, outcome.cookies, dgPkg, frameDg, dgB64)
+                saveOtpSession(sub, PendingOtpSession(info.iccId.orEmpty(), otpConfig, outcome.cookies, dgPkg, frameDg, dgB64))
                 reply.result(
                     status = 0,
                     http = 200,
@@ -478,17 +572,23 @@ class RcsEntitlementService : Service() {
                 )
             }
             is JibeOtpFallback.Step1Outcome.AuthRequired511 -> {
-                otpSessionsBySub.remove(sub)
+                clearOtpSession(sub)
                 reply.result(status = SERVICE_NOT_AVAILABLE, http = 511, what = responseWhat, summary = "otp_start HTTP 511")
             }
             is JibeOtpFallback.Step1Outcome.Unauthorized401 -> {
                 reply.result(status = SERVICE_NOT_AVAILABLE, http = 401, what = responseWhat, summary = "otp_start HTTP 401")
             }
             is JibeOtpFallback.Step1Outcome.NeedMsisdn -> {
-                reply.result(status = SERVICE_NOT_AVAILABLE, http = outcome.httpCode, what = responseWhat, summary = "otp_start need_msisdn")
+                reply.result(
+                    status = SERVICE_NOT_AVAILABLE,
+                    http = outcome.httpCode,
+                    what = responseWhat,
+                    summary = "otp_start need_msisdn",
+                    msisdnRequired = true,
+                )
             }
             is JibeOtpFallback.Step1Outcome.Rejected -> {
-                otpSessionsBySub.remove(sub)
+                clearOtpSession(sub)
                 reply.result(status = SERVICE_NOT_AVAILABLE, http = outcome.httpCode, what = responseWhat, summary = outcome.reason)
             }
         }
@@ -507,16 +607,16 @@ class RcsEntitlementService : Service() {
             if (activeInfo() == null) return false
             val caps = connectivity.getNetworkCapabilities(network) ?: return false
             return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                    (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
-                            sub == SubscriptionManager.getActiveDataSubscriptionId())
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
         }
 
-        if (!current()) return reply.result(INVALID_SUBSCRIPTION_ID, what = PROVISION_JIBE_OTP_VERIFY)
+        val info = activeInfo()
+        if (!current() || info == null) return reply.result(INVALID_SUBSCRIPTION_ID, what = PROVISION_JIBE_OTP_VERIFY)
         val otp = opts.getString("otp")?.trim().orEmpty()
         if (otp.isEmpty()) {
             return reply.result(SERVICE_NOT_AVAILABLE, what = PROVISION_JIBE_OTP_VERIFY, summary = "empty_otp")
         }
-        val session = otpSessionsBySub[sub]
+        val session = loadOtpSession(sub, info.iccId.orEmpty())
             ?: return reply.result(SERVICE_NOT_AVAILABLE, what = PROVISION_JIBE_OTP_VERIFY, summary = "no_pending_otp_session")
 
         val transport = UrlConnectionTransport { target ->
@@ -541,15 +641,15 @@ class RcsEntitlementService : Service() {
         }
         when (outcome) {
             is JibeOtpFallback.OtpVerifyOutcome.Configured -> {
-                otpSessionsBySub.remove(sub)
+                clearOtpSession(sub)
                 reply.result(status = 0, http = 200, what = PROVISION_JIBE_OTP_VERIFY, summary = outcome.summary, xml = outcome.rawXml)
             }
             is JibeOtpFallback.OtpVerifyOutcome.AuthRequired511 -> {
-                otpSessionsBySub.remove(sub)
+                clearOtpSession(sub)
                 reply.result(status = SERVICE_NOT_AVAILABLE, http = 511, what = PROVISION_JIBE_OTP_VERIFY, summary = "otp_verify HTTP 511")
             }
             is JibeOtpFallback.OtpVerifyOutcome.MissingCookies -> {
-                otpSessionsBySub.remove(sub)
+                clearOtpSession(sub)
                 reply.result(status = SERVICE_NOT_AVAILABLE, what = PROVISION_JIBE_OTP_VERIFY, summary = outcome.reason)
             }
             is JibeOtpFallback.OtpVerifyOutcome.InvalidOtp -> {
@@ -604,6 +704,21 @@ class RcsEntitlementService : Service() {
     ): String = runDroidGuardFlow(pkg, "rcs_provisioning", bindingMap, frameDg, dgB64)
 
     private fun runDroidGuardFlow(
+        pkg: String,
+        flow: String,
+        bindingMap: Map<String, String>,
+        frameDg: Boolean,
+        dgB64: String,
+    ): String {
+        droidGuardLock.lock()
+        try {
+            return runDroidGuardFlowLocked(pkg, flow, bindingMap, frameDg, dgB64)
+        } finally {
+            droidGuardLock.unlock()
+        }
+    }
+
+    private fun runDroidGuardFlowLocked(
         pkg: String,
         flow: String,
         bindingMap: Map<String, String>,
@@ -674,6 +789,7 @@ class RcsEntitlementService : Service() {
         summary: String? = null,
         xml: String? = null,
         otpRequired: Boolean = false,
+        msisdnRequired: Boolean = false,
         smsPort: Int = 0,
         sessionId: String? = null,
         retryAfterSeconds: Long? = null,
@@ -691,6 +807,9 @@ class RcsEntitlementService : Service() {
                     data.putInt("sms_port", smsPort)
                     if (!sessionId.isNullOrEmpty()) data.putString("session_id", sessionId)
                 }
+                if (msisdnRequired) {
+                    data.putBoolean("msisdn_required", true)
+                }
             })
         } catch (_: RemoteException) {
             // The requesting line closed.
@@ -699,6 +818,8 @@ class RcsEntitlementService : Service() {
 
     companion object {
         private const val TAG = "GmsRcsEntitlement"
+        private const val OTP_PREFS_NAME = "jibe_otp_sessions"
+        private const val OTP_SESSION_TTL_MS = 10 * 60_000L
         private const val ACQUIRE = 1
         private const val PROVISION_JIBE = 2
         private const val DROIDGUARD_SNAPSHOT = 3

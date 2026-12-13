@@ -212,6 +212,7 @@ class JibeOtpFallbackTest {
             transport = transport,
             runDroidGuard = { m -> dgBinding = m; "dg-tok-xyz" },
             kdsParams = linkedMapOf("home_kds" to "1"),
+            requestSalt = "salt-99",
         )
         assertTrue(verified is JibeOtpFallback.OtpVerifyOutcome.Configured)
         val req = transport.requests.single()
@@ -225,6 +226,7 @@ class JibeOtpFallbackTest {
         assertNotNull(dgBinding)
         assertEquals(JibeProvisioning.sha384Hex("ck-live-9" + "salt-99"), dgBinding!!["JIBE_ACS_COOKIE"])
         assertEquals(JibeProvisioning.sha384Hex("sess-otp-1" + "salt-99"), dgBinding!!["PROVISIONING_SESSION_ID"])
+        assertNull(dgBinding!!["GMSCORE_IID_TOKEN"])
     }
 
     @Test fun fullFallbackFlowHandlesImsi403ToMsisdnToOtpVerifyEndToEnd() {
