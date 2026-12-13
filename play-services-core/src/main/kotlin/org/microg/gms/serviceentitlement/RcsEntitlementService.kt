@@ -29,6 +29,7 @@ import org.microg.gms.droidguard.Utils as DroidGuardUtils
 import org.microg.gms.droidguard.core.DroidGuardPreferences
 import org.microg.gms.droidguard.core.HardwareAttestationBlockingProvider
 import org.microg.gms.droidguard.core.NetworkHandleProxyFactory
+import org.microg.gms.droidguard.core.SerialUnflaky
 import org.microg.gms.serviceentitlement.ServiceEntitlementStatusCodes.INVALID_ES_URL
 import org.microg.gms.serviceentitlement.ServiceEntitlementStatusCodes.INVALID_SUBSCRIPTION_ID
 import org.microg.gms.serviceentitlement.ServiceEntitlementStatusCodes.MALFORMED_HTTP_RESPONSE
@@ -194,7 +195,7 @@ class RcsEntitlementService : Service() {
             Log.w(TAG, "Constellation IID token unavailable: ${e.javaClass.simpleName}: ${e.message}")
             ""
         }
-        Log.d(TAG, "Jibe provisioning start: acs=${acsBase.host} hasIid=${iidToken.isNotEmpty()}")
+        Log.i(TAG, "Jibe provisioning start: acs=${acsBase.host} op=$operator hasIid=${iidToken.isNotEmpty()} gid1=${sim.groupIdLevel1().orEmpty()} imsiPrefix=${JibeProvisioning.imsiPrefix(sim.subscriberId().orEmpty())}")
 
         val device = JibeProvisioning.DeviceParams(
             simOperator = operator,
@@ -235,6 +236,7 @@ class RcsEntitlementService : Service() {
 
     private fun runDroidGuardRcsProvisioning(bindingMap: Map<String, String>): String {
         HardwareAttestationBlockingProvider.ensureEnabled(DroidGuardPreferences.isHardwareAttestationBlocked(this))
+        SerialUnflaky.fetch()
         val pkg = ServiceEntitlementPolicy.MESSAGES_PACKAGE
         val factory = NetworkHandleProxyFactory(this)
         val handle = factory.createHandle(pkg, "rcs_provisioning", GuardCallback(this, pkg), null)

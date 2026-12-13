@@ -96,8 +96,10 @@ class JibeProvisioningTest {
         val req2 = transport.requests[1]
         assertEquals("POST", req2.method)
         assertEquals("JIBE_ACS_COOKIE=ck-1", req2.header("Cookie"))
+        assertEquals("PUBLIC", req2.header("client_channel"))
+        assertEquals("IM-client/OMA1.0 Google/Pixel_7a-16 Goog/messages.android_20261027_00_rc00", req2.header("User-Agent"))
         assertEquals("multipart/form-data; boundary=\"===b1\"", req2.header("Content-Type"))
-        assertTrue(req2.body!!.contains("name=\"as_temp_token\"\r\nContent-Type: text/plain\r\n\r\nts43-temp-token\r\n"))
+        assertTrue(req2.body!!.contains("name=\"as_temp_token\"\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nts43-temp-token\r\n"))
         assertTrue(req2.body!!.contains("name=\"client_authenticity_result_1\""))
         assertTrue(res.summary.contains("version=1"))
         assertTrue(res.summary.contains("AuthType=Digest"))

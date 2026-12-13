@@ -27,8 +27,9 @@ internal object JibeProvisioning {
     private const val MESSAGES_PACKAGE = "com.google.android.apps.messaging"
     private const val CLIENT_VENDOR = "Goog"
     private const val CLIENT_VERSION = "20261027-00.00"
-    private const val RCS_PROFILE = "UP_2.4"
-    private const val RCS_VERSION = "6.0"
+    private const val CLIENT_UA_VERSION = "messages.android_20261027_00_rc00"
+    private const val RCS_PROFILE = "UP_T"
+    private const val RCS_VERSION = "5.1B"
     private const val SANITIZE_REGEX = """[:/?#\[\]@=;&$+!*'(),]"""
 
     private val REDACT_PARM_NAMES = setOf(
@@ -183,11 +184,16 @@ internal object JibeProvisioning {
         out.write(bytes)
     }
 
+    fun userAgent(device: DeviceParams): String {
+        fun clean(s: String) = s.replace(' ', '_')
+        return "IM-client/OMA1.0 ${clean(device.vendor)}/${clean(device.model)}-${clean(device.release)} $CLIENT_VENDOR/$CLIENT_UA_VERSION"
+    }
+
     fun buildMultipartBody(boundary: String, parts: List<Pair<String, String>>): String = buildString {
         for ((name, value) in parts) {
             append("--").append(boundary).append("\r\n")
             append("Content-Disposition: form-data; name=\"").append(name).append("\"\r\n")
-            append("Content-Type: text/plain\r\n")
+            append("Content-Type: text/plain; charset=UTF-8\r\n")
             append("\r\n")
             append(value).append("\r\n")
         }
@@ -204,14 +210,21 @@ internal object JibeProvisioning {
         salt: String = UUID.randomUUID().toString(),
         sessionId: String = UUID.randomUUID().toString(),
         boundary: String = "===" + UUID.randomUUID().toString(),
+        includeIidOnStep2: Boolean = false,
     ): Result {
-        val commonHeaders = buildList {
+        val baseHeaders = buildList {
+            add("User-Agent" to userAgent(device))
+            add("Accept-Language" to Locale.getDefault().toLanguageTag())
+            add("client_channel" to "PUBLIC")
             add("rcs-pe-version" to "3")
             add("rcs-pe-location" to "3")
+        }
+        val step1Headers = buildList {
+            addAll(baseHeaders)
             if (iidToken.isNotEmpty()) add("gmscore_instance_id_token" to iidToken)
         }
         val step1Url = queryUrl(acsBase, device, includeDroidGuardSupport = true)
-        val step1 = transport.execute(Ts43HttpRequest("GET", step1Url, commonHeaders, null, 30))
+        val step1 = transport.execute(Ts43HttpRequest("GET", step1Url, step1Headers, null, 30))
         if (step1.code != 200) {
             return Result(step1.code, -1, false, "step1_http=${step1.code}")
         }
@@ -221,7 +234,7 @@ internal object JibeProvisioning {
         val tempToken = acquireTempToken()
         val binding = droidGuardBindingMap(
             imsiParam = imsiPrefix(device.imsi),
-            iidToken = iidToken,
+            iidToken = if (includeIidOnStep2) iidToken else "",
             jibeCookieValue = challenge.jibeCookieValue,
             sessionId = sessionId,
             tempToken = tempToken,
@@ -236,7 +249,8 @@ internal object JibeProvisioning {
             "client_authenticity_result_${challenge.methodId}" to encodedAuth,
         ))
         val step2Headers = buildList {
-            addAll(commonHeaders)
+            addAll(baseHeaders)
+            if (includeIidOnStep2 && iidToken.isNotEmpty()) add("gmscore_instance_id_token" to iidToken)
             if (challenge.cookieHeader.isNotEmpty()) add("Cookie" to challenge.cookieHeader)
             add("Content-Type" to "multipart/form-data; boundary=\"$boundary\"")
         }
