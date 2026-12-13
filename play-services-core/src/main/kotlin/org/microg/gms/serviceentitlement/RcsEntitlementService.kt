@@ -21,6 +21,7 @@ import android.provider.Telephony
 import android.telephony.CarrierConfigManager
 import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
+import android.util.Log
 import org.microg.gms.serviceentitlement.ServiceEntitlementStatusCodes.INVALID_ES_URL
 import org.microg.gms.serviceentitlement.ServiceEntitlementStatusCodes.INVALID_SUBSCRIPTION_ID
 import org.microg.gms.serviceentitlement.ServiceEntitlementStatusCodes.MALFORMED_HTTP_RESPONSE
@@ -72,8 +73,10 @@ class RcsEntitlementService : Service() {
             try {
                 verify(uid, sub, network, reply)
             } catch (failure: RcsEntitlement.Failure) {
+                Log.w(TAG, "TS.43 failed: stage=${failure.stage} status=${failure.statusCode} http=${failure.httpStatus} method=${failure.method} retryAfter=${failure.retryAfterSeconds}")
                 reply.result(failure.statusCode, failure.httpStatus, failure.stage, failure = failure)
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Log.w(TAG, "TS.43 failed unexpectedly: ${e.javaClass.simpleName}")
                 reply.result(SERVICE_NOT_AVAILABLE)
             } finally {
                 active = null
@@ -82,24 +85,30 @@ class RcsEntitlementService : Service() {
         }
     }
 
+    private fun ownVersionName(): String = runCatching {
+        packageManager.getPackageInfo(packageName, 0).versionName
+    }.getOrNull().orEmpty()
+
     @Suppress("DEPRECATION") // The keyed overload of getConfigForSubId requires API 34.
     private fun verify(uid: Int, sub: Int, network: Network, reply: Messenger) {
         val subscriptions = getSystemService(SubscriptionManager::class.java)!!
         val connectivity = getSystemService(ConnectivityManager::class.java)!!
+        fun activeInfo() = try {
+            subscriptions.getActiveSubscriptionInfo(sub)
+        } catch (_: SecurityException) {
+            null
+        }
         fun current(): Boolean {
             if (!bound || !allowed(uid) || sub != SubscriptionManager.getDefaultSmsSubscriptionId()) return false
-            try {
-                if (subscriptions.getActiveSubscriptionInfo(sub) == null) return false
-            } catch (_: SecurityException) {
-                return false
-            }
+            if (activeInfo() == null) return false
             val caps = connectivity.getNetworkCapabilities(network) ?: return false
             return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
                     (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
                             sub == SubscriptionManager.getActiveDataSubscriptionId())
         }
 
-        if (!current()) return reply.result(INVALID_SUBSCRIPTION_ID)
+        val info = activeInfo()
+        if (!current() || info == null) return reply.result(INVALID_SUBSCRIPTION_ID)
         val phone = getSystemService(TelephonyManager::class.java)!!.createForSubscriptionId(sub)
         val config = try {
             getSystemService(CarrierConfigManager::class.java)!!.getConfigForSubId(sub)
@@ -115,10 +124,15 @@ class RcsEntitlementService : Service() {
             if (!current()) throw IOException("Line changed")
             connection
         }
-        val token = RcsEntitlement.acquire(TelephonyTs43Sim(phone), server, transport,
-            Build.MANUFACTURER, Build.MODEL, Build.VERSION.INCREMENTAL)
+        val token = RcsEntitlement.acquire(
+            TelephonyTs43Sim(phone), server, transport,
+            Build.MANUFACTURER, Build.MODEL, Build.VERSION.RELEASE,
+            userAgentAppVersion = ownVersionName(),
+            iccid = info.iccId.orEmpty(),
+        )
         if (!current()) return reply.result(INVALID_SUBSCRIPTION_ID)
         if (token == null) return reply.result(MALFORMED_HTTP_RESPONSE, stage = TemporaryTokenFlow.STAGE_TEMPORARY_TOKEN)
+        Log.d(TAG, "TS.43 temporary token acquired")
         reply.result(0, token = token)
     }
 
@@ -138,6 +152,7 @@ class RcsEntitlementService : Service() {
     }
 
     private companion object {
+        const val TAG = "GmsRcsEntitlement"
         const val ACQUIRE = 1
     }
 }

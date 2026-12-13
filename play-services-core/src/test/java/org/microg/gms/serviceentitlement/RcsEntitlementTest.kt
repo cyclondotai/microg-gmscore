@@ -18,7 +18,7 @@ class RcsEntitlementTest {
     private val challenge = eapRelay(AkaVectors.CHALLENGE)
 
     private fun acquire(transport: FakeTransport) =
-        RcsEntitlement.acquire(FakeSim(), endpoint, transport, "Lab", "Phone", "1")
+        RcsEntitlement.acquire(FakeSim(), endpoint, transport, "Lab", "Phone", "16", "26.45.31", "8901260000000000001")
 
     private fun result(body: String) = FakeTransport(challenge, xmlConfiguration("private-auth"),
         Ts43HttpResponse(200, CONTENT_TYPE_JSON, body))
@@ -35,17 +35,18 @@ class RcsEntitlementTest {
         assertNull(RcsEntitlement.server("00101", null))
     }
 
-    @Test fun nativeRequestUsesOnlyTheSubscriberInfoOperationAndOwnIdentity() {
+    @Test fun nativeRequestUsesOnlyTheSubscriberInfoOperationAndPlayServicesWireFormat() {
         val transport = result("""{"ap2014":{"TemporaryToken":"fixture","OperationResult":1,"OperationTargets":"GetSubscriberInfo"}}""")
         assertEquals("fixture", acquire(transport))
         assertEquals(3, transport.requests.size)
         val last = transport.requests.last()
         val query = queryOf(last.url).toMap()
-        assertEquals("com.android.messaging", query["app_name"])
+        assertEquals(RcsEntitlement.APP_NAME, query["app_name"])
         assertEquals("ap2014", query["app"])
         assertEquals("AcquireTemporaryToken", query["operation"])
         assertEquals("GetSubscriberInfo", query["operation_targets"])
-        assertTrue(last.header("User-Agent")!!.contains("Cyclon/1.0"))
+        assertEquals("8901260000000000001", query["terminal_iccid"])
+        assertEquals("PRD-TS43 term-Lab/Phone /26.45.31 OS-Android/16", last.header("User-Agent"))
         assertFalse(ServiceEntitlementPolicy.isAllowedCaller(RcsEntitlement.PACKAGE, false, "com.google.android.gms"))
     }
 
