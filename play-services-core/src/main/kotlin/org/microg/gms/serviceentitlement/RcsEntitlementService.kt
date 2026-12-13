@@ -228,6 +228,7 @@ class RcsEntitlementService : Service() {
             imei = imei,
             instanceIdToken = instanceIdToken,
             fullImsi = fullImsi,
+            imsiMode = opts.getString("imsi_mode").orEmpty(),
             smsPort = opts.getString("sms_port")?.takeIf { it.isNotBlank() } ?: "0",
             rcsProfile = opts.getString("rcs_profile")?.takeIf { it.isNotBlank() } ?: "UP_T",
             rcsVersion = opts.getString("rcs_version")?.takeIf { it.isNotBlank() } ?: "5.1B",

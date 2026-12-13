@@ -95,6 +95,7 @@ class JibeProvisioningTest {
         assertEquals(2, transport.requests.size)
         val req2 = transport.requests[1]
         assertEquals("POST", req2.method)
+        assertEquals("sess1", req2.header("rcs_engine_session_id"))
         assertEquals("JIBE_ACS_COOKIE=ck-1", req2.header("Cookie"))
         assertEquals("PUBLIC", req2.header("client_channel"))
         assertEquals("IM-client/OMA1.0 Google/Pixel_7a-16 Goog/messages.android_20261027_00_rc00", req2.header("User-Agent"))

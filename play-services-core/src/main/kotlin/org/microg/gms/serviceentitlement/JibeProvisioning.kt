@@ -56,6 +56,7 @@ internal object JibeProvisioning {
         val imei: String = "",
         val instanceIdToken: String = "",
         val fullImsi: Boolean = false,
+        val imsiMode: String = "",
         val smsPort: String = "0",
         val rcsProfile: String = RCS_PROFILE,
         val rcsVersion: String = RCS_VERSION,
@@ -93,8 +94,12 @@ internal object JibeProvisioning {
     fun imsiPrefix(imsi: String): String =
         if (imsi.isEmpty()) "" else imsi.take(6).padEnd(15, '0')
 
-    fun imsiParam(device: DeviceParams): String =
-        if (device.fullImsi) device.imsi else imsiPrefix(device.imsi)
+    fun imsiParam(device: DeviceParams): String = when (device.imsiMode.lowercase(Locale.US)) {
+        "empty", "none" -> ""
+        "full" -> device.imsi
+        "prefix" -> imsiPrefix(device.imsi)
+        else -> if (device.fullImsi) device.imsi else imsiPrefix(device.imsi)
+    }
 
     fun queryUrl(base: URI, device: DeviceParams, includeDroidGuardSupport: Boolean): String {
         val sanitize = Regex(SANITIZE_REGEX)
@@ -246,6 +251,7 @@ internal object JibeProvisioning {
             add("client_channel" to "PUBLIC")
             add("rcs-pe-version" to "3")
             add("rcs-pe-location" to "3")
+            if (sessionId.isNotEmpty()) add("rcs_engine_session_id" to sessionId)
             if (device.consentVersion.isNotEmpty()) add("consent_version" to device.consentVersion)
             if (device.supportedProvisioningTypes.isNotEmpty()) add("supported_provisioning_types" to device.supportedProvisioningTypes)
         }
