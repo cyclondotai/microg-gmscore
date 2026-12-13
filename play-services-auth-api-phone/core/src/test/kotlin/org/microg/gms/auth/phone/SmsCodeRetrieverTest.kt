@@ -8,6 +8,9 @@ package org.microg.gms.auth.phone
 
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ActivityInfo
+import android.content.pm.ResolveInfo
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
@@ -27,6 +30,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -328,5 +332,79 @@ class SmsCodeRetrieverTest {
         })
         assertEquals(CommonStatusCodes.SUCCESS, ongoingStatus?.statusCode)
         assertFalse(ongoingResult)
+    }
+
+    @Test
+    fun browserRegistersBeforeInboxQueryAndDeliversOnceWhenLiveSmsRacesInbox() = runBlocking {
+        val now = 3_000_000L
+        val broadcasts = mutableListOf<Intent>()
+        lateinit var core: SmsRetrieverCore
+        var activeDuringInboxQuery = -1
+        core = SmsRetrieverCore(
+            context = RuntimeEnvironment.getApplication(),
+            eligibility = FakeEligibility(),
+            clock = { now },
+            inboxReader = {
+                activeDuringInboxQuery = core.activeRequestCount()
+                // Live SMS arrives while the inbox query is still in flight.
+                core.handleIncomingSmsMessage("22395", "Live\n@race.example.com #111222")
+                listOf(InboxSmsMessage(now - 1_000L, "22395", "Inbox\n@race.example.com #333444"))
+            },
+            permissionChecker = { true },
+            broadcastSender = { broadcasts.add(it) },
+            registerPlatformReceivers = false,
+        )
+
+        assertEquals(CommonStatusCodes.SUCCESS, core.startSmsCodeBrowser("com.android.chrome").statusCode)
+        assertEquals(1, activeDuringInboxQuery)
+        assertEquals(1, broadcasts.size)
+        assertEquals("@race.example.com #111222", broadcasts.single().getStringExtra(SmsCodeRetriever.EXTRA_SMS_CODE_LINE))
+        assertEquals(0, core.activeRequestCount())
+    }
+
+    @Test
+    fun androidBrowserEligibilityRejectsHostScopedDeepLinkHandler() {
+        val app = RuntimeEnvironment.getApplication()
+        val shadowPm = Shadows.shadowOf(app.packageManager)
+
+        val generalFilter = IntentFilter(Intent.ACTION_VIEW).apply {
+            addCategory(Intent.CATEGORY_DEFAULT)
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            addDataScheme("http")
+        }
+        val browserResolve = ResolveInfo().apply {
+            activityInfo = ActivityInfo().apply {
+                packageName = "org.mozilla.firefox"
+                name = "org.mozilla.firefox.BrowserActivity"
+            }
+            filter = generalFilter
+        }
+        val deepLinkFilter = IntentFilter(Intent.ACTION_VIEW).apply {
+            addCategory(Intent.CATEGORY_DEFAULT)
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            addDataScheme("http")
+            addDataAuthority("example.com", null)
+        }
+        val deepLinkResolve = ResolveInfo().apply {
+            activityInfo = ActivityInfo().apply {
+                packageName = "com.evil.deeplink"
+                name = "com.evil.deeplink.LinkActivity"
+            }
+            filter = deepLinkFilter
+        }
+        val resolverResolve = ResolveInfo().apply {
+            activityInfo = ActivityInfo().apply {
+                packageName = "android"
+                name = "com.android.internal.app.ResolverActivity"
+            }
+        }
+        val defaultProbe = Intent(Intent.ACTION_VIEW, android.net.Uri.parse("http://"))
+        shadowPm.addResolveInfoForIntent(defaultProbe, resolverResolve)
+        val browsableProbe = Intent(Intent.ACTION_VIEW, android.net.Uri.parse("http://")).addCategory(Intent.CATEGORY_BROWSABLE)
+        shadowPm.addResolveInfoForIntent(browsableProbe, listOf(browserResolve, deepLinkResolve))
+
+        val eligibility = AndroidSmsCodeEligibility(app)
+        assertTrue(eligibility.isEligibleBrowser("org.mozilla.firefox"))
+        assertFalse(eligibility.isEligibleBrowser("com.evil.deeplink"))
     }
 }

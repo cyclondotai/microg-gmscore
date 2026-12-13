@@ -181,30 +181,13 @@ class SmsRetrieverCore internal constructor(
         }
 
         val now = clock()
+        val request = registerSmsCodeRequest(packageName, SMS_CODE_BROWSER, now)
         val recentLine = findRecentInboxMatch(now) { SmsCodeDetectors.extractWebOtpLine(it.body) }
-        synchronized(lock) {
-            purgeExpiredLocked(now)
-            if (recentLine != null) {
-                cancelExistingRequestsLocked(packageName, SMS_CODE_BROWSER)
-                sendSmsCodeBroadcast(
-                    packageName,
-                    Status.SUCCESS,
-                    bundleOf(SmsCodeRetriever.EXTRA_SMS_CODE_LINE to recentLine),
-                )
-                unregisterReceiversIfIdleLocked()
-                return Status.SUCCESS
-            }
-
-            cancelExistingRequestsLocked(packageName, SMS_CODE_BROWSER)
-            val id = requestIdCounter.incrementAndGet()
-            val request = SmsRetrieverRequest(
-                id = id,
-                type = SMS_CODE_BROWSER,
-                packageName = packageName,
-                creation = now,
-                timeoutPendingIntent = getTimeoutPendingIntent(id),
+        if (recentLine != null) {
+            completeRequestIfPending(
+                request,
+                bundleOf(SmsCodeRetriever.EXTRA_SMS_CODE_LINE to recentLine),
             )
-            addRequestLocked(request)
         }
         return Status.SUCCESS
     }
@@ -226,32 +209,47 @@ class SmsRetrieverCore internal constructor(
         }
 
         val now = clock()
+        val request = registerSmsCodeRequest(packageName, SMS_CODE_AUTOFILL, now)
         val recentCode = findRecentInboxMatch(now) { SmsCodeDetectors.extractAutofillOtp(it.body) }
-        synchronized(lock) {
-            purgeExpiredLocked(now)
-            if (recentCode != null) {
-                cancelExistingRequestsLocked(packageName, SMS_CODE_AUTOFILL)
-                sendSmsCodeBroadcast(
-                    packageName,
-                    Status.SUCCESS,
-                    bundleOf(SmsCodeRetriever.EXTRA_SMS_CODE to recentCode),
-                )
-                unregisterReceiversIfIdleLocked()
-                return Status.SUCCESS
-            }
-
-            cancelExistingRequestsLocked(packageName, SMS_CODE_AUTOFILL)
-            val id = requestIdCounter.incrementAndGet()
-            val request = SmsRetrieverRequest(
-                id = id,
-                type = SMS_CODE_AUTOFILL,
-                packageName = packageName,
-                creation = now,
-                timeoutPendingIntent = getTimeoutPendingIntent(id),
+        if (recentCode != null) {
+            completeRequestIfPending(
+                request,
+                bundleOf(SmsCodeRetriever.EXTRA_SMS_CODE to recentCode),
             )
-            addRequestLocked(request)
         }
         return Status.SUCCESS
+    }
+
+    /**
+     * Registers the live SMS receiver and pending request BEFORE querying the inbox so an SMS
+     * arriving during startup cannot slip between the inbox snapshot and receiver registration.
+     */
+    private fun registerSmsCodeRequest(
+        packageName: String,
+        type: SmsRetrieverRequestType,
+        now: Long,
+    ): SmsRetrieverRequest = synchronized(lock) {
+        purgeExpiredLocked(now)
+        cancelExistingRequestsLocked(packageName, type)
+        val id = requestIdCounter.incrementAndGet()
+        val request = SmsRetrieverRequest(
+            id = id,
+            type = type,
+            packageName = packageName,
+            creation = now,
+            timeoutPendingIntent = getTimeoutPendingIntent(id),
+        )
+        addRequestLocked(request)
+        request
+    }
+
+    private fun completeRequestIfPending(request: SmsRetrieverRequest, extras: Bundle) {
+        synchronized(lock) {
+            if (requests[request.id] !== request) return
+            finishRequestLocked(request)
+            sendSmsCodeBroadcast(request.packageName, Status.SUCCESS, extras)
+            unregisterReceiversIfIdleLocked()
+        }
     }
 
     fun isEligibleAutofillService(packageName: String): Boolean = eligibility.isEligibleAutofillService(packageName)

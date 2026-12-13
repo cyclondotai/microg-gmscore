@@ -73,10 +73,18 @@ internal class AndroidSmsCodeEligibility(private val context: Context) : SmsCode
             return resolved == packageName
         }
         // When the user has not pinned a default browser yet (Android's resolver "android"),
-        // allow an installed browsable HTTP handler rather than failing WebOTP out of the box.
-        val probe = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com"))
+        // allow only packages that handle general browsable http:// URIs (no host/path restriction),
+        // rejecting domain-specific deep-link handlers.
+        val probe = Intent(Intent.ACTION_VIEW, Uri.parse("http://"))
             .addCategory(Intent.CATEGORY_BROWSABLE)
-        return pm.queryIntentActivities(probe, 0).any { it.activityInfo?.packageName == packageName }
+        return pm.queryIntentActivities(probe, PackageManager.GET_RESOLVED_FILTER).any { info ->
+            info.activityInfo?.packageName == packageName &&
+                info.filter?.let { filter ->
+                    filter.hasCategory(Intent.CATEGORY_BROWSABLE) &&
+                        filter.countDataAuthorities() == 0 &&
+                        filter.countDataPaths() == 0
+                } == true
+        }
     }
 
     override fun isAutofillPlatformSupported(): Boolean = SDK_INT >= 28
