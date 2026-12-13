@@ -82,6 +82,12 @@ internal object JibeProvisioning {
         if (mcc == "310" && mnc in setOf("160", "200", "210", "220", "230", "240", "250", "260", "270", "310", "490", "580", "660", "800")) {
             return URI("https://rcs-acs-tmo-us.jibe.google.com/")
         }
+        if ((mcc == "311" && mnc == "480") || (mcc == "310" && mnc == "012")) {
+            return URI("https://rcs-acs-vzw-us.jibe.google.com/")
+        }
+        if (mcc == "310" && mnc in setOf("150", "170", "280", "380", "410", "560", "680")) {
+            return URI("https://rcs-acs-att-us.jibe.google.com/")
+        }
         return URI("https://config.rcs.mnc$mnc.mcc$mcc.jibecloud.net/")
     }
 

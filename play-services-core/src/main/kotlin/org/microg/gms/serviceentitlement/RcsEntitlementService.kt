@@ -371,13 +371,32 @@ class RcsEntitlementService : Service() {
         }
     }
 
-    private companion object {
-        const val TAG = "GmsRcsEntitlement"
-        const val ACQUIRE = 1
-        const val PROVISION_JIBE = 2
-        const val DROIDGUARD_SNAPSHOT = 3
-        const val GCM_TOKEN = 4
-        const val JIBE_IID_PROJECT = 466216207879L
-        const val JIBE_GCM_SENDER = 496232013492L
+    companion object {
+        private const val TAG = "GmsRcsEntitlement"
+        private const val ACQUIRE = 1
+        private const val PROVISION_JIBE = 2
+        private const val DROIDGUARD_SNAPSHOT = 3
+        private const val GCM_TOKEN = 4
+        private const val JIBE_IID_PROJECT = 466216207879L
+        private const val JIBE_GCM_SENDER = 496232013492L
+        const val TACHYON_PUSH_SENDER = "357317899610"
+        const val ACTION_RCS_TICKLE = "org.microg.gms.serviceentitlement.RCS_TICKLE"
+
+        @JvmStatic
+        fun forwardTickleIfDefaultSms(context: android.content.Context, messageId: String?) {
+            if (Telephony.Sms.getDefaultSmsPackage(context) != RcsEntitlement.PACKAGE) return
+            try {
+                context.packageManager.getPackageUid(RcsEntitlement.PACKAGE, PackageManager.MATCH_SYSTEM_ONLY)
+            } catch (_: PackageManager.NameNotFoundException) {
+                return
+            }
+            val intent = Intent(ACTION_RCS_TICKLE).apply {
+                setPackage(RcsEntitlement.PACKAGE)
+                addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES or Intent.FLAG_RECEIVER_FOREGROUND)
+                if (!messageId.isNullOrEmpty()) putExtra("message_id", messageId)
+            }
+            Log.d(TAG, "Forwarding Tachyon RCS push tickle to ${RcsEntitlement.PACKAGE}")
+            context.sendBroadcast(intent)
+        }
     }
 }

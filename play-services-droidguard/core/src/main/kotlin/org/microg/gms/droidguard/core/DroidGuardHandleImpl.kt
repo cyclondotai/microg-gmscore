@@ -50,7 +50,7 @@ class DroidGuardHandleImpl(private val context: Context, private val packageName
 
     @SuppressLint("SetWorldReadable")
     override fun initWithRequest(flow: String?, request: DroidGuardResultsRequest?): DroidGuardInitReply = synchronized(runtimeLock) {
-        Log.d(TAG, "initWithRequest($flow, pkg=$packageName, reqKeys=${request?.bundle?.keySet()})")
+        Log.d(TAG, "initWithRequest($flow)")
         expectLegacyFallback = false
         initialized = false
         handleInitError = null
@@ -109,7 +109,7 @@ class DroidGuardHandleImpl(private val context: Context, private val packageName
         if (initialized) ClientHandle.INIT_STATE_INITIALIZED else ClientHandle.INIT_STATE_NOT_INITIALIZED
 
     override fun snapshot(map: MutableMap<Any?, Any?>): ByteArray {
-        Log.d(TAG, "snapshot($flow, pkg=$packageName, keys=${map.keys})")
+        Log.d(TAG, "snapshot()")
         condition.block()
         return synchronized(runtimeLock) {
             handleInitError?.let { return FallbackCreator.create(flow, context, map, it) }
