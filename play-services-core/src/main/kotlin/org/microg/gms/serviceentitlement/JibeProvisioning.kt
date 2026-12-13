@@ -53,6 +53,15 @@ internal object JibeProvisioning {
         val vendor: String,
         val model: String,
         val release: String,
+        val imei: String = "",
+        val instanceIdToken: String = "",
+        val fullImsi: Boolean = false,
+        val smsPort: String = "0",
+        val rcsProfile: String = RCS_PROFILE,
+        val rcsVersion: String = RCS_VERSION,
+        val consentVersion: String = "",
+        val supportedProvisioningTypes: String = "",
+        val dgPackage: String = MESSAGES_PACKAGE,
     )
 
     data class Result(
@@ -61,6 +70,7 @@ internal object JibeProvisioning {
         val hasChallenge: Boolean,
         val summary: String,
         val rawXml: String = "",
+        val diag: String = "",
     )
 
     fun acsUrl(simOperator: String?): URI? {
@@ -71,8 +81,20 @@ internal object JibeProvisioning {
         return URI("https://config.rcs.mnc$mnc.mcc$mcc.jibecloud.net/")
     }
 
+    fun overrideAcsUrl(raw: String?): URI? {
+        val text = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val uri = runCatching { URI(if (text.endsWith("/")) text else "$text/") }.getOrNull() ?: return null
+        val host = uri.host?.lowercase(Locale.US) ?: return null
+        if (!uri.scheme.equals("https", true) || uri.userInfo != null || uri.rawQuery != null || uri.fragment != null) return null
+        if (!host.endsWith(".jibe.google.com") && !host.endsWith(".jibecloud.net")) return null
+        return uri
+    }
+
     fun imsiPrefix(imsi: String): String =
         if (imsi.isEmpty()) "" else imsi.take(6).padEnd(15, '0')
+
+    fun imsiParam(device: DeviceParams): String =
+        if (device.fullImsi) device.imsi else imsiPrefix(device.imsi)
 
     fun queryUrl(base: URI, device: DeviceParams, includeDroidGuardSupport: Boolean): String {
         val sanitize = Regex(SANITIZE_REGEX)
@@ -80,8 +102,10 @@ internal object JibeProvisioning {
             if (includeDroidGuardSupport) add("client_authenticity_support" to "goog-droidguard")
             add("vers" to "0")
             add("rcs_state" to "0")
-            val imsiVal = imsiPrefix(device.imsi)
+            if (device.instanceIdToken.isNotEmpty()) add("instance_id_token" to device.instanceIdToken)
+            val imsiVal = imsiParam(device)
             if (imsiVal.isNotEmpty()) add("IMSI" to imsiVal)
+            if (device.imei.isNotEmpty()) add("IMEI" to device.imei)
             if (device.gid1.isNotEmpty()) add("GID1" to device.gid1)
             add("device_type" to "phone")
             add("terminal_model" to device.model.replace(sanitize, "").take(10))
@@ -89,10 +113,10 @@ internal object JibeProvisioning {
             add("terminal_sw_version" to device.release.replace(sanitize, "").take(10))
             add("client_vendor" to CLIENT_VENDOR)
             add("client_version" to CLIENT_VERSION)
-            add("rcs_profile" to RCS_PROFILE)
-            add("rcs_version" to RCS_VERSION)
+            add("rcs_profile" to device.rcsProfile)
+            add("rcs_version" to device.rcsVersion)
             add("token" to "")
-            add("SMS_port" to "0")
+            add("SMS_port" to device.smsPort)
         }
         val query = params.joinToString("&") { (k, v) ->
             "$k=${URLEncoder.encode(v, "UTF-8").replace("+", "%20")}"
@@ -145,11 +169,14 @@ internal object JibeProvisioning {
         tempToken: String,
         challenge: String,
         salt: String,
+        imei: String = "",
+        appName: String = MESSAGES_PACKAGE,
     ): Map<String, String> {
         fun hash(value: String) = sha384Hex(value + salt)
         return buildMap {
-            put("APP_NAME", hash(MESSAGES_PACKAGE))
+            put("APP_NAME", hash(appName))
             if (imsiParam.isNotEmpty()) put("IMSI", hash(imsiParam))
+            if (imei.isNotEmpty()) put("IMEI", hash(imei))
             if (iidToken.isNotEmpty()) put("GMSCORE_IID_TOKEN", hash(iidToken))
             if (jibeCookieValue.isNotEmpty()) put("JIBE_ACS_COOKIE", hash(jibeCookieValue))
             put("PROVISIONING_SESSION_ID", hash(sessionId.ifEmpty { "unknown" }))
@@ -210,6 +237,7 @@ internal object JibeProvisioning {
         salt: String = UUID.randomUUID().toString(),
         sessionId: String = UUID.randomUUID().toString(),
         boundary: String = "===" + UUID.randomUUID().toString(),
+        includeIidOnStep1: Boolean = false,
         includeIidOnStep2: Boolean = false,
     ): Result {
         val baseHeaders = buildList {
@@ -218,10 +246,12 @@ internal object JibeProvisioning {
             add("client_channel" to "PUBLIC")
             add("rcs-pe-version" to "3")
             add("rcs-pe-location" to "3")
+            if (device.consentVersion.isNotEmpty()) add("consent_version" to device.consentVersion)
+            if (device.supportedProvisioningTypes.isNotEmpty()) add("supported_provisioning_types" to device.supportedProvisioningTypes)
         }
         val step1Headers = buildList {
             addAll(baseHeaders)
-            if (iidToken.isNotEmpty()) add("gmscore_instance_id_token" to iidToken)
+            if (includeIidOnStep1 && iidToken.isNotEmpty()) add("gmscore_instance_id_token" to iidToken)
         }
         val step1Url = queryUrl(acsBase, device, includeDroidGuardSupport = true)
         val step1 = transport.execute(Ts43HttpRequest("GET", step1Url, step1Headers, null, 30))
@@ -233,13 +263,15 @@ internal object JibeProvisioning {
 
         val tempToken = acquireTempToken()
         val binding = droidGuardBindingMap(
-            imsiParam = imsiPrefix(device.imsi),
+            imsiParam = imsiParam(device),
             iidToken = if (includeIidOnStep2) iidToken else "",
             jibeCookieValue = challenge.jibeCookieValue,
             sessionId = sessionId,
             tempToken = tempToken,
             challenge = challenge.challenge,
             salt = salt,
+            imei = device.imei,
+            appName = device.dgPackage,
         )
         val dgResult = runDroidGuard(binding)
         val encodedAuth = encodeAttestationProtoBase64(dgResult, salt)
@@ -257,7 +289,8 @@ internal object JibeProvisioning {
         val step2Url = queryUrl(acsBase, device, includeDroidGuardSupport = false)
         val step2 = transport.execute(Ts43HttpRequest("POST", step2Url, step2Headers, body, 30))
         val summary = if (step2.code == 200) summarizeXml(step2.body) else "step2_http=${step2.code}"
-        return Result(step1.code, step2.code, true, summary, if (step2.code == 200) step2.body else "")
+        val diag = "acs=${acsBase.host} op=${device.simOperator} gid1=${device.gid1} fullImsi=${device.fullImsi} hasImei=${device.imei.isNotEmpty()} hasInstId=${device.instanceIdToken.isNotEmpty()} hasIid=${iidToken.isNotEmpty()} iidS1=$includeIidOnStep1 iidS2=$includeIidOnStep2 profile=${device.rcsProfile}/${device.rcsVersion} port=${device.smsPort} cookieLen=${challenge.jibeCookieValue.length} tempTokLen=${tempToken.length} dgLen=${dgResult.length} dgPkg=${device.dgPackage}"
+        return Result(step1.code, step2.code, true, summary, if (step2.code == 200) step2.body else "", diag)
     }
 
     /** Produces a credential-redacted structural summary of a Jibe `<wap-provisioningdoc>` XML response. */

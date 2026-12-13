@@ -76,12 +76,13 @@ class RcsEntitlementService : Service() {
         if (!allowed(uid)) return
         val what = request.what
         val sub = request.arg1
-        val network = request.data.getParcelable("network", Network::class.java) ?: return
+        val opts = request.data
+        val network = opts.getParcelable("network", Network::class.java) ?: return
         if (!busy.compareAndSet(false, true)) return reply.result(SERVICE_NOT_AVAILABLE, what = what)
         worker.execute {
             try {
                 if (what == PROVISION_JIBE) {
-                    provisionJibe(uid, sub, network, reply)
+                    provisionJibe(uid, sub, network, opts, reply)
                 } else {
                     verify(uid, sub, network, reply)
                 }
@@ -150,7 +151,7 @@ class RcsEntitlementService : Service() {
     }
 
     @Suppress("DEPRECATION") // The keyed overload of getConfigForSubId requires API 34.
-    private fun provisionJibe(uid: Int, sub: Int, network: Network, reply: Messenger) {
+    private fun provisionJibe(uid: Int, sub: Int, network: Network, opts: android.os.Bundle, reply: Messenger) {
         val subscriptions = getSystemService(SubscriptionManager::class.java)!!
         val connectivity = getSystemService(ConnectivityManager::class.java)!!
         fun activeInfo() = try {
@@ -172,7 +173,12 @@ class RcsEntitlementService : Service() {
         val phone = getSystemService(TelephonyManager::class.java)!!.createForSubscriptionId(sub)
         val sim = TelephonyTs43Sim(phone)
         val operator = sim.simOperator().orEmpty()
-        val acsBase = JibeProvisioning.acsUrl(operator) ?: return reply.result(INVALID_ES_URL, what = PROVISION_JIBE)
+        val acsOverride = opts.getString("acs_url")?.takeIf { it.isNotBlank() }
+        val acsBase = if (acsOverride != null) {
+            JibeProvisioning.overrideAcsUrl(acsOverride) ?: return reply.result(INVALID_ES_URL, what = PROVISION_JIBE)
+        } else {
+            JibeProvisioning.acsUrl(operator) ?: return reply.result(INVALID_ES_URL, what = PROVISION_JIBE)
+        }
         val config = try {
             getSystemService(CarrierConfigManager::class.java)!!.getConfigForSubId(sub)
         } catch (_: SecurityException) {
@@ -189,21 +195,45 @@ class RcsEntitlementService : Service() {
             connection
         }
 
-        val iidToken = try {
-            runBlocking { ConstellationIidTokens.get(this@RcsEntitlementService).token(JIBE_IID_PROJECT).token }
-        } catch (e: Exception) {
-            Log.w(TAG, "Constellation IID token unavailable: ${e.javaClass.simpleName}: ${e.message}")
-            ""
-        }
-        Log.i(TAG, "Jibe provisioning start: acs=${acsBase.host} op=$operator hasIid=${iidToken.isNotEmpty()} gid1=${sim.groupIdLevel1().orEmpty()} imsiPrefix=${JibeProvisioning.imsiPrefix(sim.subscriberId().orEmpty())}")
-
+        val includeIidS1 = opts.getBoolean("iid_s1", false)
+        val includeIidS2 = opts.getBoolean("iid_s2", false)
+        val iidToken = if (includeIidS1 || includeIidS2) {
+            try {
+                runBlocking { ConstellationIidTokens.get(this@RcsEntitlementService).token(JIBE_IID_PROJECT).token }
+            } catch (e: Exception) {
+                Log.w(TAG, "Constellation IID token unavailable: ${e.javaClass.simpleName}: ${e.message}")
+                ""
+            }
+        } else ""
+        val instanceIdToken = if (opts.getBoolean("include_instance_id", true)) {
+            try {
+                runBlocking { ConstellationIidTokens.get(this@RcsEntitlementService).token(JIBE_GCM_SENDER).token }
+            } catch (e: Exception) {
+                Log.w(TAG, "GCM instance_id_token unavailable: ${e.javaClass.simpleName}: ${e.message}")
+                ""
+            }
+        } else ""
+        val includeImei = opts.getBoolean("include_imei", false)
+        val fullImsi = opts.getBoolean("full_imsi", false)
+        val dgPkg = opts.getString("dg_pkg")?.takeIf { it.isNotBlank() } ?: ServiceEntitlementPolicy.MESSAGES_PACKAGE
+        val gid1 = opts.getString("gid1") ?: sim.groupIdLevel1().orEmpty()
+        val imei = if (includeImei) runCatching { sim.imei().orEmpty() }.getOrDefault("") else ""
         val device = JibeProvisioning.DeviceParams(
             simOperator = operator,
             imsi = sim.subscriberId().orEmpty(),
-            gid1 = sim.groupIdLevel1().orEmpty(),
+            gid1 = gid1,
             vendor = Build.MANUFACTURER,
             model = Build.MODEL,
             release = Build.VERSION.RELEASE,
+            imei = imei,
+            instanceIdToken = instanceIdToken,
+            fullImsi = fullImsi,
+            smsPort = opts.getString("sms_port")?.takeIf { it.isNotBlank() } ?: "0",
+            rcsProfile = opts.getString("rcs_profile")?.takeIf { it.isNotBlank() } ?: "UP_T",
+            rcsVersion = opts.getString("rcs_version")?.takeIf { it.isNotBlank() } ?: "5.1B",
+            consentVersion = opts.getString("consent_version").orEmpty(),
+            supportedProvisioningTypes = opts.getString("supported_provisioning_types").orEmpty(),
+            dgPackage = dgPkg,
         )
         val iccid = info.iccId.orEmpty()
         val gmsVersion = ownVersionName()
@@ -222,22 +252,24 @@ class RcsEntitlementService : Service() {
                 ) ?: throw IOException("Empty TS.43 temporary token")
             },
             runDroidGuard = { bindingMap ->
-                runDroidGuardRcsProvisioning(bindingMap)
+                runDroidGuardRcsProvisioning(dgPkg, bindingMap)
             },
+            includeIidOnStep1 = includeIidS1,
+            includeIidOnStep2 = includeIidS2,
         )
-        Log.i(TAG, "Jibe result: step1=${result.step1Http} step2=${result.step2Http} challenge=${result.hasChallenge}\n${result.summary}")
+        val fullSummary = "step1=${result.step1Http} step2=${result.step2Http} challenge=${result.hasChallenge}\ndiag: ${result.diag}\n${result.summary}"
+        Log.i(TAG, "Jibe result: $fullSummary")
         reply.result(
             status = if (result.step2Http == 200) 0 else SERVICE_NOT_AVAILABLE,
             http = if (result.step2Http != -1) result.step2Http else result.step1Http,
             what = PROVISION_JIBE,
-            summary = "step1=${result.step1Http} step2=${result.step2Http} challenge=${result.hasChallenge}\n${result.summary}",
+            summary = fullSummary,
         )
     }
 
-    private fun runDroidGuardRcsProvisioning(bindingMap: Map<String, String>): String {
+    private fun runDroidGuardRcsProvisioning(pkg: String, bindingMap: Map<String, String>): String {
         HardwareAttestationBlockingProvider.ensureEnabled(DroidGuardPreferences.isHardwareAttestationBlocked(this))
         SerialUnflaky.fetch()
-        val pkg = ServiceEntitlementPolicy.MESSAGES_PACKAGE
         val factory = NetworkHandleProxyFactory(this)
         val handle = factory.createHandle(pkg, "rcs_provisioning", GuardCallback(this, pkg), null)
         try {
@@ -280,5 +312,6 @@ class RcsEntitlementService : Service() {
         const val ACQUIRE = 1
         const val PROVISION_JIBE = 2
         const val JIBE_IID_PROJECT = 466216207879L
+        const val JIBE_GCM_SENDER = 496232013492L
     }
 }
