@@ -83,7 +83,7 @@ internal object JibeProvisioning {
             return URI("https://rcs-acs-tmo-us.jibe.google.com/")
         }
         if ((mcc == "311" && mnc == "480") || (mcc == "310" && mnc == "012")) {
-            return URI("https://rcs-acs-vzw-us.jibe.google.com/")
+            return URI("https://acs-vzw-us.jibe.google.com/")
         }
         if (mcc == "310" && mnc in setOf("150", "170", "280", "380", "410", "560", "680")) {
             return URI("https://rcs-acs-att-us.jibe.google.com/")
