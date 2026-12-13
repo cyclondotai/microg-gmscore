@@ -13,6 +13,10 @@ internal const val GEOFENCE_PASSIVE_MIN_UPDATE_INTERVAL_MS = 5_000L
 internal const val GEOFENCE_DELIVERY_WAKE_TIMEOUT_MS = 10_000L
 internal const val GEOFENCE_MAX_WAKE_TIMEOUT_MS = 30_000L
 
+// Reuse 1 Hz GPS with some timestamp jitter. This never starts GPS on its own.
+private const val FAST_PASSIVE_INTERVAL_MS = 750L
+private const val FIRST_FIX_TRAVEL_MPS = 40f
+private const val DWELL_ACQUISITION_LEAD_MS = 4_000L
 private const val GEOFENCE_MAX_PER_OWNER = 100
 private const val GEOFENCE_MAX_TOTAL = 500
 private const val GEOFENCE_MAX_DESTINATIONS_PER_OWNER = 5
@@ -221,6 +225,9 @@ internal class GeofenceLifecycleEngine<P, L, F>(
         var lastProbeMs: Long? = null,
         var lastFix: GeofenceFix<L>? = null,
         var motion: GeofenceMotion? = null,
+        var firstFix: Boolean = false,
+        var fastUntilMs: Long = Long.MIN_VALUE,
+        var preparedDwellAtMs: Long = Long.MIN_VALUE,
         var lastAcceptedFixElapsedMs: Long = Long.MIN_VALUE,
         var minFixElapsedMs: Long = Long.MIN_VALUE,
         var lastPlan: GeofenceSamplingPlan? = null,
@@ -231,7 +238,14 @@ internal class GeofenceLifecycleEngine<P, L, F>(
         var dwellProbeAttempts: Int = 0,
         var lastDwellProbeAtMs: Long = Long.MIN_VALUE,
         var nextDwellProbeAtMs: Long? = null,
-    )
+    ) {
+        fun clearTrack() {
+            lastFix = null
+            motion = null
+            fastUntilMs = Long.MIN_VALUE
+            preparedDwellAtMs = Long.MIN_VALUE
+        }
+    }
 
     private val entries = LinkedHashMap<Pair<String, String>, GeofenceRecord<P, F>>()
     private val runtimes = mutableMapOf<String, OwnerRuntime<L>>()
@@ -436,7 +450,7 @@ internal class GeofenceLifecycleEngine<P, L, F>(
             val wasUnavailable = !rt.locationAvailable
             rt.locationAvailable = available
             if (!available) {
-                rt.lastFix = null
+                rt.clearTrack()
             } else if (wasUnavailable && env.ownAvailable && hasOwner(ownerPackage)) {
                 val owner = entries.values.first { it.owner.packageName == ownerPackage }.owner
                 if (env.ownerAccess(owner) == GeofenceOwnerAccess.ALLOWED) {
@@ -504,6 +518,7 @@ internal class GeofenceLifecycleEngine<P, L, F>(
 
             needsProbe = false
             approachTarget = null
+            rt.firstFix = rt.lastFix == null
             rt.motion = GeofenceMotion.between(rt.lastFix, fix)
             rt.lastAcceptedFixElapsedMs = fix.elapsedMs
             rt.lastFix = fix
@@ -524,8 +539,13 @@ internal class GeofenceLifecycleEngine<P, L, F>(
                 val distance = distanceMeters(fix.latitude, fix.longitude, entry.spec.latitude, entry.spec.longitude)
                 needsProbe = needsProbe || geofenceNeedsConfirmation(distance, fix.accuracy, entry.spec.radius, entry.state)
                 if (entry.state.inside != true) {
-                    rt.motion?.approach(fix, entry.spec, nowMs)?.probeTargetMs?.let {
-                        approachTarget = minOf(approachTarget ?: Long.MAX_VALUE, it)
+                    val approach = rt.motion?.approach(fix, entry.spec, nowMs)
+                    approach?.probeTargetMs?.let { approachTarget = minOf(approachTarget ?: Long.MAX_VALUE, it) }
+                    // The owner may have spent its GPS budget on another, larger fence.
+                    // Keep accepting passive fixes even if the next pair is too close to infer speed.
+                    if (approach?.imminent == true && entry.spec.loiteringDelay > 0 &&
+                        entry.spec.transitionTypes and Geofence.GEOFENCE_TRANSITION_DWELL != 0) {
+                        rt.fastUntilMs = safeAdd(fix.elapsedMs, GEOFENCE_APPROACH_LIFETIME_MS)
                     }
                 }
                 val step = geofenceStep(
@@ -539,6 +559,9 @@ internal class GeofenceLifecycleEngine<P, L, F>(
                     entry.spec.loiteringDelay,
                 )
                 if (step.state != entry.state) {
+                    if (step.state.dwellArmed && entry.state.inside != true && fix.elapsedMs < rt.fastUntilMs) {
+                        rt.fastUntilMs = safeAdd(fix.elapsedMs, GEOFENCE_APPROACH_LIFETIME_MS)
+                    }
                     val updated = entry.copy(state = step.state)
                     entries[entry.key] = updated
                     savedByKey[entry.key] = updated
@@ -605,7 +628,7 @@ internal class GeofenceLifecycleEngine<P, L, F>(
 
         val rt = runtimes.getOrPut(ownerPackage) { OwnerRuntime() }
         rt.lastPlan = null
-        rt.lastFix = null
+        rt.clearTrack()
         if (!env.ownAvailable || access == GeofenceOwnerAccess.BLOCKED) {
             // Unavailability or temporary AppOps denial will be handled by buildOutcome without destroying entries.
             return buildOutcome(nowMs, env, removedKeys = removed, allowImmediateRecovery = false)
@@ -707,7 +730,7 @@ internal class GeofenceLifecycleEngine<P, L, F>(
                 globalRecoveryRetryAtMs = null
                 for (owner in activeOwners) {
                     val rt = runtimes.getOrPut(owner.packageName) { OwnerRuntime() }
-                    rt.lastFix = null
+                    rt.clearTrack()
                     rt.lastPlan = null
                 }
             }
@@ -744,7 +767,7 @@ internal class GeofenceLifecycleEngine<P, L, F>(
             if (access == GeofenceOwnerAccess.BLOCKED) {
                 if (!rt.blocked) {
                     rt.blocked = true
-                    rt.lastFix = null
+                    rt.clearTrack()
                     rt.lastPlan = null
                     rt.recoveryAttempts = 0
                     rt.recoveryRetryAtMs = null
@@ -809,12 +832,24 @@ internal class GeofenceLifecycleEngine<P, L, F>(
                 }
             }
 
+            // Acquire ahead of a moving dwell. Keep the ordinary deadline and retry
+            // path in case this overlaps another probe or the provider goes quiet.
+            if (processDwellDeadlines && nowMs < rt.fastUntilMs) {
+                val target = ownerEntries.mapNotNull { positiveDwellDeadlineMs(it) }
+                    .filter { it > nowMs && it <= rt.fastUntilMs && it > rt.preparedDwellAtMs }
+                    .minOrNull()
+                if (target != null && target - nowMs <= DWELL_ACQUISITION_LEAD_MS) {
+                    probeRequests += GeofenceProbeRequest(pkg, GeofenceProbeReason.DWELL_CONFIRMATION, target)
+                    rt.preparedDwellAtMs = target
+                }
+            }
+
             val plan = samplingPlanFor(rt, ownerEntries, nowMs)
             rt.lastPlan = plan
             desiredSamplers[pkg] = GeofenceSamplerRequest(
                 ownerPackage = pkg,
                 plan = plan,
-                minUpdateIntervalMs = minOf(plan.intervalMs, GEOFENCE_PASSIVE_MIN_UPDATE_INTERVAL_MS),
+                minUpdateIntervalMs = if (nowMs < rt.fastUntilMs) FAST_PASSIVE_INTERVAL_MS else GEOFENCE_PASSIVE_MIN_UPDATE_INTERVAL_MS,
             )
         }
 
@@ -871,7 +906,13 @@ internal class GeofenceLifecycleEngine<P, L, F>(
             val normal = geofenceIntervalForFix(entry.spec.notificationResponsiveness.toLong(), distance,
                 fix.accuracy, entry.spec.radius, entry.state, nowMs).coerceAtLeast(LocationManager.MAX_FINE_UPDATE_INTERVAL)
             val approach = if (entry.state.inside != true) rt.motion?.approach(fix, entry.spec, nowMs) else null
-            minOf(normal, approach?.intervalMs ?: Long.MAX_VALUE)
+            // With one point there is no bearing yet. Allow highway travel and
+            // one acquisition window before the edge. Distant fences keep their normal cadence.
+            if (rt.firstFix && entry.state.inside != true) {
+                val travelMs = ((distance - entry.spec.radius - fix.accuracy) * 1000 / FIRST_FIX_TRAVEL_MPS).toLong()
+                val next = (travelMs - GEOFENCE_CONFIRMATION_DURATION_MS) / 5_000L * 5_000L
+                minOf(normal, next.coerceAtLeast(LocationManager.MAX_FINE_UPDATE_INTERVAL))
+            } else minOf(normal, approach?.intervalMs ?: Long.MAX_VALUE)
         }
         return GeofenceSamplingPlan(com.google.android.gms.location.Priority.PRIORITY_BALANCED_POWER_ACCURACY, interval)
     }
@@ -906,12 +947,15 @@ internal class GeofenceLifecycleEngine<P, L, F>(
             if ((rt.lastPlan?.intervalMs ?: Long.MAX_VALUE) < LocationManager.MAX_FINE_UPDATE_INTERVAL) {
                 rt.lastFix?.let { consider(safeAdd(it.elapsedMs, GEOFENCE_APPROACH_LIFETIME_MS)) }
             }
+            if (rt.fastUntilMs > nowMs) consider(rt.fastUntilMs)
             var hasUnprobedOverdue = false
             for (entry in entries.values) {
                 if (entry.owner.packageName != pkg) continue
                 val dwellAt = positiveDwellDeadlineMs(entry) ?: continue
                 if (dwellAt > nowMs) {
-                    consider(dwellAt)
+                    if (dwellAt <= rt.fastUntilMs && dwellAt > rt.preparedDwellAtMs) {
+                        consider(maxOf(nowMs, dwellAt - DWELL_ACQUISITION_LEAD_MS))
+                    } else consider(dwellAt)
                 } else if (dwellAt > rt.lastDwellProbeAtMs) {
                     hasUnprobedOverdue = true
                 }
