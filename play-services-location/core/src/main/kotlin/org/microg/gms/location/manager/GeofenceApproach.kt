@@ -13,7 +13,7 @@ private const val GPS_LEAD_MS = 8_000L
 private const val NEAR_APPROACH_MS = 12_000L
 internal const val GEOFENCE_APPROACH_LIFETIME_MS = 15_000L
 
-internal data class GeofenceApproach(val intervalMs: Long, val probeTargetMs: Long?)
+internal data class GeofenceApproach(val intervalMs: Long, val probeTargetMs: Long?, val imminent: Boolean)
 
 /** Local velocity from two accepted measurements. A projection only schedules observations. */
 internal class GeofenceMotion private constructor(
@@ -52,7 +52,7 @@ internal class GeofenceMotion private constructor(
         val target = if (edge > fix.accuracy && entryMs in 1..GPS_LEAD_MS && age <= 3_000L) {
             nowMs + minOf(centerMs, entryMs + 1_000L)
         } else null
-        return GeofenceApproach(interval.coerceIn(5_000L, 120_000L), target)
+        return GeofenceApproach(interval.coerceIn(5_000L, 120_000L), target, entryMs <= NEAR_APPROACH_MS)
     }
 
     companion object {

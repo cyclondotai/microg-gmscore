@@ -63,10 +63,10 @@ class LocationManager(private val context: Context, override val lifecycle: Life
     val database by lazy { LocationAppsDatabase(context) }
     private val requestManager by lazy { LocationRequestManager(context, lifecycle, postProcessor, database) { updateLocationRequests() } }
     private val gpsLocationListener by lazy { LocationListenerCompat { updateGpsLocation(it) } }
-    private var listeningPassively = false
+    private var passiveIntervalMs = Long.MAX_VALUE
     private val passiveGpsListener = LocationListenerCompat { location ->
         // Reuse GPS fixes paid for by another app without counting them as our own GPS acquisitions.
-        if (location.provider == GPS_PROVIDER && listeningPassively) {
+        if (location.provider == GPS_PROVIDER && passiveIntervalMs != Long.MAX_VALUE) {
             lastLocationCapsule.updateFineLocation(location)
             sendNewLocation()
         }
@@ -260,7 +260,7 @@ class LocationManager(private val context: Context, override val lifecycle: Life
             cancelGpsPolicyEvaluation()
             syncSignificantMotion(false)
             powerPolicy.reset()
-            listeningPassively = false
+            passiveIntervalMs = Long.MAX_VALUE
             currentGpsInterval = -1
             currentGpsWorkSource = null
             currentGpsDurationDeadlineMs = null
@@ -462,14 +462,14 @@ class LocationManager(private val context: Context, override val lifecycle: Life
 
             val locationManager = context.getSystemService<SystemLocationManager>()
             if (locationManager != null) {
-                val passive = requestManager.hasGeofenceSampler && gpsInterval == Long.MAX_VALUE
-                if (passive != listeningPassively) {
+                val passive = if (gpsInterval == Long.MAX_VALUE) requestManager.geofencePassiveIntervalMillis else Long.MAX_VALUE
+                if (passive != passiveIntervalMs) {
                     runCatching {
                         locationManager.requestSystemProviderUpdates(
-                            PASSIVE_PROVIDER, if (passive) 5_000L else Long.MAX_VALUE,
+                            PASSIVE_PROVIDER, passive,
                             QUALITY_LOW_POWER, passiveGpsListener,
                         )
-                        listeningPassively = passive
+                        passiveIntervalMs = passive
                     }.onFailure { Log.w(TAG, "Could not update passive GPS subscription", it) }
                 }
                 val desiredGpsWorkSource = if (gpsInterval == Long.MAX_VALUE) null else WorkSource(requestManager.gpsWorkSource)

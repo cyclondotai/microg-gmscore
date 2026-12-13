@@ -29,6 +29,122 @@ class GeofenceApproachTest {
         get() = desiredSamplers.getValue(owner.packageName).plan.intervalMs
 
     @Test
+    fun coldStartGetsABearingBeforeTravellingTheWholeDistance() {
+        val engine = engine()
+        val first = engine.send(fix(0, -1903.0))
+        assertTrue(first.interval in 10_000L..35_000L)
+        val stationary = engine.send(fix(first.interval, -1903.0))
+        assertEquals(65_000L, stationary.interval)
+        assertTrue(stationary.probeRequests.isEmpty())
+    }
+
+    @Test
+    fun firstMotorwayCrossingWithScanDelayAndNoProbeResponse() {
+        val engine = GeofenceLifecycleEngine<String, Long, String>()
+        engine.add(owner, "pi", listOf(fence.copy(notificationResponsiveness = 0) to "store"), 3, 0, env)
+        val delays = Random(5001)
+        val events = mutableListOf<Int>()
+        var now = 0L
+        // At 30 m/s the old first interval of 65 s plus 2891 ms skipped both edges.
+        while (now <= 126_000L) {
+            val step = engine.send(fix(now, (now - 63_436L) * 0.03))
+            events += step.deliveries.map { it.transitionType }
+            now += step.interval + delays.nextInt(3001)
+        }
+        assertEquals(listOf(2, 1, 2), events)
+    }
+
+    private fun dwellEngine() = GeofenceLifecycleEngine<String, Long, String>().apply {
+        val dwell = fence.copy(radius = 200f, transitionTypes = 7, loiteringDelay = 10_000)
+        check(add(owner, "pi", listOf(dwell to "store"), 5, 0, env) is GeofenceAddResult.Accepted)
+    }
+
+    @Test
+    fun fastPassAcrossNestedFencesUsesOneHertzFixesWithoutProbeResults() {
+        for (speed in listOf(20.0, 30.0)) for (phase in 0 until 50) {
+            val engine = GeofenceLifecycleEngine<String, Long, String>()
+            val fences = listOf(50, 100, 200, 500).map { radius ->
+                val id = "r$radius"
+                fence.copy(requestId = id, radius = radius.toFloat(), transitionTypes = 7,
+                    notificationResponsiveness = 5_000, loiteringDelay = 10_000) to id
+            }
+            engine.add(owner, "pi", fences, 0, 0, env)
+            val events = mutableListOf<GeofenceDelivery<String, Long, String>>()
+            var nextAllowed = 0L
+            val start = 15_000L + phase * 100L
+            for (now in 0L..100_000L step 1_000L) {
+                if (now < nextAllowed) continue
+                val position = -650.0 + (now - start).coerceAtLeast(0) * speed / 1000
+                // No probe responses. Deliver only fixes admitted by the real sampler.
+                val step = engine.send(fix(now, position, accuracy = 5f))
+                events += step.deliveries
+                nextAllowed = now + step.desiredSamplers.getValue(owner.packageName).minUpdateIntervalMs
+            }
+            val context = "speed=$speed phase=$phase"
+            val visit = events.filter { "r200" in it.fences }
+            assertEquals(context, listOf(1, 4, 2), visit.map { it.transitionType })
+            assertTrue(context, visit[1].triggeringLocation - visit[0].triggeringLocation >= 10_000)
+            assertFalse(context, events.any { it.transitionType == 4 && ("r100" in it.fences || "r50" in it.fences) })
+        }
+    }
+
+    @Test
+    fun fastDwellUsesPassiveFixesAndOnlyConfirmsAfterTheFullDelay() {
+        val engine = dwellEngine()
+        val approach = engine.send(fix(0, -650.0), fix(10_000, -350.0))
+        assertTrue(approach.desiredSamplers.getValue(owner.packageName).minUpdateIntervalMs <= 1_000)
+        val enter = engine.send(fix(16_000, -170.0))
+        assertEquals(listOf(1), enter.deliveries.map { it.transitionType })
+        val wake = requireNotNull(enter.nextDeadlineElapsedMs)
+        assertTrue(wake in 16_001L until 26_000L)
+        val early = engine.onDeadline(wake, env)
+        assertEquals(GeofenceProbeReason.DWELL_CONFIRMATION, early.probeRequests.single().reason)
+        assertEquals(26_000L, early.probeRequests.single().targetElapsedMs)
+        assertTrue(early.deliveries.isEmpty())
+        val before = engine.send(fix(25_999, 130.0))
+        assertTrue(before.deliveries.isEmpty())
+        assertTrue(requireNotNull(before.nextDeadlineElapsedMs) > 25_999)
+        assertTrue(engine.onDeadline(26_000, env).deliveries.isEmpty())
+        val confirmed = engine.send(fix(26_100, 133.0))
+        assertEquals(listOf(4), confirmed.deliveries.map { it.transitionType })
+        assertEquals(listOf(2), engine.send(fix(30_000, 250.0)).deliveries.map { it.transitionType })
+    }
+
+    @Test
+    fun overlappingDwellsDoNotRepeatTheEarlyWakeOrKeepFastSamplingAfterLossOfLocation() {
+        val engine = dwellEngine()
+        val other = fence.copy(requestId = "other", radius = 200f, transitionTypes = 7, loiteringDelay = 11_000)
+        engine.add(owner, "pi", listOf(other to "other"), 5, 0, env)
+        engine.send(fix(0, -650.0), fix(10_000, -350.0), fix(16_000, -170.0))
+        val first = engine.onDeadline(22_000, env)
+        assertEquals(26_000L, first.probeRequests.single().targetElapsedMs)
+        assertEquals(23_000L, first.nextDeadlineElapsedMs)
+        val second = engine.onDeadline(23_000, env)
+        assertEquals(27_000L, second.probeRequests.single().targetElapsedMs)
+        assertEquals(26_000L, second.nextDeadlineElapsedMs)
+        val lost = engine.onLocationAvailabilityChanged(owner.packageName, false, 23_500, env)
+        assertEquals(5_000L, lost.desiredSamplers.getValue(owner.packageName).minUpdateIntervalMs)
+        assertEquals(26_000L, lost.nextDeadlineElapsedMs)
+    }
+
+    @Test
+    fun earlyExitDuringAcquisitionCancelsDwellAndMissingFixesNeverSynthesizeIt() {
+        for (leave in listOf(true, false)) {
+            val engine = dwellEngine()
+            engine.send(fix(0, -650.0), fix(10_000, -350.0))
+            val enter = engine.send(fix(16_000, -170.0))
+            val early = engine.onDeadline(requireNotNull(enter.nextDeadlineElapsedMs), env)
+            assertEquals(26_000L, early.probeRequests.single().targetElapsedMs)
+            if (leave) assertEquals(listOf(2), engine.send(fix(25_999, 225.0)).deliveries.map { it.transitionType })
+            val timeout = engine.onDeadline(45_000L, env)
+            assertTrue(timeout.deliveries.isEmpty())
+            assertEquals(leave, timeout.probeRequests.isEmpty())
+            assertEquals(5_000L, timeout.desiredSamplers.getValue(owner.packageName).minUpdateIntervalMs)
+            if (leave) assertFalse(engine.send(fix(46_000, -50.0)).deliveries.any { it.transitionType == 4 })
+        }
+    }
+
+    @Test
     fun earlyProbeOnlySchedulesMeasurementsAndExpiresWithoutAResult() {
         val engine = engine()
         val step = engine.send(fix(0, -380.0), fix(10_000, -180.0))

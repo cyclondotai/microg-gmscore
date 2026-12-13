@@ -96,10 +96,11 @@ class GeofenceStateTest {
     }
 
     @Test
-    fun initialFlagsDoNotCreateUnrequestedTransitions() {
+    fun positiveDwellFollowsTheStayEvenWithInitialNotificationsDisabled() {
         val first = step(GeofenceState(), 10f, 1_000, initial = 0)
         assertTrue(first.transitions.isEmpty())
-        assertTrue(step(first.state, 10f, 61_000, initial = 0).transitions.isEmpty())
+        assertTrue(step(first.state, 10f, 30_999, initial = 0).transitions.isEmpty())
+        assertEquals(listOf(4), step(first.state, 10f, 31_000, initial = 0).transitions)
         val exit = step(first.state, 200f, 62_000, initial = 0)
         assertEquals(listOf(2), exit.transitions)
         val reenter = step(exit.state, 10f, 63_000, initial = 0)
@@ -117,6 +118,23 @@ class GeofenceStateTest {
         val initDwellOnly = step(GeofenceState(), 10f, 1_000, initial = 4)
         assertTrue(initDwellOnly.transitions.isEmpty())
         assertEquals(listOf(4), step(initDwellOnly.state, 10f, 31_000, initial = 4).transitions)
+    }
+
+    // Matches CompatibilityLab's initialDwellFlags on the Google Play API 36 image.
+    @Test
+    fun initialCallbacksUseTheRequestMaskAndLaterCallbacksUseTheFenceMask() {
+        for (mask in listOf(0, 1, 2, 4)) for (transitions in listOf(7, 4)) {
+            val first = step(GeofenceState(), 10f, 1_000, initial = mask, transitions = transitions)
+            assertEquals(if (mask == 1) listOf(1) else emptyList<Int>(), first.transitions)
+            val stay = step(first.state, 10f, 31_000, initial = mask, transitions = transitions)
+            assertEquals(listOf(4), stay.transitions)
+            val left = step(stay.state, 300f, 32_000, initial = mask, transitions = transitions)
+            assertEquals(if (transitions == 7) listOf(2) else emptyList<Int>(), left.transitions)
+        }
+        assertEquals(listOf(1), step(GeofenceState(), 10f, 1_000, initial = 1, transitions = 2).transitions)
+        for (transitions in listOf(1, 4)) {
+            assertEquals(listOf(2), step(GeofenceState(), 300f, 1_000, initial = 2, transitions = transitions).transitions)
+        }
     }
 
     @Test

@@ -143,10 +143,14 @@ internal fun geofenceStep(
     val result = mutableListOf<Int>()
     if (changed) {
         val transition = if (inside) 1 else 2
-        if (transitions and transition != 0 && (state.inside != null || initial and transition != 0)) result += transition
+        // The stock client uses the request's initial mask independently of subsequent transitions.
+        val requested = if (state.inside == null) initial else transitions
+        if (requested and transition != 0) result += transition
     }
-    // Without INITIAL_TRIGGER_DWELL, an initially-inside registration must wait for a later re-entry.
-    val dwellEligible = if (changed) inside && transitions and 4 != 0 && (state.inside != null || initial and 4 != 0) else state.dwellArmed
+    // A new stay can earn DWELL after the delay even with no initial notifications.
+    // Keep the existing initial flag check for a zero-delay notification at registration.
+    val dwellEligible = if (changed) inside && transitions and 4 != 0 &&
+        (state.inside != null || dwell > 0 || initial and 4 != 0) else state.dwellArmed
     if (inside && !dwelled && dwellEligible && transitions and 4 != 0 && now - entered >= dwell.coerceAtLeast(0)) {
         result += 4
         dwelled = true
