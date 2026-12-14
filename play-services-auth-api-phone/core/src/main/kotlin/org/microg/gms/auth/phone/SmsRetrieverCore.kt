@@ -37,8 +37,10 @@ import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Status
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.microg.gms.auth.phone.SmsRetrieverRequestType.RETRIEVER
 import org.microg.gms.auth.phone.SmsRetrieverRequestType.SMS_CODE_AUTOFILL
 import org.microg.gms.auth.phone.SmsRetrieverRequestType.SMS_CODE_BROWSER
@@ -128,8 +130,7 @@ class SmsRetrieverCore internal constructor(
         val now = clock()
         synchronized(lock) {
             purgeExpiredLocked(now)
-            if (requests.values.any { it.packageName == packageName && it.appHashString == appHashString && it.type == RETRIEVER })
-                throw RuntimeException("App already listening")
+            cancelExistingRequestsLocked(packageName, RETRIEVER)
 
             val id = requestIdCounter.incrementAndGet()
             val request = SmsRetrieverRequest(
@@ -151,8 +152,10 @@ class SmsRetrieverCore internal constructor(
         val now = clock()
         synchronized(lock) {
             purgeExpiredLocked(now)
-            if (requests.values.any { it.packageName == packageName && it.senderPhoneNumber == senderPhoneNumber && it.type == USER_CONSENT })
-                throw RuntimeException("App already listening")
+            val existing = requests.values.filter {
+                it.packageName == packageName && it.type == USER_CONSENT && it.senderPhoneNumber == senderPhoneNumber
+            }
+            for (req in existing) finishRequestLocked(req)
 
             val id = requestIdCounter.incrementAndGet()
             val request = SmsRetrieverRequest(
@@ -177,12 +180,14 @@ class SmsRetrieverCore internal constructor(
             return Status(SmsRetrieverStatusCodes.API_NOT_AVAILABLE)
         }
         if (!ensureReady(arrayOf(RECEIVE_SMS))) {
-            return Status(CommonStatusCodes.INTERNAL_ERROR, "RECEIVE_SMS permission not granted")
+            return Status(SmsRetrieverStatusCodes.API_NOT_AVAILABLE, "RECEIVE_SMS permission not granted")
         }
 
         val now = clock()
         val request = registerSmsCodeRequest(packageName, SMS_CODE_BROWSER, now)
-        val recentLine = findRecentInboxMatch(now) { SmsCodeDetectors.extractWebOtpLine(it.body) }
+        val recentLine = withContext(Dispatchers.IO) {
+            findRecentInboxMatch(now) { SmsCodeDetectors.extractWebOtpLine(it.body) }
+        }
         if (recentLine != null) {
             completeRequestIfPending(
                 request,
@@ -205,12 +210,14 @@ class SmsRetrieverCore internal constructor(
             return Status(SmsRetrieverStatusCodes.API_NOT_AVAILABLE)
         }
         if (!ensureReady(arrayOf(RECEIVE_SMS))) {
-            return Status(CommonStatusCodes.INTERNAL_ERROR, "RECEIVE_SMS permission not granted")
+            return Status(SmsRetrieverStatusCodes.API_NOT_AVAILABLE, "RECEIVE_SMS permission not granted")
         }
 
         val now = clock()
         val request = registerSmsCodeRequest(packageName, SMS_CODE_AUTOFILL, now)
-        val recentCode = findRecentInboxMatch(now) { SmsCodeDetectors.extractAutofillOtp(it.body) }
+        val recentCode = withContext(Dispatchers.IO) {
+            findRecentInboxMatch(now) { SmsCodeDetectors.extractAutofillOtp(it.body) }
+        }
         if (recentCode != null) {
             completeRequestIfPending(
                 request,

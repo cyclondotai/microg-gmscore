@@ -6,11 +6,12 @@
 
 package org.microg.gms.auth.phone
 
+import android.app.AlarmManager
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.content.pm.ResolveInfo
+import android.net.Uri
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
@@ -24,6 +25,7 @@ import com.google.android.gms.common.api.Status
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -363,48 +365,125 @@ class SmsCodeRetrieverTest {
     }
 
     @Test
-    fun androidBrowserEligibilityRejectsHostScopedDeepLinkHandler() {
+    fun androidBrowserEligibilityRejectsUnpinnedResolver() {
         val app = RuntimeEnvironment.getApplication()
         val shadowPm = Shadows.shadowOf(app.packageManager)
+        val defaultProbe = Intent(Intent.ACTION_VIEW, Uri.parse("http://"))
 
-        val generalFilter = IntentFilter(Intent.ACTION_VIEW).apply {
-            addCategory(Intent.CATEGORY_DEFAULT)
-            addCategory(Intent.CATEGORY_BROWSABLE)
-            addDataScheme("http")
-        }
-        val browserResolve = ResolveInfo().apply {
-            activityInfo = ActivityInfo().apply {
-                packageName = "org.mozilla.firefox"
-                name = "org.mozilla.firefox.BrowserActivity"
-            }
-            filter = generalFilter
-        }
-        val deepLinkFilter = IntentFilter(Intent.ACTION_VIEW).apply {
-            addCategory(Intent.CATEGORY_DEFAULT)
-            addCategory(Intent.CATEGORY_BROWSABLE)
-            addDataScheme("http")
-            addDataAuthority("example.com", null)
-        }
-        val deepLinkResolve = ResolveInfo().apply {
-            activityInfo = ActivityInfo().apply {
-                packageName = "com.evil.deeplink"
-                name = "com.evil.deeplink.LinkActivity"
-            }
-            filter = deepLinkFilter
-        }
-        val resolverResolve = ResolveInfo().apply {
-            activityInfo = ActivityInfo().apply {
-                packageName = "android"
-                name = "com.android.internal.app.ResolverActivity"
-            }
-        }
-        val defaultProbe = Intent(Intent.ACTION_VIEW, android.net.Uri.parse("http://"))
-        shadowPm.addResolveInfoForIntent(defaultProbe, resolverResolve)
-        val browsableProbe = Intent(Intent.ACTION_VIEW, android.net.Uri.parse("http://")).addCategory(Intent.CATEGORY_BROWSABLE)
-        shadowPm.addResolveInfoForIntent(browsableProbe, listOf(browserResolve, deepLinkResolve))
-
+        // Unpinned default browser ("android" resolver) denies every caller, matching stock GMS alyj.d.
+        shadowPm.addResolveInfoForIntent(
+            defaultProbe,
+            ResolveInfo().apply {
+                activityInfo = ActivityInfo().apply {
+                    packageName = "android"
+                    name = "com.android.internal.app.ResolverActivity"
+                }
+            },
+        )
         val eligibility = AndroidSmsCodeEligibility(app)
-        assertTrue(eligibility.isEligibleBrowser("org.mozilla.firefox"))
+        assertFalse(eligibility.isEligibleBrowser("com.android.chrome"))
         assertFalse(eligibility.isEligibleBrowser("com.evil.deeplink"))
+    }
+
+    @Test
+    fun androidBrowserEligibilityAdmitsOnlyPinnedDefaultBrowser() {
+        val app = RuntimeEnvironment.getApplication()
+        val shadowPm = Shadows.shadowOf(app.packageManager)
+        val defaultProbe = Intent(Intent.ACTION_VIEW, Uri.parse("http://"))
+
+        shadowPm.addResolveInfoForIntent(
+            defaultProbe,
+            ResolveInfo().apply {
+                activityInfo = ActivityInfo().apply {
+                    packageName = "com.android.chrome"
+                    name = "com.google.android.apps.chrome.Main"
+                }
+            },
+        )
+        val eligibility = AndroidSmsCodeEligibility(app)
+        assertTrue(eligibility.isEligibleBrowser("com.android.chrome"))
+        assertFalse(eligibility.isEligibleBrowser("org.mozilla.firefox"))
+    }
+
+    @Test
+    fun platformReceiversRegisterFireTimeoutAlarmAndUnregisterWhenIdle() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val shadowApp = Shadows.shadowOf(app)
+        val shadowAlarm = Shadows.shadowOf(app.getSystemService(Context.ALARM_SERVICE) as AlarmManager)
+        val broadcasts = mutableListOf<Intent>()
+        val core = SmsRetrieverCore(
+            context = app,
+            eligibility = FakeEligibility(),
+            clock = { 5_000_000L },
+            inboxReader = { emptyList() },
+            permissionChecker = { true },
+            broadcastSender = { broadcasts.add(it) },
+            registerPlatformReceivers = true,
+        )
+
+        val beforeCount = shadowApp.registeredReceivers.size
+        assertEquals(CommonStatusCodes.SUCCESS, core.startSmsCodeBrowser("com.android.chrome").statusCode)
+        assertEquals(beforeCount + 2, shadowApp.registeredReceivers.size)
+
+        val scheduled = shadowAlarm.nextScheduledAlarm
+        assertNotNull(scheduled)
+        val timeoutIntent = Shadows.shadowOf(scheduled!!.operation).savedIntent
+        assertEquals(app.packageName, timeoutIntent.`package`)
+        assertTrue(timeoutIntent.getIntExtra("requestId", -1) > 0)
+
+        // Deliver the timeout intent through the registered TimeoutReceiver.
+        val timeoutWrapper = shadowApp.registeredReceivers.first {
+            it.intentFilter.hasAction("org.microg.gms.auth.phone.ACTION_SMS_RETRIEVE_TIMEOUT")
+        }
+        timeoutWrapper.broadcastReceiver.onReceive(app, timeoutIntent)
+
+        assertEquals(1, broadcasts.size)
+        assertEquals(SmsCodeRetriever.SMS_CODE_RETRIEVED_ACTION, broadcasts.single().action)
+        assertEquals(CommonStatusCodes.TIMEOUT, broadcasts.single().getParcelableExtra<Status>(SmsCodeRetriever.EXTRA_STATUS)?.statusCode)
+        assertEquals(0, core.activeRequestCount())
+        assertEquals(beforeCount, shadowApp.registeredReceivers.size)
+    }
+
+    @Test
+    fun userConsentRepeatedCallRefreshesAndReportsOngoingForTargetOnly() = runBlocking {
+        var now = 4_000_000L
+        val core = testCore(clock = { now })
+
+        core.startWithConsentPrompt("com.target.app", null)
+        now += 30_000L
+        // Repeated start (e.g. "Resend code") refreshes rather than throwing "App already listening".
+        core.startWithConsentPrompt("com.target.app", null)
+        assertEquals(1, core.activeRequestCount())
+        assertTrue(core.hasOngoingSmsRequest("com.target.app"))
+        assertFalse(core.hasOngoingSmsRequest("com.other.app"))
+    }
+
+    @Test
+    fun browserAndAutofillHandleMissingReceiveSmsAndAutofillRevocation() = runBlocking {
+        val broadcasts = mutableListOf<Intent>()
+        val deniedCore = SmsRetrieverCore(
+            context = RuntimeEnvironment.getApplication(),
+            eligibility = FakeEligibility(),
+            clock = { 6_000_000L },
+            inboxReader = { emptyList() },
+            permissionChecker = { false },
+            broadcastSender = { broadcasts.add(it) },
+            registerPlatformReceivers = false,
+        )
+        assertEquals(SmsRetrieverStatusCodes.API_NOT_AVAILABLE, deniedCore.startSmsCodeBrowser("com.android.chrome").statusCode)
+        assertEquals(SmsRetrieverStatusCodes.API_NOT_AVAILABLE, deniedCore.startSmsCodeAutofill("com.example.autofill").statusCode)
+
+        // Autofill eligibility revoked mid-flight sends API_NOT_AVAILABLE broadcast.
+        val eligibility = FakeEligibility()
+        val liveCore = testCore(eligibility = eligibility, broadcasts = broadcasts)
+        assertEquals(CommonStatusCodes.SUCCESS, liveCore.startSmsCodeAutofill("com.example.autofill").statusCode)
+        eligibility.autofillPackages.clear()
+        liveCore.handleIncomingSmsMessage("22395", "Your code is 998877")
+        assertEquals(1, broadcasts.size)
+        assertEquals(
+            SmsRetrieverStatusCodes.API_NOT_AVAILABLE,
+            broadcasts.single().getParcelableExtra<Status>(SmsCodeRetriever.EXTRA_STATUS)?.statusCode,
+        )
+        assertNull(broadcasts.single().getStringExtra(SmsCodeRetriever.EXTRA_SMS_CODE))
     }
 }

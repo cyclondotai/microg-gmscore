@@ -64,27 +64,12 @@ internal interface SmsCodeEligibility {
 internal class AndroidSmsCodeEligibility(private val context: Context) : SmsCodeEligibility {
     override fun isEligibleBrowser(packageName: String): Boolean {
         if (packageName.isBlank()) return false
-        val pm = context.packageManager
-        val resolved = pm.resolveActivity(
+        val resolved = context.packageManager.resolveActivity(
             Intent(Intent.ACTION_VIEW, Uri.parse("http://")),
             PackageManager.MATCH_DEFAULT_ONLY,
         )?.activityInfo?.packageName
-        if (!resolved.isNullOrEmpty() && resolved != "android") {
-            return resolved == packageName
-        }
-        // When the user has not pinned a default browser yet (Android's resolver "android"),
-        // allow only packages that handle general browsable http:// URIs (no host/path restriction),
-        // rejecting domain-specific deep-link handlers.
-        val probe = Intent(Intent.ACTION_VIEW, Uri.parse("http://"))
-            .addCategory(Intent.CATEGORY_BROWSABLE)
-        return pm.queryIntentActivities(probe, PackageManager.GET_RESOLVED_FILTER).any { info ->
-            info.activityInfo?.packageName == packageName &&
-                info.filter?.let { filter ->
-                    filter.hasCategory(Intent.CATEGORY_BROWSABLE) &&
-                        filter.countDataAuthorities() == 0 &&
-                        filter.countDataPaths() == 0
-                } == true
-        }
+        if (resolved.isNullOrEmpty() || resolved == "android") return false
+        return resolved == packageName
     }
 
     override fun isAutofillPlatformSupported(): Boolean = SDK_INT >= 28
