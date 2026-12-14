@@ -14,7 +14,10 @@ import java.net.HttpCookie
 import java.net.URI
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.security.KeyFactory
 import java.security.MessageDigest
+import java.security.Signature
+import java.security.spec.PKCS8EncodedKeySpec
 import java.util.Base64
 import java.util.Locale
 import java.util.UUID
@@ -31,6 +34,26 @@ internal object JibeProvisioning {
     private const val RCS_PROFILE = "UP_T"
     private const val RCS_VERSION = "5.1B"
     private const val SANITIZE_REGEX = """[:/?#\[\]@=;&$+!*'(),]"""
+    const val DEFAULT_MLS_HOME_KDS = 2L
+    const val DEFAULT_MLS_VERSION = "v1"
+    const val MLS_ACS_PARTICIPANT_KEY_PROOF_LABEL = "ACS_Participant_Key_Proof"
+    private const val MLS_ACS_CONFIG_REFRESH_LABEL = "MLS 1.0 ACS_Participant_Key_On_Config_Refresh"
+
+    /**
+     * P-256 ECDSA participant signing keypair for Google Jibe MLS ACS provisioning
+     * (`etqp`/`dutf`/`etrl`/`diwi`): attaches `participant_public_key`,
+     * `participant_key_signed_nonce` (or `signed_acs_data` on OTP verify), and `home_kds`.
+     */
+    class MlsParticipantKey(
+        val publicKeySpkiDer: ByteArray,
+        val privateKeyPkcs8Der: ByteArray,
+        val homeKds: Long = DEFAULT_MLS_HOME_KDS,
+        val mlsVersion: String = DEFAULT_MLS_VERSION,
+    ) {
+        fun clearPrivate() {
+            privateKeyPkcs8Der.fill(0)
+        }
+    }
 
     private val REDACT_PARM_NAMES = setOf(
         "userpwd", "username", "password", "pwd", "token", "public_user_identity",
@@ -112,7 +135,12 @@ internal object JibeProvisioning {
         else -> if (device.fullImsi) device.imsi else imsiPrefix(device.imsi)
     }
 
-    fun queryUrl(base: URI, device: DeviceParams, includeDroidGuardSupport: Boolean): String {
+    fun queryUrl(
+        base: URI,
+        device: DeviceParams,
+        includeDroidGuardSupport: Boolean,
+        extraParams: List<Pair<String, String>> = emptyList(),
+    ): String {
         val sanitize = Regex(SANITIZE_REGEX)
         val params = buildList {
             if (includeDroidGuardSupport) add("client_authenticity_support" to "goog-droidguard")
@@ -133,11 +161,85 @@ internal object JibeProvisioning {
             add("rcs_version" to device.rcsVersion)
             add("token" to device.provisioningToken)
             add("SMS_port" to device.smsPort)
+            for ((k, v) in extraParams) {
+                if (k.isNotEmpty() && v.isNotEmpty()) add(k to v)
+            }
         }
         val query = params.joinToString("&") { (k, v) ->
             "$k=${URLEncoder.encode(v, "UTF-8").replace("+", "%20")}"
         }
         return "$base?$query"
+    }
+
+    /** Encodes RFC 9420 §5.1.2 `SignContent` (`opaque label<V>; opaque content<V>;`) with `"MLS 1.0 "` prefix. */
+    internal fun encodeMlsSignWithLabelContent(label: String, content: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        writeMlsOpaque(out, ("MLS 1.0 $label").toByteArray(StandardCharsets.UTF_8))
+        writeMlsOpaque(out, content)
+        return out.toByteArray()
+    }
+
+    /** Signs [content] under RFC 9420 `SignWithLabel` using a P-256 PKCS#8 ECDSA private key (`diwi.b`). */
+    fun signMlsWithLabel(privateKeyPkcs8Der: ByteArray, label: String, content: ByteArray): ByteArray {
+        val privKey = KeyFactory.getInstance("EC").generatePrivate(PKCS8EncodedKeySpec(privateKeyPkcs8Der))
+        val sig = Signature.getInstance("SHA256withECDSA")
+        sig.initSign(privKey)
+        sig.update(encodeMlsSignWithLabelContent(label, content))
+        return sig.sign()
+    }
+
+    /** Computes `participant_key_hash` (`diwi.a` / `etqq`) for MLS ACS config refresh queries. */
+    fun mlsParticipantKeyHash(publicKeySpkiDer: ByteArray): String {
+        val out = ByteArrayOutputStream()
+        writeMlsOpaque(out, MLS_ACS_CONFIG_REFRESH_LABEL.toByteArray(StandardCharsets.UTF_8))
+        writeMlsOpaque(out, publicKeySpkiDer)
+        val digest = MessageDigest.getInstance("SHA-256").digest(out.toByteArray())
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
+    }
+
+    /**
+     * Builds Jibe ACS MLS identity proof query parameters (`dutf` for TS.43 Step 2, `etrl` for OTP verify).
+     * Never returns private key material; all values are Base64URL without padding (`gfkh.f.f()`).
+     */
+    fun buildMlsProofParams(
+        key: MlsParticipantKey,
+        challengeData: String,
+        signatureParamName: String = "participant_key_signed_nonce",
+    ): List<Pair<String, String>> {
+        if (key.publicKeySpkiDer.isEmpty() || key.privateKeyPkcs8Der.isEmpty() || challengeData.isEmpty()) {
+            return emptyList()
+        }
+        val b64Url = Base64.getUrlEncoder().withoutPadding()
+        val pubB64 = b64Url.encodeToString(key.publicKeySpkiDer)
+        val sig = signMlsWithLabel(
+            key.privateKeyPkcs8Der,
+            MLS_ACS_PARTICIPANT_KEY_PROOF_LABEL,
+            challengeData.toByteArray(StandardCharsets.UTF_8),
+        )
+        return listOf(
+            "participant_public_key" to pubB64,
+            signatureParamName to b64Url.encodeToString(sig),
+            "home_kds" to key.homeKds.toString(),
+        )
+    }
+
+    private fun writeMlsOpaque(out: ByteArrayOutputStream, data: ByteArray) {
+        val len = data.size
+        when {
+            len < 64 -> out.write(len)
+            len < 16384 -> {
+                out.write((len ushr 8) or 0x40)
+                out.write(len and 0xFF)
+            }
+            len < 1073741824 -> {
+                out.write((len ushr 24) or 0x80)
+                out.write((len ushr 16) and 0xFF)
+                out.write((len ushr 8) and 0xFF)
+                out.write(len and 0xFF)
+            }
+            else -> throw IllegalArgumentException("MLS opaque vector too large: $len")
+        }
+        out.write(data)
     }
 
     fun parseChallenge(xml: String, setCookies: List<String>): Challenge? {
@@ -255,6 +357,7 @@ internal object JibeProvisioning {
         boundary: String = "===" + UUID.randomUUID().toString(),
         includeIidOnStep1: Boolean = false,
         includeIidOnStep2: Boolean = false,
+        mlsParticipantKey: MlsParticipantKey? = null,
     ): Result {
         val baseHeaders = buildList {
             add("User-Agent" to userAgent(device))
@@ -270,7 +373,13 @@ internal object JibeProvisioning {
             addAll(baseHeaders)
             if (includeIidOnStep1 && iidToken.isNotEmpty()) add("gmscore_instance_id_token" to iidToken)
         }
-        val step1Url = queryUrl(acsBase, device, includeDroidGuardSupport = true)
+        val step1Extra = if (mlsParticipantKey != null && device.currentVersion > 0 && device.provisioningToken.isNotEmpty()) {
+            listOf(
+                "participant_key_hash" to mlsParticipantKeyHash(mlsParticipantKey.publicKeySpkiDer),
+                "mls_version" to mlsParticipantKey.mlsVersion,
+            )
+        } else emptyList()
+        val step1Url = queryUrl(acsBase, device, includeDroidGuardSupport = true, extraParams = step1Extra)
         val step1 = transport.execute(Ts43HttpRequest("GET", step1Url, step1Headers, null, 30))
         if (step1.code != 200) {
             return Result(step1.code, -1, false, "step1_http=${step1.code}")
@@ -303,10 +412,14 @@ internal object JibeProvisioning {
             if (challenge.cookieHeader.isNotEmpty()) add("Cookie" to challenge.cookieHeader)
             add("Content-Type" to "multipart/form-data; boundary=\"$boundary\"")
         }
-        val step2Url = queryUrl(acsBase, device, includeDroidGuardSupport = false)
+        val step2Extra = if (mlsParticipantKey != null) {
+            runCatching { buildMlsProofParams(mlsParticipantKey, challenge.nonce, "participant_key_signed_nonce") }
+                .getOrDefault(emptyList())
+        } else emptyList()
+        val step2Url = queryUrl(acsBase, device, includeDroidGuardSupport = false, extraParams = step2Extra)
         val step2 = transport.execute(Ts43HttpRequest("POST", step2Url, step2Headers, body, 30))
         val summary = if (step2.code == 200) summarizeXml(step2.body) else "step2_http=${step2.code}"
-        val diag = "acs=${acsBase.host} op=${device.simOperator} gid1=${device.gid1} imsiMode=${device.imsiMode.ifEmpty { if (device.fullImsi) "full" else "prefix" }} imsiLen=${imsiParam(device).length} hasImei=${device.imei.isNotEmpty()} hasInstId=${device.instanceIdToken.isNotEmpty()} hasIid=${iidToken.isNotEmpty()} iidS1=$includeIidOnStep1 iidS2=$includeIidOnStep2 profile=${device.rcsProfile}/${device.rcsVersion} port=${device.smsPort} cookieLen=${challenge.jibeCookieValue.length} tempTokLen=${tempToken.length} dgLen=${dgResult.length} dgPkg=${device.dgPackage}"
+        val diag = "acs=${acsBase.host} op=${device.simOperator} gid1=${device.gid1} imsiMode=${device.imsiMode.ifEmpty { if (device.fullImsi) "full" else "prefix" }} imsiLen=${imsiParam(device).length} hasImei=${device.imei.isNotEmpty()} hasInstId=${device.instanceIdToken.isNotEmpty()} hasIid=${iidToken.isNotEmpty()} iidS1=$includeIidOnStep1 iidS2=$includeIidOnStep2 profile=${device.rcsProfile}/${device.rcsVersion} port=${device.smsPort} cookieLen=${challenge.jibeCookieValue.length} tempTokLen=${tempToken.length} dgLen=${dgResult.length} dgPkg=${device.dgPackage} mlsKey=${step2Extra.isNotEmpty()}"
         return Result(step1.code, step2.code, true, summary, if (step2.code == 200) step2.body else "", diag)
     }
 

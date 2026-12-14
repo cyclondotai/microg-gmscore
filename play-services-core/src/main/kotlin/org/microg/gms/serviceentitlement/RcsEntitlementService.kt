@@ -375,27 +375,33 @@ class RcsEntitlementService : Service() {
         val gmsVersion = ownVersionName()
         val frameDg = opts.getBoolean("frame_dg", true)
         val dgB64 = opts.getString("dg_b64").orEmpty()
+        val mlsKey = extractMlsParticipantKey(opts)
 
         val result = try {
-            JibeProvisioning.provision(
-                acsBase = acsBase,
-                device = device,
-                iidToken = iidToken,
-                transport = transport,
-                acquireTempToken = {
-                    RcsEntitlement.acquire(
-                        sim, ts43Server, transport,
-                        Build.MANUFACTURER, Build.MODEL, Build.VERSION.RELEASE,
-                        userAgentAppVersion = gmsVersion,
-                        iccid = iccid,
-                    ) ?: throw IOException("Empty TS.43 temporary token")
-                },
-                runDroidGuard = { bindingMap ->
-                    runDroidGuardRcsProvisioning(dgPkg, bindingMap, frameDg, dgB64)
-                },
-                includeIidOnStep1 = includeIidS1,
-                includeIidOnStep2 = includeIidS2,
-            )
+            try {
+                JibeProvisioning.provision(
+                    acsBase = acsBase,
+                    device = device,
+                    iidToken = iidToken,
+                    transport = transport,
+                    acquireTempToken = {
+                        RcsEntitlement.acquire(
+                            sim, ts43Server, transport,
+                            Build.MANUFACTURER, Build.MODEL, Build.VERSION.RELEASE,
+                            userAgentAppVersion = gmsVersion,
+                            iccid = iccid,
+                        ) ?: throw IOException("Empty TS.43 temporary token")
+                    },
+                    runDroidGuard = { bindingMap ->
+                        runDroidGuardRcsProvisioning(dgPkg, bindingMap, frameDg, dgB64)
+                    },
+                    includeIidOnStep1 = includeIidS1,
+                    includeIidOnStep2 = includeIidS2,
+                    mlsParticipantKey = mlsKey,
+                )
+            } finally {
+                mlsKey?.clearPrivate()
+            }
         } catch (e: Exception) {
             if (allowOtpFallback) {
                 Log.w(TAG, "sub=$sub TS.43 Jibe provisioning failed (${e.javaClass.simpleName}: ${e.message}); falling back to OTP")
@@ -655,12 +661,24 @@ class RcsEntitlementService : Service() {
             { binding -> runDroidGuardRcsProvisioning(session.dgPkg, binding, session.frameDg, session.dgB64) }
         } else null
 
+        val mlsKey = extractMlsParticipantKey(opts)
+        val kdsParams = try {
+            val jibeCookie = session.cookies.jibeAcsCookie()
+            if (mlsKey != null && jibeCookie.isNotEmpty()) {
+                runCatching { JibeProvisioning.buildMlsProofParams(mlsKey, jibeCookie, "signed_acs_data").toMap() }
+                    .getOrDefault(emptyMap())
+            } else emptyMap()
+        } finally {
+            mlsKey?.clearPrivate()
+        }
+
         val outcome = JibeOtpFallback.submitOtp(
             config = session.config,
             otp = otp,
             cookies = session.cookies,
             transport = transport,
             runDroidGuard = dgCallback,
+            kdsParams = kdsParams,
         )
         if (!current()) {
             return reply.result(INVALID_SUBSCRIPTION_ID, what = PROVISION_JIBE_OTP_VERIFY, summary = "subscription changed during OTP verify")
@@ -697,6 +715,14 @@ class RcsEntitlementService : Service() {
                 reply.result(status = SERVICE_NOT_AVAILABLE, http = outcome.httpCode, what = PROVISION_JIBE_OTP_VERIFY, summary = outcome.reason)
             }
         }
+    }
+
+    private fun extractMlsParticipantKey(opts: android.os.Bundle): JibeProvisioning.MlsParticipantKey? {
+        val pub = opts.getByteArray("mls_participant_pub_spki")?.takeIf { it.isNotEmpty() } ?: return null
+        val priv = opts.getByteArray("mls_participant_priv_pkcs8")?.takeIf { it.isNotEmpty() } ?: return null
+        val homeKds = opts.getLong("mls_home_kds", JibeProvisioning.DEFAULT_MLS_HOME_KDS)
+        val version = opts.getString("mls_version")?.takeIf { it.isNotBlank() } ?: JibeProvisioning.DEFAULT_MLS_VERSION
+        return JibeProvisioning.MlsParticipantKey(pub.copyOf(), priv.copyOf(), homeKds, version)
     }
 
     private fun droidGuardSnapshot(uid: Int, opts: android.os.Bundle, reply: Messenger) {

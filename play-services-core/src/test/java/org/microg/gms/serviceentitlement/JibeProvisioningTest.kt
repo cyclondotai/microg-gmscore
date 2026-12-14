@@ -11,6 +11,10 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.URI
+import java.nio.charset.StandardCharsets
+import java.security.KeyPairGenerator
+import java.security.Signature
+import java.security.spec.ECGenParameterSpec
 import java.util.Base64
 
 class JibeProvisioningTest {
@@ -109,5 +113,52 @@ class JibeProvisioningTest {
         assertTrue(res.summary.contains("AuthType=Digest"))
         assertFalse(res.summary.contains("super-secret-pwd"))
         assertFalse(res.summary.contains("15551234567"))
+    }
+
+    @Test fun twoStepProvisioningAttachesMlsParticipantKeyProofOnStep2() {
+        val gen = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }
+        val kp = gen.generateKeyPair()
+        val mlsKey = JibeProvisioning.MlsParticipantKey(kp.public.encoded, kp.private.encoded)
+        val challengeXml = """<client-authenticity-request xmlns="urn:gsma:params:xml:ns:cfg:clientauth:req">
+            <method id="1" name="goog-droidguard"><param name="challenge">c-mls</param></method>
+            <nonce>nonce-mls-123</nonce>
+            </client-authenticity-request>"""
+        val configXml = """<wap-provisioningdoc version="1.1">
+            <characteristic type="VERS"><parm name="version" value="1"/><parm name="validity" value="86400"/></characteristic>
+            </wap-provisioningdoc>"""
+        val transport = FakeTransport(
+            Ts43HttpResponse(200, "text/xml", challengeXml, listOf("JIBE_ACS_COOKIE=ck-mls; Secure")),
+            Ts43HttpResponse(200, "text/xml", configXml),
+        )
+        val res = JibeProvisioning.provision(
+            acsBase = URI("https://rcs-acs-tmo-us.jibe.google.com/"),
+            device = JibeProvisioning.DeviceParams("310240", "310240123456789", "6D38", "Google", "Pixel 8a", "16"),
+            iidToken = "iid-mls",
+            transport = transport,
+            acquireTempToken = { "ts43-temp-mls" },
+            runDroidGuard = { "dg-mls" },
+            mlsParticipantKey = mlsKey,
+        )
+        assertEquals(200, res.step2Http)
+        assertTrue(res.diag.contains("mlsKey=true"))
+        val req2Url = transport.requests[1].url
+        val query = URI(req2Url).rawQuery.split("&").associate {
+            val idx = it.indexOf('=')
+            it.substring(0, idx) to it.substring(idx + 1)
+        }
+        assertEquals("2", query["home_kds"])
+        val b64Url = Base64.getUrlDecoder()
+        assertEquals(kp.public.encoded.toList(), b64Url.decode(query["participant_public_key"]!!).toList())
+        val sigBytes = b64Url.decode(query["participant_key_signed_nonce"]!!)
+        val verify = Signature.getInstance("SHA256withECDSA")
+        verify.initVerify(kp.public)
+        verify.update(
+            JibeProvisioning.encodeMlsSignWithLabelContent(
+                JibeProvisioning.MLS_ACS_PARTICIPANT_KEY_PROOF_LABEL,
+                "nonce-mls-123".toByteArray(StandardCharsets.UTF_8),
+            ),
+        )
+        assertTrue("RFC 9420 SignWithLabel ECDSA signature over nonce must verify", verify.verify(sigBytes))
+        assertTrue(JibeProvisioning.mlsParticipantKeyHash(kp.public.encoded).length == 43)
     }
 }
