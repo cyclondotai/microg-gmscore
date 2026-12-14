@@ -18,5 +18,5 @@ data class SmsRetrieverRequest(
 )
 
 enum class SmsRetrieverRequestType {
-    RETRIEVER, USER_CONSENT
+    RETRIEVER, USER_CONSENT, SMS_CODE_BROWSER, SMS_CODE_AUTOFILL
 }
