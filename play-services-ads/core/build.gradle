@@ -11,6 +11,8 @@ dependencies {
     implementation project(':play-services-base-core')
 
     implementation "org.jetbrains.kotlin:kotlin-stdlib-jdk7:$kotlinVersion"
+    testImplementation "junit:junit:4.13.2"
+    testImplementation "org.robolectric:robolectric:4.16.1"
 }
 
 android {
@@ -36,5 +38,30 @@ android {
 
     kotlinOptions {
         jvmTarget = 1.8
+    }
+}
+
+// Keep the original publisher SDK off both the APK and microG's own classpath.
+// The host test loads it separately, as RemoteCreator does in an app process.
+configurations {
+    palClient { transitive = false }
+}
+dependencies {
+    palClient 'com.google.android.gms:play-services-pal:20.0.1'
+    palClient 'com.google.android.gms:play-services-basement:18.4.0'
+    palClient 'com.google.android.gms:play-services-tasks:18.2.0'
+    palClient 'com.google.android.gms:play-services-ads-identifier:18.0.1'
+}
+
+def palJars = configurations.palClient.incoming.artifactView {
+    attributes { attribute(Attribute.of('artifactType', String), 'android-classes-jar') }
+}.files
+def signatureFile = rootProject.file('fake-signature/src/main/res/values/signature.xml')
+tasks.withType(Test).configureEach {
+    inputs.files(palJars)
+    inputs.file(signatureFile)
+    doFirst {
+        systemProperty 'pal.jars', palJars.asPath
+        systemProperty 'pal.signatureFile', signatureFile.absolutePath
     }
 }
