@@ -33,7 +33,10 @@ import java.util.concurrent.TimeUnit
 
 /** A single-use, offline publisher process. Never install the fixture as Play services. */
 class NonceProbe : Instrumentation() {
+    private var moduleOnly = false
+
     override fun onCreate(arguments: Bundle?) {
+        moduleOnly = arguments?.getString("adsModule") == "true"
         super.onCreate(arguments)
         start()
     }
@@ -80,7 +83,16 @@ class NonceProbe : Instrumentation() {
             }
         }
         // Sibling loaders keep each implementation's Binder and ObjectWrapper classes separate.
-        val services = PathClassLoader(file.path, app.classLoader.parent)
+        val services = object : PathClassLoader(file.path, app.classLoader.parent) {
+            // A standalone stock split has the Chimera class, while its forwarding
+            // creator lives in the base GMS package. Only redirect in reference runs.
+            override fun loadClass(name: String): Class<*> {
+                if (moduleOnly && name == "com.google.android.gms.ads.adshield.AdShieldCreatorImpl") {
+                    return super.loadClass("com.google.android.gms.ads.adshield.ChimeraAdShieldCreatorImpl")
+                }
+                return super.loadClass(name)
+            }
+        }
         return object : ContextWrapper(app) {
             override fun getClassLoader() = services
             override fun getPackageName() = "com.google.android.gms"

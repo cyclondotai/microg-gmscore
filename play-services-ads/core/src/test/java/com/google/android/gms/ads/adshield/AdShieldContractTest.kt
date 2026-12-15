@@ -5,6 +5,7 @@
 package com.google.android.gms.ads.adshield
 
 import android.net.Uri
+import android.os.BadParcelableException
 import android.os.Binder
 import android.os.IBinder
 import android.os.Parcel
@@ -74,6 +75,76 @@ class AdShieldContractTest {
         }
     }
 
+    @Test fun nullVersionIsAcceptedAndMalformedSettersDoNotChangeState() {
+        val creator = AdShieldCreatorImpl()
+        val client = creator.call(2, {
+            writeString(null)
+            writeStrongBinder(ForeignWrapper(context))
+        }) { readStrongBinder()!! }
+        assertThrows(BadParcelableException::class.java) {
+            client.call(5, { writeString(".invalid"); writeInt(99) }) {}
+        }
+        assertTrue(client.matches(4, "https://ads.doubleclick.net/"))
+        assertEquals("ms", client.call(1, { writeInt(99) }) { readString() })
+    }
+
+    @Test fun onlyTransactionsWithArgumentsRejectTrailingBytes() {
+        val creator = AdShieldCreatorImpl()
+        val wrapped = ForeignWrapper(context)
+        for (code in 1..3) {
+            assertThrows("creator $code", BadParcelableException::class.java) {
+                creator.call(code, {
+                    if (code == 3) {
+                        writeStrongBinder(wrapped)
+                        writeStrongBinder(ForeignWrapper(Executor { it.run() }))
+                        writeByteArray(byteArrayOf())
+                    } else {
+                        writeString("version")
+                        writeStrongBinder(wrapped)
+                    }
+                    writeInt(99)
+                }) {}
+            }
+        }
+        val client = create("AdShieldCreatorImpl", 2)
+        for (code in (2..15) + 17) {
+            assertThrows("client $code", BadParcelableException::class.java) {
+                client.call(code, {
+                    when (code) {
+                        2 -> { writeString("host"); writeString("/path") }
+                        5 -> writeString(".example.org")
+                        6, 10 -> repeat(2) { writeStrongBinder(wrapped) }
+                        8 -> { writeStrongBinder(wrapped); writeString("key") }
+                        11 -> { writeString("id"); writeInt(0) }
+                        12 -> { writeStrongBinder(wrapped); writeByteArray(byteArrayOf(1)) }
+                        14 -> repeat(3) { writeStrongBinder(wrapped) }
+                        17 -> repeat(4) { writeStrongBinder(wrapped) }
+                        else -> writeStrongBinder(wrapped)
+                    }
+                    writeInt(99)
+                }) {}
+            }
+        }
+        for (code in 18..20) {
+            assertEquals(if (code == 20) -1 else 0, client.call(code, { writeInt(99) }) { readInt() })
+        }
+    }
+
+    @Test fun reservedAndUnknownTransactionsAreUnhandled() {
+        val client = create("AdShieldCreatorImpl", 2)
+        for (code in listOf(16, 21, 99)) {
+            val data = Parcel.obtain()
+            val reply = Parcel.obtain()
+            try {
+                data.writeInterfaceToken(client.interfaceDescriptor!!)
+                assertFalse(client.transact(code, data, reply, 0))
+            } finally {
+                data.recycle()
+                reply.recycle()
+            }
+        }
+    }
+
     @Test fun clientConfigurationIsIndependent() {
         val first = create("AdShieldCreatorImpl", 2)
         val second = create("AdShieldCreatorImpl", 2)
@@ -83,6 +154,26 @@ class AdShieldContractTest {
         assertFalse(second.matches(3, "https://example.org/ads"))
         assertTrue(first.matches(4, "https://ads.example.org/"))
         assertFalse(second.matches(4, "https://ads.example.org/"))
+    }
+
+    @Test fun nullEndpointDisablesMatchingAndMalformedUrisDoNotMatch() {
+        val client = create("AdShieldCreatorImpl", 1)
+        val url = "https://googleads.g.doubleclick.net/pagead/ads"
+        assertTrue(client.matches(3, url))
+        client.call(2, { writeString(null); writeString("/pagead/ads") }) {}
+        assertFalse(client.matches(3, url))
+        for (code in listOf(3, 4)) {
+            assertFalse(client.call(code, { writeStrongBinder(ForeignWrapper(null)) }) { readInt() != 0 })
+            assertFalse(client.call(code, { writeStrongBinder(ForeignWrapper("not a URI")) }) { readInt() != 0 })
+        }
+    }
+
+    @Test fun emptyDomainEntriesFollowJavaSplit() {
+        val client = create("AdShieldCreatorImpl", 1)
+        for ((domains, expected) in listOf("" to true, ",x" to true, "a,,b" to true, "a," to false, "," to false)) {
+            client.call(5, { writeString(domains) }) {}
+            assertEquals(domains, expected, client.matches(4, "https://foo.org/"))
+        }
     }
 
     @Test fun legacySignalCallsUseTheUnavailableState() {
@@ -130,11 +221,13 @@ class AdShieldContractTest {
             assertNotNull(rewrite("https://ad.doubleclick.net/ad;adurl=example.com"))
             assertNull(rewrite("https://example.org/aclk?ms=already-set"))
             assertNull(rewrite("https://ad.doubleclick.net/ad;dc_ms=already-set;adurl=example.com"))
+            assertNull(rewrite("https://ad.doubleclick.net/a?ms=prev"))
+            assertNotNull(rewrite("https://ad.doubleclick.net/a?dc_ms=prev"))
             assertNull(rewrite("mailto:test@example.org"))
         }
     }
 
-    @Test fun unifiedClientsKeepTheirOwnSignalEngine() {
+    @Test fun unidentifiedUnifiedClientsKeepTheirOwnSignalEngine() {
         val creator = AdShieldCreatorImpl()
         assertNull(creator.call(3, {
             writeStrongBinder(ForeignWrapper(context))
