@@ -17,7 +17,11 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import java.io.File
+import java.lang.reflect.InvocationTargetException
 import java.util.concurrent.Executor
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE, sdk = [35])
@@ -61,6 +65,56 @@ class AdShieldContractTest {
     private fun IBinder.matches(code: Int, uri: String) = call(code, {
         writeStrongBinder(ObjectWrapper.wrap(Uri.parse(uri)))
     }) { readInt() != 0 }
+
+    @Test fun unknownCollectorIsNeverPublishedAndFallsBackWithoutDisk() {
+        for (size in listOf(17, 10934)) {
+            var attempts = 0
+            lateinit var original: File
+            val retained = CollectorContext.initialize(context) { scoped ->
+                attempts++
+                if (attempts == 1) {
+                    original = File(scoped.cacheDir, "1658186039475.jar")
+                    original.writeBytes(ByteArray(size))
+                    val failure = assertThrows(SecurityException::class.java) { scoped.classLoader }
+                    assertTrue(original.canWrite())
+                    assertFalse(File(original.parent, "verified.jar").exists())
+                    // The real SDK constructor is invoked through reflection.
+                    throw InvocationTargetException(failure)
+                }
+                assertNull(scoped.cacheDir)
+                assertNull(scoped.getDir("dex", 0))
+                scoped
+            }
+            assertEquals(2, attempts)
+            assertFalse(original.parentFile!!.exists())
+            assertSame(context, retained.applicationContext)
+            assertEquals(context.cacheDir, retained.cacheDir)
+        }
+    }
+
+    @Test fun collectorCacheIsPrivateToItsConstructorAndCleanedOnFailure() {
+        val worker = Executors.newSingleThreadExecutor()
+        lateinit var scratch: File
+        var attempts = 0
+        try {
+            assertThrows(InvocationTargetException::class.java) {
+                CollectorContext.initialize(context) { scoped ->
+                    attempts++
+                    scratch = scoped.cacheDir
+                    assertEquals(context.cacheDir, scratch.parentFile)
+                    assertEquals(scratch, scoped.cacheDir)
+                    assertSame(scoped, scoped.applicationContext)
+                    assertEquals(context.cacheDir, worker.submit<File> { scoped.cacheDir }.get(5, TimeUnit.SECONDS))
+                    File(scratch, "temporary.tmp").writeText("fixture")
+                    throw InvocationTargetException(IllegalStateException("unrelated SDK error"))
+                }
+            }
+            assertEquals(1, attempts)
+            assertFalse(scratch.exists())
+        } finally {
+            worker.shutdownNow()
+        }
+    }
 
     @Test fun bothCreatorNamesSupportLegacyClients() {
         for (name in listOf("AdShieldCreatorImpl", "ChimeraAdShieldCreatorImpl")) {

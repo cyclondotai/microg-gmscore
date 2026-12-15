@@ -48,14 +48,23 @@ class PalDexShadow {
         dexPath: String?, librarySearchPath: String?, parent: ClassLoader?,
         sharedLibraryLoaders: Array<ClassLoader>?, sharedLibraryLoadersAfter: Array<ClassLoader>?, isTrusted: Boolean
     ) {
-        attempted = true
         val jar = File(checkNotNull(dexPath))
-        if (jar.isFile && jar.canWrite()) throw SecurityException("Writable dex file: ${jar.name}")
+        loads += jar
+        if (jar.canWrite()) {
+            writable = true
+            throw SecurityException("Writable dex file: ${jar.name}")
+        }
+        check(jar.isFile && jar.length() > 0L)
+        if (jar.name == "1658186039475.jar") check(jar.length() == 10934L)
     }
 
     companion object {
-        @Volatile var attempted = false
-        @JvmStatic @Resetter fun reset() { attempted = false }
+        val loads = mutableListOf<File>()
+        @Volatile var writable = false
+        @JvmStatic @Resetter fun reset() {
+            loads.clear()
+            writable = false
+        }
     }
 }
 
@@ -88,7 +97,7 @@ class PalClientTest {
         }
     }
 
-    private enum class Packaging { COMPLETE, UNKNOWN, MISSING_METADATA, STRIPPED }
+    private enum class Packaging { COMPLETE, UNKNOWN, MISSING_METADATA, STRIPPED, NO_CACHE }
 
     private fun exercise(present: Boolean, packaging: Packaging = Packaging.COMPLETE, sdk: String = "20.0.1") {
         PalDexShadow.reset()
@@ -131,6 +140,7 @@ class PalClientTest {
         val context = object : ContextWrapper(app) {
             override fun getClassLoader() = publisher
             override fun getApplicationContext() = this
+            override fun getCacheDir(): File? = if (packaging == Packaging.NO_CACHE) null else super.getCacheDir()
             override fun createPackageContext(name: String, flags: Int) =
                 if (name == GMS) remote else super.createPackageContext(name, flags)
         }
@@ -149,7 +159,7 @@ class PalClientTest {
                     val error = assertThrows(InvocationTargetException::class.java) { create() }
                     assertTrue(error.cause is SecurityException)
                     assertEquals("Writable dex file: 1658186039475.jar", error.cause?.message)
-                    assertTrue(PalDexShadow.attempted)
+                    assertTrue(PalDexShadow.writable)
                     return@submit
                 }
 
@@ -160,10 +170,17 @@ class PalClientTest {
                 assertTrue(binder is AdShieldClient)
                 val service = IAdShieldClient.Stub.asInterface(binder)
                 val signal = type.getMethod("zzb", Context::class.java, ByteArray::class.java).invoke(client, context, null)
-                val compatible = packaging == Packaging.COMPLETE
+                val compatible = packaging == Packaging.COMPLETE || packaging == Packaging.NO_CACHE
                 assertEquals(compatible, service.isReady)
                 assertEquals(compatible || packaging == Packaging.STRIPPED, requestedCollector)
-                assertFalse(PalDexShadow.attempted)
+                assertFalse(PalDexShadow.writable)
+                val expectedLoads = if (packaging == Packaging.COMPLETE) 1 else 0
+                assertEquals(expectedLoads, PalDexShadow.loads.size)
+                PalDexShadow.loads.forEach {
+                    assertEquals("1658186039475.jar", it.name)
+                    assertEquals(context.cacheDir, it.parentFile!!.parentFile)
+                    assertFalse(it.parentFile!!.exists())
+                }
                 if (!compatible) {
                     assertEquals("", signal)
                     return@submit
@@ -175,7 +192,8 @@ class PalClientTest {
                 val legacy = IAdShieldClient.Stub.asInterface(withId)
                 assertTrue(legacy.isReady)
                 assertFalse(legacy.setAdvertisingId("test", false))
-                assertFalse(PalDexShadow.attempted)
+                assertEquals(expectedLoads, PalDexShadow.loads.size)
+                assertFalse(PalDexShadow.writable)
             }.get(30, TimeUnit.SECONDS)
         } finally {
             worker.shutdownNow()
@@ -303,5 +321,6 @@ class PalClientTest {
     @Test fun unknownPublisherVersionKeepsNoSignalClient() = exercise(true, Packaging.UNKNOWN)
     @Test fun missingMetadataKeepsNoSignalClient() = exercise(true, Packaging.MISSING_METADATA)
     @Test fun strippedCollectorKeepsNoSignalClient() = exercise(true, Packaging.STRIPPED)
-    @Test fun publisherGeneratesSignalsWithoutLoadingDex() = exercise(true)
+    @Test fun missingCacheKeepsTheDisklessPublisherClient() = exercise(true, Packaging.NO_CACHE)
+    @Test fun publisherLoadsReadOnlyCollector() = exercise(true)
 }

@@ -73,18 +73,41 @@ the first matching `adurl` parameter and preserve the redirect's encoded
 bytes. Module 253405702 can match an apparent parameter inside a fragment.
 Module 263500508 keeps fragments separate.
 
+## Legacy collector initialization
+
+PAL 20.0.1 writes `1658186039475.jar` into its cache and closes the file.
+It then calls `Context.getClassLoader()` for the parent loader immediately
+before constructing its DexClassLoader. On Android 14 and later the writable
+file can cause a SecurityException. The newer SDKs set read-only permissions
+on their own output file before writing its contents.
+
+For the 20.0.1 constructor, microG supplies a temporary subdirectory of the
+app's private cache. At the parent loader call it checks the length and
+SHA-256 of the publisher's collector, opens a new file, marks it read-only
+before writing the verified bytes and renames it over the temporary JAR.
+The SDK loads its own collector. The directory is removed in a finally
+block. Other threads and later uses of the retained context see the normal
+publisher cache and application context. No code is downloaded or packaged
+with microG. See [Android's dynamic code loading guidance](https://developer.android.com/about/versions/14/behavior-changes-14#safer-dynamic-code-loading).
+
+The expected digest in `CollectorContext` comes from the collector produced
+by the published `com.google.android.gms:play-services-pal:20.0.1` AAR
+(SHA-256 `09f8e0e65f93bf99bfffec92e55dc207afa2309eae7f23ed9ee52136232fb48a`).
+The host test checks the file at the DexClassLoader boundary. When evaluating
+a new SDK, check its normal initialization first. Use its native read-only
+path if available. Do not extend this adapter to an unknown file.
+
 ## Limits
 
-PAL 20.0.1 retains the supplied context for its collector. This disables
-the disk-based collector even on older Android versions. Its optional view
-tracker also cannot register application lifecycle callbacks through this
-wrapper. That feature defaults to off and the PAL 20.0.1 proxy never calls
-transaction 15. Android still enforces its normal rules on dynamic code. The SDK can
-produce a different signal length or content than stock. Without a compatible
-collector microG returns empty signal strings, leaves valid URLs unchanged
-and reports unavailable readiness. The offline nonce test verifies inclusion
-of a signal. Only publisher-side validation can establish server acceptance.
-A signed-in Pandora cold start on the signed phone image is a separate test.
+A missing cache leaves PAL in its reduced collection mode. If verification
+or file preparation fails, microG retries the constructor with no collector
+directory. PAL initializes once per publisher process, so use a fresh process
+for each comparison. The signal engine and encoding still depend on the
+publisher's implementation. Without a compatible collector microG returns
+empty signal strings, leaves valid URLs unchanged and reports unavailable
+readiness. The offline nonce test verifies inclusion of a signal. Similar
+lengths do not establish identical contents or ad-server acceptance. A
+signed-in Pandora cold start on the signed phone image is a separate test.
 
 ## Error and fallback behavior
 

@@ -5,10 +5,8 @@
 package com.google.android.gms.ads.adshield
 
 import android.content.Context
-import android.content.ContextWrapper
 import android.os.IBinder
 import com.google.android.gms.ads.adshield.internal.IAdShieldClient
-import java.io.File
 import java.io.IOException
 import java.lang.reflect.InvocationTargetException
 import java.util.Properties
@@ -68,7 +66,9 @@ internal fun publisherPal(context: Context, version: String?, useAdvertisingId: 
         if (sdk != "20.0.1") return@publisherClient null
         val type = loader.loadClass(PAL + "zzfn").asSubclass(IBinder::class.java)
         val constructor = type.getConstructor(String::class.java, Context::class.java, Boolean::class.javaPrimitiveType)
-        constructor.newInstance(version, PalContext(context.applicationContext ?: context), useAdvertisingId)
+        CollectorContext.initialize(context.applicationContext ?: context) { scoped ->
+            constructor.newInstance(version, scoped, useAdvertisingId)
+        }
     }
 
 private inline fun publisherClient(context: Context, create: (ClassLoader, String) -> IBinder?): IAdShieldClient? {
@@ -92,17 +92,4 @@ private inline fun publisherClient(context: Context, create: (ClassLoader, Strin
         // Incompatible client. Let the creator select its fallback.
     }
     return null
-}
-
-/**
- * PAL 20.0.1 can still collect signals when disk caches are unavailable. Its
- * optional dex collector otherwise extracts a writable JAR, which Android 14+
- * rejects. PAL retains this wrapper as its collector context, so its optional
- * view tracker cannot register Application lifecycle callbacks through it.
- * The publisher's own application context and cache are unchanged.
- */
-private class PalContext(app: Context) : ContextWrapper(app) {
-    override fun getApplicationContext(): Context = this
-    override fun getCacheDir(): File? = null
-    override fun getDir(name: String, mode: Int): File? = if (name == "dex") null else super.getDir(name, mode)
 }
