@@ -4,20 +4,25 @@
  */
 package com.google.android.gms.ads.adshield
 
+import android.app.Activity
 import android.net.Uri
 import android.os.BadParcelableException
 import android.os.Binder
 import android.os.IBinder
 import android.os.Parcel
 import android.view.MotionEvent
+import android.view.View
+import com.google.android.gms.ads.adshield.internal.IAdShieldClient
 import com.google.android.gms.dynamic.ObjectWrapper
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import java.io.File
+import java.io.IOException
 import java.lang.reflect.InvocationTargetException
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
@@ -66,29 +71,67 @@ class AdShieldContractTest {
         writeStrongBinder(ObjectWrapper.wrap(Uri.parse(uri)))
     }) { readInt() != 0 }
 
-    @Test fun unknownCollectorIsNeverPublishedAndFallsBackWithoutDisk() {
+    @Test fun unknownCollectorIsNeverPublishedAndDoesNotRestartTheSdk() {
         for (size in listOf(17, 10934)) {
-            var attempts = 0
             lateinit var original: File
             val retained = CollectorContext.initialize(context) { scoped ->
-                attempts++
-                if (attempts == 1) {
-                    original = File(scoped.cacheDir, "1658186039475.jar")
-                    original.writeBytes(ByteArray(size))
-                    val failure = assertThrows(SecurityException::class.java) { scoped.classLoader }
-                    assertTrue(original.canWrite())
-                    assertFalse(File(original.parent, "verified.jar").exists())
-                    // The real SDK constructor is invoked through reflection.
-                    throw InvocationTargetException(failure)
-                }
-                assertNull(scoped.cacheDir)
-                assertNull(scoped.getDir("dex", 0))
+                original = File(scoped.cacheDir, "1658186039475.jar")
+                original.writeBytes(ByteArray(size))
+                // The SDK handles an extraction IOException before DexClassLoader.
+                assertThrows(IOException::class.java) { scoped.classLoader }
+                assertTrue(original.canWrite())
+                assertFalse(File(original.parent, "verified.jar").exists())
                 scoped
             }
-            assertEquals(2, attempts)
             assertFalse(original.parentFile!!.exists())
             assertSame(context, retained.applicationContext)
             assertEquals(context.cacheDir, retained.cacheDir)
+        }
+        var attempts = 0
+        assertThrows(InvocationTargetException::class.java) {
+            CollectorContext.initialize(context) {
+                attempts++
+                throw InvocationTargetException(SecurityException("publisher failure"))
+            }
+        }
+        assertEquals(1, attempts)
+    }
+
+    @Test fun deferredUnifiedTouchSurvivesImmediateCallerRecycle() {
+        var ready = false
+        val received = mutableListOf<MotionEvent>()
+        val publisher = object : Binder() {
+            override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+                data.enforceInterface("com.google.android.gms.ads.adshield.internal.IAdShieldClient")
+                checkNotNull(reply).writeNoException()
+                when (code) {
+                    18 -> reply.writeInt(if (ready) 1 else 0)
+                    9 -> {
+                        val wrapper = com.google.android.gms.dynamic.IObjectWrapper.Stub.asInterface(data.readStrongBinder())
+                        received += ObjectWrapper.unwrap(wrapper) as MotionEvent
+                    }
+                    else -> fail("Unexpected transaction $code")
+                }
+                return true
+            }
+        }
+        val client = AdShieldClient(IAdShieldClient.Stub.asInterface(publisher), unified = true)
+        val event = MotionEvent.obtain(1L, 2L, MotionEvent.ACTION_MOVE, 3f, 4f, 0)
+        event.addBatch(3L, 5f, 6f, 1f, 1f, 0)
+        client.onTouch(ObjectWrapper.wrap(event))
+        assertNotSame(event, received.single())
+        event.recycle()
+        ready = true
+        val next = MotionEvent.obtain(5L, 6L, MotionEvent.ACTION_CANCEL, 7f, 8f, 0)
+        try {
+            client.onTouch(ObjectWrapper.wrap(next))
+            assertSame(next, received.last())
+            assertEquals(MotionEvent.ACTION_MOVE, received.first().action)
+            assertEquals(3f, received.first().getHistoricalX(0), 0f)
+            assertEquals(5f, received.first().x, 0f)
+        } finally {
+            received.first().recycle()
+            next.recycle()
         }
     }
 
@@ -227,6 +270,60 @@ class AdShieldContractTest {
         for ((domains, expected) in listOf("" to true, ",x" to true, "a,,b" to true, "a," to false, "," to false)) {
             client.call(5, { writeString(domains) }) {}
             assertEquals(domains, expected, client.matches(4, "https://foo.org/"))
+        }
+    }
+
+    @Test fun touchAndViewCallsPreservePublisherWrappersAcrossActivityReplacement() {
+        // Force both Binder hops. A nonempty click response alone cannot prove a
+        // touch or registration was delivered, or that its wrappers stayed intact.
+        val received = mutableListOf<Pair<Int, List<IBinder>>>()
+        val publisher = object : Binder() {
+            override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+                data.enforceInterface("com.google.android.gms.ads.adshield.internal.IAdShieldClient")
+                val arguments = mutableListOf<IBinder>()
+                while (data.dataAvail() > 0) arguments += checkNotNull(data.readStrongBinder())
+                received += code to arguments
+                checkNotNull(reply).writeNoException()
+                if (code == 14 || code == 17) reply.writeString("response-$code")
+                return true
+            }
+        }
+        val client = AdShieldClient(IAdShieldClient.Stub.asInterface(publisher))
+        fun forward(code: Int, vararg values: Any?) {
+            val wrappers = values.map { ForeignWrapper(it) }
+            received.clear()
+            client.call(code, { wrappers.forEach { writeStrongBinder(it) } }) {
+                if (code == 14 || code == 17) assertEquals("response-$code", readString())
+            }
+            assertEquals(listOf(code to wrappers), received)
+        }
+
+        for (end in listOf(MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL)) {
+            val controller = Robolectric.buildActivity(Activity::class.java).setup()
+            val activity = controller.get()
+            val view = View(activity)
+            activity.setContentView(view)
+            forward(15, view)
+            forward(14, context, view, activity)
+            for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE, end)) {
+                val event = MotionEvent.obtain(1L, 2L, action, 3f, 4f, 0)
+                try {
+                    if (action == MotionEvent.ACTION_MOVE) event.addBatch(3L, 5f, 6f, 1f, 1f, 0)
+                    forward(9, event)
+                    assertEquals(action, event.action)
+                    if (action == MotionEvent.ACTION_MOVE) {
+                        assertEquals(1, event.historySize)
+                        assertEquals(3f, event.getHistoricalX(0), 0f)
+                        assertEquals(5f, event.x, 0f)
+                    }
+                } finally {
+                    event.recycle()
+                }
+            }
+            forward(17, context, "key", view, activity)
+            controller.pause().stop().destroy()
+            forward(15, null)
+            forward(14, context, null, null)
         }
     }
 

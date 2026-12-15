@@ -55,7 +55,7 @@ does not imply the public nonce flow uses microG in those versions.
 | 6 | Append an impression signal to a URI using a context. |
 | 7 | Collect a context signal without additional data. |
 | 8 | Collect a click signal with a string key. |
-| 9 | Forward a MotionEvent. |
+| 9 | Forward a MotionEvent. Copy it while unified PAL initializes because its deferred queue outlives the call. |
 | 10 | Append a click signal, taking the key from the URI's `ai` query parameter. |
 | 11 | Consume a string and boolean and return false, including for creator 1. |
 | 12 | Collect a signal with context and optional bytes. PAL uses this for the nonce. |
@@ -100,8 +100,8 @@ path if available. Do not extend this adapter to an unknown file.
 ## Limits
 
 A missing cache leaves PAL in its reduced collection mode. If verification
-or file preparation fails, microG retries the constructor with no collector
-directory. PAL initializes once per publisher process, so use a fresh process
+or file preparation fails, the SDK handles the extraction error in the
+same constructor. Retrying could start a second set of workers and receivers. PAL initializes once per publisher process, so use a fresh process
 for each comparison. The signal engine and encoding still depend on the
 publisher's implementation. Without a compatible collector microG returns
 empty signal strings, leaves valid URLs unchanged and reports unavailable

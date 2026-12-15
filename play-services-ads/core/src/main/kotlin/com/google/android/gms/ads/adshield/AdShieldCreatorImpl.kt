@@ -49,7 +49,7 @@ open class AdShieldCreatorImpl : IAdShieldCreator.Stub() {
     ): IBinder? {
         val app = requireNotNull(ObjectWrapper.unwrap(context) as? Context)
         val worker = requireNotNull(ObjectWrapper.unwrap(executor) as? Executor)
-        return unifiedPublisherPal(app, worker, requireNotNull(config))?.let(::AdShieldClient)
+        return unifiedPublisherPal(app, worker, requireNotNull(config))?.let { AdShieldClient(it, unified = true) }
     }
 }
 

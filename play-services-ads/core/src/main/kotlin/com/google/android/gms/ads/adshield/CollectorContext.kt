@@ -9,7 +9,6 @@ import android.content.ContextWrapper
 import java.io.DataInputStream
 import java.io.File
 import java.io.IOException
-import java.lang.reflect.InvocationTargetException
 import java.security.MessageDigest
 import java.util.UUID
 
@@ -24,17 +23,16 @@ private const val SIZE = 10934
  * the parent of its DexClassLoader. Prepare the verified, read-only input
  * synchronously at that boundary. No observer, shared cache file or delay.
  */
-internal class CollectorContext private constructor(app: Context, private val disk: Boolean) : ContextWrapper(app) {
+internal class CollectorContext private constructor(app: Context) : ContextWrapper(app) {
     // The publisher retains this context and starts worker threads. Only the
     // constructing thread needs the temporary directory, for the constructor call.
     @Volatile private var owner: Thread? = Thread.currentThread()
     private val initializing get() = Thread.currentThread() === owner
     private var directory: File? = null
 
-    override fun getApplicationContext(): Context = if (initializing) this else super.getApplicationContext()
+    override fun getApplicationContext(): Context = if (initializing) this else super.getApplicationContext() ?: baseContext
     override fun getCacheDir(): File? {
         if (!initializing) return super.getCacheDir()
-        if (!disk) return null
         directory?.let { return it }
         val cache = super.getCacheDir() ?: return null
         val scratch = File(cache, "adshield-${UUID.randomUUID()}")
@@ -57,12 +55,12 @@ internal class CollectorContext private constructor(app: Context, private val di
     private fun prepare(jar: File) {
         // Never grant execute-time trust to a file left writable by another
         // component. Snapshot only the known payload and publish a new inode.
-        if (jar.length() != SIZE.toLong()) throw SecurityException("Unexpected collector size")
+        if (jar.length() != SIZE.toLong()) throw IOException("Unexpected collector size")
         val bytes = ByteArray(SIZE)
         DataInputStream(jar.inputStream()).use { it.readFully(bytes) }
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
         if (digest.joinToString("") { "%02x".format(it) } != SHA256) {
-            throw SecurityException("Unknown collector")
+            throw IOException("Unknown collector")
         }
         val copy = File(jar.parentFile, "verified.jar")
         if (!copy.createNewFile()) throw IOException("Cannot stage collector")
@@ -84,21 +82,14 @@ internal class CollectorContext private constructor(app: Context, private val di
 
     companion object {
         fun <T> initialize(app: Context, construct: (Context) -> T): T {
-            fun attempt(disk: Boolean): T {
-                val scoped = CollectorContext(app, disk)
-                return try {
-                    construct(scoped)
-                } finally {
-                    scoped.finish()
-                }
-            }
+            // PAL handles an IOException during extraction by continuing in
+            // reduced mode. Never construct it twice: worker threads and a
+            // receiver can already be registered before it requests the loader.
+            val scoped = CollectorContext(app)
             return try {
-                attempt(true)
-            } catch (e: InvocationTargetException) {
-                // Retry only a failed collector load. Never hand an unverified
-                // file to the SDK or retry unrelated publisher exceptions.
-                if (e.cause !is SecurityException && e.cause !is IOException) throw e
-                attempt(false)
+                construct(scoped)
+            } finally {
+                scoped.finish()
             }
         }
     }

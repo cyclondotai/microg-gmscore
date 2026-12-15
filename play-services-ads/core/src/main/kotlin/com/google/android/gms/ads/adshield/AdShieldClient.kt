@@ -7,6 +7,7 @@ package com.google.android.gms.ads.adshield
 import android.net.Uri
 import android.os.Parcel
 import android.os.RemoteException
+import android.view.MotionEvent
 import com.google.android.gms.ads.adshield.internal.IAdShieldClient
 import com.google.android.gms.dynamic.IObjectWrapper
 import com.google.android.gms.dynamic.ObjectWrapper
@@ -17,7 +18,8 @@ import com.google.android.gms.dynamic.ObjectWrapper
  * For a compatible client forward original events and return the SDK's own data.
  */
 internal class AdShieldClient(
-    private val publisher: IAdShieldClient?
+    private val publisher: IAdShieldClient?,
+    unified: Boolean = false
 ) : IAdShieldClient.Stub() {
     override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
         // The no-argument transactions (1 and 18–20) do not check for trailing bytes.
@@ -130,8 +132,20 @@ internal class AdShieldClient(
         withPal { registerView(view) }
     }
 
+    @Volatile private var initializing = unified
+
     override fun onTouch(event: IObjectWrapper?) {
-        withPal { onTouch(event) }
+        withPal {
+            // Unified PAL queues the original object until its executor runs.
+            // Android callers can recycle the event immediately after this IPC.
+            if (initializing && !isReady) {
+                val motion = ObjectWrapper.unwrap(event) as? MotionEvent ?: return@withPal
+                onTouch(ObjectWrapper.wrap(MotionEvent.obtain(motion)))
+            } else {
+                initializing = false
+                onTouch(event)
+            }
+        }
     }
 
     // Both stock creators acknowledge this deprecated transaction with false.

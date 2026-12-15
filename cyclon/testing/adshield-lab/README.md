@@ -29,6 +29,13 @@ signal, decoded bytes or keys.
 Each invocation starts a fresh publisher process because PAL caches its
 collector. All options accept `true` or `false` and default to `false`.
 
+- `-e lifecycle true` uses the same client across two activity instances.
+  Each registers an attached view and sends a down and move event. The first
+  completes with up and the second with cancel. The probe checks the view and
+  view-click envelopes, waits for each activity to be destroyed, verifies
+  detachment and checks another view response with wrapped nulls. Compare
+  `viewBlocks0/1`, `viewClickBlocks0/1` and `detachedViewBlocks` between runs.
+  These Binder calls use an empty test view and never request or click an ad.
 - `-e noCache true` makes the publisher context return null for both the
   cache and the dex directory. This exercises reduced collection.
 - `-e noGass true` rejects binds to the emulator's installed GASS service.
@@ -46,7 +53,7 @@ run_adshield_cases() {
     for cache in false true; do
         for gass in false true; do
             adb -s "$ANDROID_SERIAL" shell am instrument -w -e adsModule "$1" \
-                -e noCache "$cache" -e noGass "$gass" org.microg.test.adshield/.NonceProbe
+                -e lifecycle true -e noCache "$cache" -e noGass "$gass" org.microg.test.adshield/.NonceProbe
         done
     done
 }

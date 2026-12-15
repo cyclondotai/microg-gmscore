@@ -5,6 +5,7 @@
 package org.microg.test.adshield
 
 import android.app.Activity
+import android.app.Application
 import android.app.Instrumentation
 import android.content.Context
 import android.content.ContextWrapper
@@ -13,6 +14,7 @@ import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import android.os.IBinder
 import android.os.IInterface
 import android.util.Base64
 import com.google.ads.interactivemedia.pal.ConsentSettings
@@ -53,7 +55,8 @@ class NonceProbe : Instrumentation() {
             check(targetContext.checkSelfPermission(android.Manifest.permission.INTERNET) == PackageManager.PERMISSION_DENIED)
             val remote = servicesContext(targetContext, moduleOnly)
             val noGass = parseFlag(launchArgs, "noGass")
-            val publisher = PublisherContext(targetContext, remote, noCache, noGass)
+            val publisher = targetContext.applicationContext as ProbeApplication
+            publisher.configure(remote, noCache, noGass)
             check(publisher.applicationContext === publisher)
             if (noCache) {
                 check(publisher.applicationContext.cacheDir == null)
@@ -66,7 +69,7 @@ class NonceProbe : Instrumentation() {
             val manager = Tasks.await(loader.loadNonceManager(NonceRequest.builder().build()), 15, TimeUnit.SECONDS)
             val nonce = manager.nonce
             check(nonce.isNotEmpty() && nonce == manager.nonce)
-            checkRemoteBinder(loader, remote.classLoader)
+            val binder = checkRemoteBinder(loader, remote.classLoader)
 
             // Only the ephemeral test key can decrypt this local fixture. Never log the payload.
             val bytes = receiver.decrypt(Base64.decode(nonce, Base64.URL_SAFE), byteArrayOf())
@@ -80,6 +83,7 @@ class NonceProbe : Instrumentation() {
             result.putInt("signalBytes", structure.decodedBytes)
             result.putInt("signalBlocks", structure.blockCount)
             result.putInt("signalMetadataBytes", structure.metadataBytes)
+            if (parseFlag(launchArgs, "lifecycle")) exerciseLifecycle(binder, publisher, result)
             if (noGass) {
                 val count = publisher.rejectedBinds.get()
                 check(count > 0) { "No GASS binding observed" }
@@ -99,36 +103,6 @@ class NonceProbe : Instrumentation() {
             "true" -> true
             else -> throw IllegalArgumentException("Expected true or false for $name")
         }
-
-    // Preserve the wrapper across getApplicationContext() so both GMS package lookup
-    // and optional no-cache overrides stay active during collector initialization.
-    private class PublisherContext(
-        app: Context,
-        private val remote: Context,
-        private val noCache: Boolean,
-        private val noGass: Boolean
-    ) : ContextWrapper(app) {
-        val rejectedBinds = AtomicInteger()
-
-        override fun getApplicationContext(): Context = this
-        override fun createPackageContext(name: String, flags: Int): Context =
-            if (name == "com.google.android.gms") remote else super.createPackageContext(name, flags)
-        override fun getCacheDir(): File? = if (noCache) null else super.getCacheDir()
-        override fun getDir(name: String, mode: Int): File? =
-            if (noCache && name == "dex") null else super.getDir(name, mode)
-
-        private fun reject(intent: Intent): Boolean {
-            if (!noGass || intent.action != "com.google.android.gms.gass.START") return false
-            rejectedBinds.incrementAndGet()
-            return true
-        }
-
-        override fun bindService(intent: Intent, conn: ServiceConnection, flags: Int) =
-            !reject(intent) && super.bindService(intent, conn, flags)
-
-        override fun bindService(intent: Intent, flags: Int, executor: Executor, conn: ServiceConnection) =
-            !reject(intent) && super.bindService(intent, flags, executor, conn)
-    }
 
     private fun servicesContext(app: Context, moduleOnly: Boolean): Context {
         val file = File(app.codeCacheDir, "services.apk")
@@ -157,13 +131,14 @@ class NonceProbe : Instrumentation() {
     }
 
     // A nonce alone can succeed even when PAL silently chose the bundled fallback.
-    private fun checkRemoteBinder(loader: NonceLoader, services: ClassLoader) {
+    private fun checkRemoteBinder(loader: NonceLoader, services: ClassLoader): IBinder {
         val future = NonceLoader::class.java.getDeclaredField("zzf").apply { isAccessible = true }
         val client = (future.get(loader) as Task<*>).result!!
         val delegate = client.javaClass.superclass!!.getDeclaredField("zza").apply { isAccessible = true }
         val binder = (delegate.get(client) as IInterface).asBinder()
         check(binder.javaClass.classLoader === services)
         check(binder.interfaceDescriptor == "com.google.android.gms.ads.adshield.internal.IAdShieldClient")
+        return binder
     }
 
     @Suppress("DEPRECATION")
@@ -188,4 +163,38 @@ class NonceProbe : Instrumentation() {
         }
         return keys.getPrimitive(HybridDecrypt::class.java)
     }
+}
+
+// Exercise the real Application lifecycle even with a substitute GMS package
+// context. PAL's optional view tracker checks for an Application instance.
+class ProbeApplication : Application() {
+    private lateinit var remote: Context
+    private var noCache = false
+    private var noGass = false
+
+    fun configure(remote: Context, noCache: Boolean, noGass: Boolean) {
+        this.remote = remote
+        this.noCache = noCache
+        this.noGass = noGass
+    }
+
+    val rejectedBinds = AtomicInteger()
+
+    override fun createPackageContext(name: String, flags: Int): Context =
+        if (name == "com.google.android.gms" && ::remote.isInitialized) remote else super.createPackageContext(name, flags)
+    override fun getCacheDir(): File? = if (noCache) null else super.getCacheDir()
+    override fun getDir(name: String, mode: Int): File? =
+        if (noCache && name == "dex") null else super.getDir(name, mode)
+
+    private fun reject(intent: Intent): Boolean {
+        if (!noGass || intent.action != "com.google.android.gms.gass.START") return false
+        rejectedBinds.incrementAndGet()
+        return true
+    }
+
+    override fun bindService(intent: Intent, conn: ServiceConnection, flags: Int) =
+        !reject(intent) && super.bindService(intent, conn, flags)
+
+    override fun bindService(intent: Intent, flags: Int, executor: Executor, conn: ServiceConnection) =
+        !reject(intent) && super.bindService(intent, flags, executor, conn)
 }

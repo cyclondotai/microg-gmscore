@@ -6,6 +6,8 @@
         <package android:name="com.google.android.gms" />
         <package android:name="com.android.vending" />
     </queries>
-    <application android:allowBackup="false" android:testOnly="true" android:label="AdShield lab" />
+    <application android:name=".ProbeApplication" android:allowBackup="false" android:testOnly="true" android:label="AdShield lab">
+        <activity android:name=".ProbeActivity" android:exported="false" />
+    </application>
     <instrumentation android:name=".NonceProbe" android:targetPackage="org.microg.test.adshield" />
 </manifest>
