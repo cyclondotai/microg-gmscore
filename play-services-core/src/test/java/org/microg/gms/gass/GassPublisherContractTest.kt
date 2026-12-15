@@ -74,9 +74,15 @@ class GassPublisherContractTest {
             assertNull(duration())
             access(AppOpsManager.MODE_ALLOWED)
             val now = System.currentTimeMillis()
-            usage.addEvent(caller, now - 1_900_000, UsageEvents.Event.ACTIVITY_RESUMED)
+            usage.addEvent(caller, now - 2_700_000, UsageEvents.Event.ACTIVITY_RESUMED)
             usage.addEvent("another.app", now - 10_000, UsageEvents.Event.ACTIVITY_RESUMED)
             assertEquals(0L, duration())
+            // A pause five minutes ago with the resume outside the 30-minute
+            // window counts only the 25 visible minutes, as in GMS 26.45.31.
+            usage.addEvent(caller, now - 300_000, UsageEvents.Event.ACTIVITY_PAUSED)
+            val visible = checkNotNull(duration())
+            val elapsed = System.currentTimeMillis() - now
+            assertTrue(visible in (1_500_000L - elapsed)..1_500_000L)
             usage.addEvent(caller, now - 9_000, UsageEvents.Event.ACTIVITY_RESUMED)
             usage.addEvent(caller, now - 3_000, UsageEvents.Event.ACTIVITY_PAUSED)
             usage.addEvent("another.app", now - 2_000, UsageEvents.Event.ACTIVITY_PAUSED)

@@ -6,6 +6,7 @@
 package org.microg.gms.gass
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.AppOpsManager
 import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
@@ -93,8 +94,9 @@ internal class GassServiceImpl(
         return GassResponseParcel(1, payload.readByteArray())
     }
 
-    // Only collect the bound publisher's most recent foreground interval,
-    // and only where the system already grants usage access.
+    // Usage access is optional. Lint cannot infer the AppOps grant below.
+    // Omit field 71 if access is absent or revoked during the query.
+    @SuppressLint("MissingPermission")
     private fun foregroundMillis(): Long? {
         val identity = Binder.clearCallingIdentity()
         try {
