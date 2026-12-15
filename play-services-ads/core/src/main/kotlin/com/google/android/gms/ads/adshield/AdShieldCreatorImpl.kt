@@ -15,12 +15,15 @@ import com.google.android.gms.dynamic.ObjectWrapper
 @Keep
 open class AdShieldCreatorImpl : IAdShieldCreator.Stub() {
     override fun newAdShieldClient(version: String?, context: IObjectWrapper?): IBinder =
-        newAdShieldClientWithoutAdvertisingId(version, context)
+        legacy(version, context, useAdvertisingId = true)
 
-    override fun newAdShieldClientWithoutAdvertisingId(version: String?, context: IObjectWrapper?): IBinder {
+    override fun newAdShieldClientWithoutAdvertisingId(version: String?, context: IObjectWrapper?): IBinder =
+        legacy(version, context, useAdvertisingId = false)
+
+    private fun legacy(version: String?, context: IObjectWrapper?, useAdvertisingId: Boolean): IBinder {
         requireNotNull(version)
-        require(ObjectWrapper.unwrap(context) is Context) { "Missing AdShield context" }
-        return AdShieldClient()
+        val publisher = requireNotNull(ObjectWrapper.unwrap(context) as? Context) { "Missing AdShield context" }
+        return AdShieldClient(publisherPal(publisher, version, useAdvertisingId), useAdvertisingId)
     }
 
     // Unified clients have their own newer signal engine. Returning a legacy

@@ -56,12 +56,16 @@ dependencies {
 def palJars = configurations.palClient.incoming.artifactView {
     attributes { attribute(Attribute.of('artifactType', String), 'android-classes-jar') }
 }.files
+// AGP splits Java resources (including PAL's SDK version) from bytecode.
+def palResources = configurations.palClient.incoming.artifactView {
+    attributes { attribute(Attribute.of('artifactType', String), 'android-java-res') }
+}.files
 def signatureFile = rootProject.file('fake-signature/src/main/res/values/signature.xml')
 tasks.withType(Test).configureEach {
-    inputs.files(palJars)
+    inputs.files(palJars, palResources)
     inputs.file(signatureFile)
     doFirst {
-        systemProperty 'pal.jars', palJars.asPath
+        systemProperty 'pal.jars', (palJars + palResources).asPath
         systemProperty 'pal.signatureFile', signatureFile.absolutePath
     }
 }
