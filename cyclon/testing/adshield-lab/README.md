@@ -16,27 +16,50 @@ adb -s "$ANDROID_SERIAL" install -r -t cyclon/testing/adshield-lab/build/outputs
 adb -s "$ANDROID_SERIAL" shell am instrument -w org.microg.test.adshield/.NonceProbe
 ```
 
-A pass returns instrumentation code `-1` with `nonceLength` and `signalLength`.
-The probe checks the actual Binder's class loader. It supplies a fresh local
-public key for the SDK's key request, opens only its own test nonce in memory
-and verifies that the payload includes one nontrivial `ms` field. It never
-prints the nonce, signal or keys. The test client uses private field names
-from PAL 20.0.1 to check which Binder was selected.
+A pass returns instrumentation code `-1`. The probe checks the Binder's
+class loader, supplies a fresh local key for the SDK's key request, and
+opens only its own test nonce in memory. It checks for one nontrivial `ms`
+field and parses its outer envelope. It reports `nonceLength`, `signalLength`,
+`signalBytes`, `signalBlocks` (256-byte payload blocks) and
+`signalMetadataBytes` (the companion digest). It never prints the nonce,
+signal, decoded bytes or keys.
 
-For a comparison run against a local Google AdsDynamite split, use that
-split as the input APK and pass the explicit module option below. It directs
-the publisher to the split's Chimera creator, which is normally reached
-through the base GMS package. Omit the option when testing microG so a
-missing public creator fails the test.
+## Differential comparison
+
+Each invocation starts a fresh publisher process because PAL caches its
+collector. All options accept `true` or `false` and default to `false`.
+
+- `-e noCache true` makes the publisher context return null for both the
+  cache and the dex directory. This exercises reduced collection.
+- `-e noGass true` rejects binds to the emulator's installed GASS service.
+  The probe checks that at least one attempt was rejected and reports
+  `rejectedGassBinds`. This isolates a possible source of additional data.
+  It does not emulate a particular GASS implementation.
+- `-e adsModule true` selects the standalone AdsDynamite split's Chimera
+  creator. Omit this when testing microG so a missing public creator fails.
+
+After installing the microG fixture above, run the four cases. Then build
+the same fixture using a local Google AdsDynamite split as input and repeat.
 
 ```sh
+run_adshield_cases() {
+    for cache in false true; do
+        for gass in false true; do
+            adb -s "$ANDROID_SERIAL" shell am instrument -w -e adsModule "$1" \
+                -e noCache "$cache" -e noGass "$gass" org.microg.test.adshield/.NonceProbe
+        done
+    done
+}
+run_adshield_cases false
 ./gradlew -p cyclon/testing/adshield-lab assembleDebug -PservicesApk="$ADS_DYNAMITE_APK"
 adb -s "$ANDROID_SERIAL" install -r -t cyclon/testing/adshield-lab/build/outputs/apk/debug/adshield-lab-debug.apk
-adb -s "$ANDROID_SERIAL" shell am instrument -w -e adsModule true org.microg.test.adshield/.NonceProbe
+run_adshield_cases true
 ```
 
-Compare the [Binder contract](contract.md) and signal presence. Nonces are
-randomized and the two collectors can return different signal lengths.
+Compare the [Binder contract](contract.md) and the block counts for each
+pair of runs. The probe does not assume a fixed block count or total signal
+length. Matching structure does not establish identical signal contents or
+ad-server acceptance.
 
 The lab APK includes Google's publisher SDK and a local copy of the APK being
 tested. Keep it local. The production microG build has no dependency on the

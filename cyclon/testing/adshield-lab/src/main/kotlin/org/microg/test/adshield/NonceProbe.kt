@@ -8,6 +8,8 @@ import android.app.Activity
 import android.app.Instrumentation
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
+import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
@@ -29,14 +31,16 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLStreamHandler
+import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /** A single-use, offline publisher process. Never install the fixture as Play services. */
 class NonceProbe : Instrumentation() {
-    private var moduleOnly = false
+    private var launchArgs: Bundle? = null
 
     override fun onCreate(arguments: Bundle?) {
-        moduleOnly = arguments?.getString("adsModule") == "true"
+        launchArgs = arguments
         super.onCreate(arguments)
         start()
     }
@@ -44,12 +48,18 @@ class NonceProbe : Instrumentation() {
     override fun onStart() {
         val result = Bundle()
         try {
+            val moduleOnly = parseFlag(launchArgs, "adsModule")
+            val noCache = parseFlag(launchArgs, "noCache")
             check(targetContext.checkSelfPermission(android.Manifest.permission.INTERNET) == PackageManager.PERMISSION_DENIED)
-            val remote = servicesContext(targetContext)
-            val publisher = object : ContextWrapper(targetContext) {
-                override fun getApplicationContext() = this
-                override fun createPackageContext(name: String, flags: Int): Context =
-                    if (name == "com.google.android.gms") remote else super.createPackageContext(name, flags)
+            val remote = servicesContext(targetContext, moduleOnly)
+            val noGass = parseFlag(launchArgs, "noGass")
+            val publisher = PublisherContext(targetContext, remote, noCache, noGass)
+            check(publisher.applicationContext === publisher)
+            if (noCache) {
+                check(publisher.applicationContext.cacheDir == null)
+                check(publisher.applicationContext.getDir("dex", Context.MODE_PRIVATE) == null)
+            } else {
+                check(publisher.applicationContext.cacheDir != null)
             }
             val receiver = localReceiver()
             val loader = NonceLoader(publisher, ConsentSettings.builder().build())
@@ -63,8 +73,18 @@ class NonceProbe : Instrumentation() {
             val fields = Uri.parse("https://example.invalid/?${bytes.decodeToString()}")
             val signal = fields.getQueryParameters("ms").single()
             check(signal.length >= 16 && signal.any { it.isLetter() })
+            val structure = parseSignalStructure(signal)
+
             result.putInt("nonceLength", nonce.length)
             result.putInt("signalLength", signal.length)
+            result.putInt("signalBytes", structure.decodedBytes)
+            result.putInt("signalBlocks", structure.blockCount)
+            result.putInt("signalMetadataBytes", structure.metadataBytes)
+            if (noGass) {
+                val count = publisher.rejectedBinds.get()
+                check(count > 0) { "No GASS binding observed" }
+                result.putInt("rejectedGassBinds", count)
+            }
             finish(Activity.RESULT_OK, result)
         } catch (error: Throwable) {
             result.putString("failure", error.javaClass.name)
@@ -73,7 +93,44 @@ class NonceProbe : Instrumentation() {
         }
     }
 
-    private fun servicesContext(app: Context): Context {
+    private fun parseFlag(arguments: Bundle?, name: String): Boolean =
+        when (arguments?.getString(name)) {
+            null, "false" -> false
+            "true" -> true
+            else -> throw IllegalArgumentException("Expected true or false for $name")
+        }
+
+    // Preserve the wrapper across getApplicationContext() so both GMS package lookup
+    // and optional no-cache overrides stay active during collector initialization.
+    private class PublisherContext(
+        app: Context,
+        private val remote: Context,
+        private val noCache: Boolean,
+        private val noGass: Boolean
+    ) : ContextWrapper(app) {
+        val rejectedBinds = AtomicInteger()
+
+        override fun getApplicationContext(): Context = this
+        override fun createPackageContext(name: String, flags: Int): Context =
+            if (name == "com.google.android.gms") remote else super.createPackageContext(name, flags)
+        override fun getCacheDir(): File? = if (noCache) null else super.getCacheDir()
+        override fun getDir(name: String, mode: Int): File? =
+            if (noCache && name == "dex") null else super.getDir(name, mode)
+
+        private fun reject(intent: Intent): Boolean {
+            if (!noGass || intent.action != "com.google.android.gms.gass.START") return false
+            rejectedBinds.incrementAndGet()
+            return true
+        }
+
+        override fun bindService(intent: Intent, conn: ServiceConnection, flags: Int) =
+            !reject(intent) && super.bindService(intent, conn, flags)
+
+        override fun bindService(intent: Intent, flags: Int, executor: Executor, conn: ServiceConnection) =
+            !reject(intent) && super.bindService(intent, flags, executor, conn)
+    }
+
+    private fun servicesContext(app: Context, moduleOnly: Boolean): Context {
         val file = File(app.codeCacheDir, "services.apk")
         if (file.exists()) check(file.delete())
         app.assets.open(file.name).use { input ->
