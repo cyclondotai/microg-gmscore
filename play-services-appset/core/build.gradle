@@ -10,6 +10,8 @@ apply plugin: 'signing'
 
 dependencies {
     api project(':play-services-appset')
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.16.1'
 
     implementation project(':play-services-base-core')
 

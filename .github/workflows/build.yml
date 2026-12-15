@@ -73,6 +73,9 @@ jobs:
       - name: "Test legacy DroidGuard callback lifecycle"
         if: matrix.target == 'Debug'
         run: "./gradlew :play-services-droidguard-core:testDebugUnitTest"
+      - name: "Test App Set ID persistence"
+        if: matrix.target == 'Debug'
+        run: "./gradlew :play-services-appset-core:testDebugUnitTest"
       - name: "Test Mapbox bitmap descriptor style sync"
         if: matrix.target == 'Debug'
         run: "./gradlew :play-services-maps-core-mapbox:testDebugUnitTest"
