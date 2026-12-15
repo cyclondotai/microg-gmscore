@@ -38,3 +38,5 @@ internal fun parseSignalStructure(signal: String): SignalStructure {
     check(blocks > 0 && metadataBytes > 0)
     return SignalStructure(raw.size, blocks, metadataBytes)
 }
+
+internal fun Map<Int, Int>.histogram() = entries.joinToString(",") { "${it.key}x${it.value}" }

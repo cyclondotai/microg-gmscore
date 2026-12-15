@@ -24,10 +24,77 @@ field and parses its outer envelope. It reports `nonceLength`, `signalLength`,
 `signalMetadataBytes` (the companion digest). It never prints the nonce,
 signal, decoded bytes or keys.
 
-## Differential comparison
+## Compare the installed services with a combined candidate
+
+Use an APK built with the AdShield creator, persistent App Set and GASS
+changes together. The lab stages the APK only in its debug build. A test
+using the creator alone can still bind to the installed Google GASS service.
+
+```sh
+python3 cyclon/testing/adshield-lab/compare.py --serial "$ANDROID_SERIAL"
+```
+
+The runner uses the same installed publisher APK for both providers. In
+`installed` mode it uses the installed GMS package context and service
+broker. In `localServices` mode the creator comes from the staged APK and
+two non-exported fixture services load its GASS and App Set classes in
+separate processes. The fixture uses the lab UID and permissions. Play
+services availability still depends on the installed system. This isolates
+the implementation without testing the candidate's system signature,
+permissions or cross-UID policy. Use `--mode installed` on a signed image
+or `--mode localServices` to run the candidate alone on an older image.
+
+The runner performs these checks for each provider.
+
+* Bind to App Set, compare two reads and a rebind, then compare a local
+  SHA-256 verifier across fresh publisher processes. Check the returned
+  scope and report whether the ID stayed stable. No ID or verifier is printed.
+* Verify the GASS publisher digest against the installed lab APK. Record
+  GMS version, usage field presence and the unavailable attestation marker
+  when present. A digest mismatch immediately after an APK replacement
+  can reflect a stale result. The run fails and a new run checks again.
+* Call the legacy creator with a framework-only loader to measure the
+  response when the publisher SDK is undiscoverable. Zero blocks means
+  no signal. The lab still contains PAL for the separate nonce tests.
+* Run each cache and GASS combination in a fresh process. By default
+  `--samples 100` makes 100 nonce requests on one loader and 100 sequences
+  on each of two activities. Each sequence exercises a view, touch, a
+  view-click and a legacy click. A histogram such as `2x100` means all
+  100 returned two payload blocks. First-request time includes loader
+  creation. Warm p50 and p95 exclude the first request and test decryption.
+
+The runner exits nonzero on instrumentation failure, incomplete requests,
+unstable ID or observed differences. It prints comparisons only after both
+runs succeed. It excludes timing, version, bind counts and nonce length
+from equality checks. Matching envelopes alone cannot prove acceptance.
+
+### Test a publisher's packaged PAL 20.0.1
+
+For a local, trusted publisher base APK, add the optional Gradle property
+and reinstall the lab. The publisher APK stays inside the debug fixture.
+Keep both APKs local. Only its SDK classes are used in the direct Binder
+test. The publisher's application and account are never started.
+
+```sh
+./gradlew -p cyclon/testing/adshield-lab assembleDebug \
+    -PservicesApk="$CANDIDATE_APK" -PpublisherApk="$PUBLISHER_APK"
+adb -s "$ANDROID_SERIAL" install -r -t cyclon/testing/adshield-lab/build/outputs/apk/debug/adshield-lab-debug.apk
+python3 cyclon/testing/adshield-lab/compare.py --serial "$ANDROID_SERIAL" --packaged
+python3 cyclon/testing/adshield-lab/compare.py --serial "$ANDROID_SERIAL" --mode localServices --cold-starts 20
+```
+
+The last command starts 20 fresh lab processes and checks the packaged SDK
+once in each. Signed-in app startup and playback require separate testing.
+
+## Individual probes
 
 Each invocation starts a fresh publisher process because PAL caches its
-collector. All options accept `true` or `false` and default to `false`.
+collector. Boolean options default to `false`. Use `-e samples N` for 1 to 100 requests.
+
+- `-e installed true` and `-e localServices true` select the two provider
+  modes above. Omit both to use a staged creator with installed services.
+- `-e servicesOnly true`, `-e packagedSdk true` and `-e withoutSdk true`
+  select one direct probe instead of the public nonce flow.
 
 - `-e lifecycle true` uses the same client across two activity instances.
   Each registers an attached view and sends a down and move event. The first

@@ -8,8 +8,11 @@ val stageServices by tasks.registering(Sync::class) {
     from(providers.gradleProperty("servicesApk").map {
         require(file(it).isFile) { "Expected -PservicesApk=/absolute/path/to/GmsCore.apk" }
         file(it)
-    }.orElse(provider { error("Specify -PservicesApk=/absolute/path/to/GmsCore.apk") }))
-    rename { "services.apk" }
+    }.orElse(provider { error("Specify -PservicesApk=/absolute/path/to/GmsCore.apk") })) { rename { "services.apk" } }
+    providers.gradleProperty("publisherApk").orNull?.let { apk ->
+        require(file(apk).isFile) { "Expected an existing publisher APK" }
+        from(file(apk)) { rename { "publisher.apk" } }
+    }
     into(layout.buildDirectory.dir("services"))
 }
 
