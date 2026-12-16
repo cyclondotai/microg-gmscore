@@ -7,10 +7,16 @@
 
     <application>
 
-        <service android:name="org.microg.gms.appset.AppSetService">
+        <service android:name="org.microg.gms.appset.AppSetService" android:exported="true">
             <intent-filter>
                 <action android:name="com.google.android.gms.appset.service.START" />
             </intent-filter>
         </service>
+        <receiver android:name="org.microg.gms.appset.AppSetPackageRemovedReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.PACKAGE_FULLY_REMOVED" />
+                <data android:scheme="package" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>
