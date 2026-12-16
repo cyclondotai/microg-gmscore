@@ -47,7 +47,7 @@ class CryptAuthRequestsTest {
         assertEquals(point.affineY, BigInteger(publicKey.ec_p256_public_key!!.y.toByteArray()))
 
         val handle = request.getString("newKeyHandle").decodeBase64()!!.toByteArray()
-        assertArrayEquals(MessageDigest.getInstance("SHA-256").digest(material), handle)
+        assertArrayEquals("device_key".toByteArray(Charsets.UTF_8), handle)
 
         // Chromium's CryptAuthKeyProofComputerImpl: ECDSA-SHA256 over salt || decoded session bytes.
         val proof = request.getString("keyProof").decodeBase64()!!.toByteArray()
@@ -91,6 +91,11 @@ class CryptAuthRequestsTest {
         val restored = CryptAuthUserKey.deserialize(key.serialize())!!
         assertArrayEquals(key.keyMaterial, restored.keyMaterial)
         assertArrayEquals(key.handle, restored.handle)
+        assertArrayEquals("device_key".toByteArray(Charsets.UTF_8), restored.handle)
+        // Legacy 2-line format without explicit handle retains SHA-256(keyMaterial) handle.
+        val legacyTwoLine = key.serialize().lines().take(2).joinToString("\n", postfix = "\n")
+        val legacyRestored = CryptAuthUserKey.deserialize(legacyTwoLine)!!
+        assertArrayEquals(MessageDigest.getInstance("SHA-256").digest(key.keyMaterial), legacyRestored.handle)
         assertNull(CryptAuthUserKey.deserialize(""))
         assertNull(CryptAuthUserKey.deserialize("abc\ndef\n"))
     }

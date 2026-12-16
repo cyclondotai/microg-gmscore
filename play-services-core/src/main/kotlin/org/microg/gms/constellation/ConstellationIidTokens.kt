@@ -34,6 +34,7 @@ private const val PREFS_NAME = "constellation_iid"
 private const val KEY_RSA_PRIVATE = "rsa_private"
 private const val KEY_RSA_PUBLIC = "rsa_public"
 private const val KEY_TOKEN_PREFIX = "token|"
+internal const val DEFAULT_IID_SCOPE = "GCM"
 /** Written by builds that reused GcmInGmsService's registration; dropped on first use. */
 private const val KEY_INVALIDATED_GCM_TOKEN = "invalidated_gcm_token"
 
@@ -119,12 +120,44 @@ internal class ConstellationIidTokens(
     fun instanceId(): String = instanceIdFor(keyPair().public.encoded)
 
     /**
-     * The token for [sender]. [forceRefresh] registers again unless the cached token is younger than
-     * [IID_FORCE_REFRESH_MIN_AGE_MILLIS]: Google Messages forces a refresh when Google's servers reject the token it
-     * holds, and a cached token would be rejected again.
+     * The token for [sender] with the default `GCM` scope. [forceRefresh] registers again unless the cached token is
+     * younger than [IID_FORCE_REFRESH_MIN_AGE_MILLIS]: Google Messages forces a refresh when Google's servers reject
+     * the token it holds, and a cached token would be rejected again.
      */
     suspend fun token(sender: Long, forceRefresh: Boolean = false): IidToken =
-        withContext(Dispatchers.IO) { lock.withLock { tokenLocked(sender, forceRefresh) } }
+        token(sender.toString(), DEFAULT_IID_SCOPE, forceRefresh)
+
+    /**
+     * The unified Play services Instance ID token for [sender] and [scope] (matching GMS `dbvc`).
+     * Shared across `GcmInGmsService` (`745476177629`/`GCM`), Constellation (`745476177629`, `496232013492`, ...),
+     * CryptAuth (`16502139086`/`GCM`), and AppCert (`745476177629`/`DeviceKeyRequest`) so every token carries the
+     * same 11-character Instance ID and `745476177629` registrations never clobber each other on Google's server.
+     */
+    suspend fun token(sender: String, scope: String = DEFAULT_IID_SCOPE, forceRefresh: Boolean = false): IidToken =
+        withContext(Dispatchers.IO) { lock.withLock { tokenLocked(sender, scope, forceRefresh) } }
+
+    /**
+     * Returns the valid cached token for [sender] and [scope] without contacting the network, or null if absent,
+     * expired, mismatched against [currentAndroidId] (when supplied), or for an older Instance ID.
+     */
+    fun cachedToken(sender: String, scope: String = DEFAULT_IID_SCOPE, currentAndroidId: Long? = null): IidToken? {
+        val cached = CachedToken.parse(prefs.getString(tokenKey(sender, scope), null)) ?: return null
+        val targetAndroidId = currentAndroidId ?: cached.androidId
+        if (!cached.isValid(now(), versionCode, targetAndroidId)) return null
+        val iid = existingInstanceId() ?: return null
+        return IidToken(cached.token, iid)
+    }
+
+    /** Drops a single cached token (e.g. when CryptAuth reports FAILED_PRECONDITION for an invalid IID token). */
+    suspend fun dropToken(sender: String, scope: String = DEFAULT_IID_SCOPE) = withContext(Dispatchers.IO) {
+        lock.withLock {
+            val key = tokenKey(sender, scope)
+            if (prefs.contains(key)) {
+                Log.i(TAG, "Dropping cached Instance ID token for $sender/$scope")
+                prefs.edit().remove(key).commit()
+            }
+        }
+    }
 
     /** Applies an Instance ID message for Play services ([IidEvent.of]). */
     suspend fun onInstanceIdEvent(event: IidEvent) = withContext(Dispatchers.IO) {
@@ -137,37 +170,45 @@ internal class ConstellationIidTokens(
         }
     }
 
-    private suspend fun tokenLocked(sender: Long, forceRefresh: Boolean): IidToken {
-        val senderId = sender.toString()
+    private fun tokenKey(senderId: String, scope: String): String =
+        if (scope == DEFAULT_IID_SCOPE) KEY_TOKEN_PREFIX + senderId else "$KEY_TOKEN_PREFIX$senderId|$scope"
+
+    private fun existingInstanceId(): String? {
+        val publicKey = prefs.getString(KEY_RSA_PUBLIC, null) ?: return null
+        return runCatching { instanceIdFor(Base64.decode(publicKey, Base64.NO_WRAP)) }.getOrNull()
+    }
+
+    private suspend fun tokenLocked(senderId: String, scope: String, forceRefresh: Boolean): IidToken {
         val androidId = registrar.androidId()
         if (androidId == 0L) throw IOException("Phone has not checked in")
         if (prefs.contains(KEY_INVALIDATED_GCM_TOKEN)) prefs.edit().remove(KEY_INVALIDATED_GCM_TOKEN).apply()
-        val cached = CachedToken.parse(prefs.getString(KEY_TOKEN_PREFIX + senderId, null))
+        val key = tokenKey(senderId, scope)
+        val cached = CachedToken.parse(prefs.getString(key, null))
         if (cached != null && cached.isValid(now(), versionCode, androidId)) {
             val refreshDue = forceRefresh && now() - cached.timeMillis >= IID_FORCE_REFRESH_MIN_AGE_MILLIS
             if (!refreshDue) return IidToken(cached.token, instanceId())
-            Log.i(TAG, "Registering $senderId again on request")
+            Log.i(TAG, "Registering $senderId/$scope again on request")
         }
         var instanceId = instanceId()
-        var token = register(senderId, instanceId)
+        var token = register(senderId, scope, instanceId)
         if (isResetAnswer(token)) {
             // Play services resets and fails with SERVICE_NOT_AVAILABLE; registering the new Instance ID right away
             // spares the caller its retry backoff.
             resetIdentity("registration answered RST")
             instanceId = instanceId()
-            token = register(senderId, instanceId)
+            token = register(senderId, scope, instanceId)
             if (isResetAnswer(token)) throw IOException("SERVICE_NOT_AVAILABLE")
         }
         if (!token.startsWith("$instanceId:")) {
             // Play services rejects such a token behind a server flag; it is still a valid registration.
-            Log.w(TAG, "Token for $senderId does not start with the Instance ID")
+            Log.w(TAG, "Token for $senderId/$scope does not start with the Instance ID")
         }
-        prefs.edit().putString(KEY_TOKEN_PREFIX + senderId, CachedToken(token, now(), versionCode, androidId).serialize()).apply()
+        prefs.edit().putString(key, CachedToken(token, now(), versionCode, androidId).serialize()).apply()
         return IidToken(token, instanceId)
     }
 
-    private suspend fun register(senderId: String, instanceId: String): String =
-        registrar.register(senderId, registerExtras(senderId, instanceId, versionCode, versionName, sdkInt))
+    private suspend fun register(senderId: String, scope: String, instanceId: String): String =
+        registrar.register(senderId, registerExtras(senderId, instanceId, versionCode, versionName, sdkInt, scope))
             .ifEmpty { throw IOException("Empty registration token") }
 
     private fun tokenKeys() = prefs.all.keys.filter { it.startsWith(KEY_TOKEN_PREFIX) }
@@ -248,13 +289,20 @@ internal class ConstellationIidTokens(
         }
 
         /** The registration extras of Play services' own Instance ID tokens, before the `X-` prefix register3 adds. */
-        fun registerExtras(sender: String, instanceId: String, versionCode: Int, versionName: String, sdkInt: Int): Map<String, String> =
+        fun registerExtras(
+            sender: String,
+            instanceId: String,
+            versionCode: Int,
+            versionName: String,
+            sdkInt: Int,
+            scope: String = DEFAULT_IID_SCOPE,
+        ): Map<String, String> =
             linkedMapOf(
                 "subscription" to sender,
                 "X-subscription" to sender,
                 "subtype" to sender,
                 "X-subtype" to sender,
-                "scope" to "GCM",
+                "scope" to scope,
                 "appid" to instanceId,
                 "gmsv" to versionCode.toString(),
                 "osv" to sdkInt.toString(),

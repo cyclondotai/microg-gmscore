@@ -150,6 +150,8 @@ private val SCREEN_ID_TO_URL = hashMapOf(
 private val ALLOWED_WEB_PREFIXES = setOf(
     "https://accounts.google.com/",
     "https://myaccount.google.com/",
+    "https://security.google.com/",
+    "https://access.workspace.google.com/",
     "https://one.google.com/",
     "https://myactivity.google.com/",
     "https://timeline.google.com/",
@@ -195,7 +197,10 @@ open class MainActivity : AppCompatActivity() {
         Log.d(TAG, "Invoked with ${intent.action} and extras ${intent?.extras?.keySet()?.sorted()}")
         super.onCreate(savedInstanceState)
 
-        val screenId = ACTION_TO_SCREEN_ID[intent.action] ?: intent?.getIntExtra(EXTRA_SCREEN_ID, -1)?.takeIf { it > 0 } ?: 1
+        val screenId = ACTION_TO_SCREEN_ID[intent.action]
+            ?: intent?.getIntExtra(EXTRA_SCREEN_ID, -1)?.takeIf { it > 0 }
+            ?: intent?.getStringExtra(EXTRA_SCREEN_ID)?.toIntOrNull()?.takeIf { it > 0 }
+            ?: 1
         val product = intent?.getStringExtra(EXTRA_SCREEN_MY_ACTIVITY_PRODUCT)
         val kidOnboardingParams = intent?.getStringExtra(EXTRA_SCREEN_KID_ONBOARDING_PARAMS)
         val screenUrl = intent?.getStringExtra(EXTRA_URL)
@@ -228,7 +233,7 @@ open class MainActivity : AppCompatActivity() {
             twoStepDiagnostics.event(TwoStepEvent.OPENED_DIRECT)
         }
 
-        if (screenId in SCREEN_ID_TO_URL) {
+        if (screenUrl != null || screenId in SCREEN_ID_TO_URL) {
             val screenUrl = screenUrl ?: SCREEN_ID_TO_URL[screenId]?.run {
                 if (screenId == 547 && !product.isNullOrEmpty()) {
                     replace("search", product)

@@ -23,10 +23,7 @@ import kotlinx.coroutines.sync.withLock
 import okio.ByteString.Companion.of
 import org.microg.gms.checkin.LastCheckinInfo
 import org.microg.gms.common.Constants
-import org.microg.gms.gcm.GcmConstants
-import org.microg.gms.gcm.GcmDatabase
-import org.microg.gms.gcm.RegisterRequest
-import org.microg.gms.gcm.completeRegisterRequest
+import org.microg.gms.constellation.gmsInstanceIdToken
 import org.microg.gms.profile.Build
 import org.microg.gms.profile.ProfileManager
 import org.microg.gms.settings.SettingsContract.CheckIn
@@ -80,16 +77,9 @@ class AppCertManager(private val context: Context) {
                 } catch (e: Exception) {
                     null
                 }
-                val token = completeRegisterRequest(context, GcmDatabase(context), RegisterRequest().build(context)
-                        .checkin(lastCheckinInfo)
-                        .app("com.google.android.gms", Constants.GMS_PACKAGE_SIGNATURE_SHA1, BuildConfig.VERSION_CODE)
-                        .sender(REGISTER_SENDER)
-                        .extraParam("subscription", REGISTER_SUBSCRIPTION)
-                        .extraParam("X-subscription", REGISTER_SUBSCRIPTION)
-                        .extraParam("subtype", REGISTER_SUBTYPE)
-                        .extraParam("X-subtype", REGISTER_SUBTYPE)
-                        .extraParam("scope", REGISTER_SCOPE))
-                        .getString(GcmConstants.EXTRA_REGISTRATION_ID)
+                val token = runCatching {
+                    context.gmsInstanceIdToken(REGISTER_SENDER, REGISTER_SCOPE).token
+                }.getOrNull()
                 val request = DeviceKeyRequest(
                         droidGuardResult = droidGuardResult,
                         androidId = lastCheckinInfo.androidId,
@@ -185,8 +175,6 @@ class AppCertManager(private val context: Context) {
         private const val TAG = "AppCertManager"
         private const val DEVICE_KEY_TIMEOUT = 60 * 60 * 1000L
         private const val REGISTER_SENDER = "745476177629"
-        private const val REGISTER_SUBTYPE = "745476177629"
-        private const val REGISTER_SUBSCRIPTION = "745476177629"
         private const val REGISTER_SCOPE = "DeviceKeyRequest"
         private val deviceKeyLock = Mutex()
         private var deviceKey: DeviceKey? = null

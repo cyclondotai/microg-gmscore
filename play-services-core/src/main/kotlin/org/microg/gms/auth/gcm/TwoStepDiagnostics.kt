@@ -107,6 +107,8 @@ internal data class TwoStepReadiness(
     val chimeRegisteredAccounts: Int,
     val notificationsAllowed: Boolean,
     val channelAllowed: Boolean?,
+    val iidAligned: Boolean = true,
+    val cryptAuthEnrolledAccounts: Int = 0,
 ) {
     /** Whether pushes can reach the route at all; notification blocking is reported separately when a prompt arrives. */
     val registered: Boolean
@@ -118,8 +120,10 @@ internal data class TwoStepReadiness(
             "gcm" to gcmEnabled,
             "self_registration" to selfRegistration,
             "gms_registered" to gmsRegistered,
+            "iid_aligned" to iidAligned,
             "accounts" to accounts,
             "chime_registered" to chimeRegisteredAccounts,
+            "cryptauth_enrolled" to cryptAuthEnrolledAccounts,
             "notifications" to notificationsAllowed,
             "channel" to channelAllowed,
         )

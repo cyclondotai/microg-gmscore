@@ -324,4 +324,42 @@ class ConstellationIidTokensTest {
         assertEquals(null, ConstellationIidTokens.CachedToken.parse("garbage"))
         assertTrue(!ConstellationIidTokens.CachedToken("RST", 12L, 264531035, 4242L).isValid(12L, 264531035, 4242L))
     }
+
+    @Test
+    fun gcmCryptAuthConstellationAndAppCertShareOneInstanceIdWithoutClobbering() = runBlocking {
+        val registrar = FakeRegistrar()
+        val tokens = tokens(registrar)
+        val gcm745 = tokens.token("745476177629", "GCM")
+        val constellationReadOnly = tokens.token(ConstellationProjects.READ_ONLY)
+        val cryptAuth165 = tokens.token("16502139086", "GCM")
+        val appCert745 = tokens.token("745476177629", "DeviceKeyRequest")
+
+        assertEquals(gcm745, constellationReadOnly)
+        assertEquals(gcm745.instanceId, cryptAuth165.instanceId)
+        assertEquals(gcm745.instanceId, appCert745.instanceId)
+        assertNotEquals(gcm745.token, appCert745.token)
+        assertEquals(3, registrar.registrations.size)
+        assertEquals("DeviceKeyRequest", registrar.registrations[2].second["scope"])
+
+        assertEquals(gcm745, tokens.cachedToken("745476177629", "GCM", 4242L))
+        assertEquals(cryptAuth165, tokens.cachedToken("16502139086", "GCM", 4242L))
+        assertEquals(appCert745, tokens.cachedToken("745476177629", "DeviceKeyRequest", 4242L))
+
+        tokens.dropToken("16502139086", "GCM")
+        assertNull(tokens.cachedToken("16502139086", "GCM", 4242L))
+        assertEquals(gcm745, tokens.cachedToken("745476177629", "GCM", 4242L))
+    }
+
+    @Test
+    fun gmsInstanceIdProviderServesPersistentInstanceId() {
+        val context = RuntimeEnvironment.getApplication()
+        val provider = org.robolectric.Robolectric.setupContentProvider(
+            GmsInstanceIdProvider::class.java,
+            "${context.packageName}.cyclon.iid",
+        )
+        val reply = provider.call("instance_id", null, null)
+        assertEquals(ConstellationIidTokens.get(context).instanceId(), reply.getString("instance_id"))
+        val bad = provider.call("unknown", null, null)
+        assertEquals("Unsupported method", bad.getString("error"))
+    }
 }

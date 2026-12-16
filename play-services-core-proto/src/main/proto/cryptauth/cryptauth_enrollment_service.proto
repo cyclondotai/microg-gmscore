@@ -1,0 +1,16 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Cyclon
+ * SPDX-License-Identifier: Apache-2.0
+ */
+syntax = "proto3";
+
+package google.cryptauth.enrollment.v1;
+
+import "cryptauth/cryptauth_enrollment.proto";
+
+// CryptAuth v2 Enrollment gRPC service (GMS 26.45.31:
+// /google.cryptauth.enrollment.v1.Enrollment/SyncKeys and /EnrollKeys).
+service Enrollment {
+  rpc SyncKeys(cryptauthv2.SyncKeysRequest) returns (cryptauthv2.SyncKeysResponse);
+  rpc EnrollKeys(cryptauthv2.EnrollKeysRequest) returns (cryptauthv2.EnrollKeysResponse);
+}

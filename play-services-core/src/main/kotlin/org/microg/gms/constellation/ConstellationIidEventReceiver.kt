@@ -13,6 +13,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import org.microg.gms.auth.AuthPrefs
+import org.microg.gms.common.Constants
+import org.microg.gms.gcm.ACTION_GCM_REGISTER_ALL_ACCOUNTS
 import org.microg.gms.gcm.GcmConstants
 
 private const val TAG = "ConstellationIid"
@@ -38,6 +41,10 @@ class ConstellationIidEventReceiver : BroadcastReceiver() {
         scope.launch {
             try {
                 ConstellationIidTokens.get(context).onInstanceIdEvent(event)
+                if (AuthPrefs.shouldReceiveTwoStepVerification(context) || AuthPrefs.allowedFindDevices(context)) {
+                    // Refresh GmsCore's own 745476177629 registration, Chime, and CryptAuth immediately.
+                    context.sendBroadcast(Intent(ACTION_GCM_REGISTER_ALL_ACCOUNTS).setPackage(Constants.GMS_PACKAGE_NAME))
+                }
             } catch (e: Exception) {
                 Log.w(TAG, "Instance ID message $event not applied", e)
             } finally {
