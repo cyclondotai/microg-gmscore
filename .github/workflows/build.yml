@@ -70,6 +70,9 @@ jobs:
         run: "./gradlew :people-sync:test"
       - name: "Test password protocol, encryption and durable sync"
         run: "./gradlew :password-sync:test"
+      - name: "Test AdShield against Pandora’s PAL client"
+        if: matrix.target == 'Debug'
+        run: "./gradlew :play-services-ads-core:testDebugUnitTest"
       - name: "Test legacy DroidGuard callback lifecycle"
         if: matrix.target == 'Debug'
         run: "./gradlew :play-services-droidguard-core:testDebugUnitTest"

@@ -11,6 +11,8 @@ dependencies {
     implementation project(':play-services-base-core')
 
     implementation "org.jetbrains.kotlin:kotlin-stdlib-jdk7:$kotlinVersion"
+    testImplementation "junit:junit:4.13.2"
+    testImplementation "org.robolectric:robolectric:4.16.1"
 }
 
 android {
@@ -36,5 +38,35 @@ android {
 
     kotlinOptions {
         jvmTarget = 1.8
+    }
+}
+
+// Keep the original publisher SDK off both the APK and microG's own classpath.
+// The host test loads it separately, as RemoteCreator does in an app process.
+def palVersions = ['20.0.1', '20.2.0', '21.0.0', '22.0.0', '23.1.0']
+def palClients = palVersions.collectEntries { sdk ->
+    def client = configurations.create("palClient" + sdk.replace('.', '_')) {
+        transitive = false
+        canBeConsumed = false
+    }
+    dependencies.add(client.name, "com.google.android.gms:play-services-pal:$sdk")
+    dependencies.add(client.name, 'com.google.android.gms:play-services-basement:18.4.0')
+    dependencies.add(client.name, 'com.google.android.gms:play-services-tasks:18.2.0')
+    dependencies.add(client.name, 'com.google.android.gms:play-services-ads-identifier:18.0.1')
+    // AGP separates each SDK's version metadata from its bytecode.
+    def paths = ['android-classes-jar', 'android-java-res'].collect { kind ->
+        client.incoming.artifactView {
+            attributes { attribute(Attribute.of('artifactType', String), kind) }
+        }.files
+    }
+    [(sdk): files(paths)]
+}
+def signatureFile = rootProject.file('fake-signature/src/main/res/values/signature.xml')
+tasks.withType(Test).configureEach {
+    inputs.files(palClients.values())
+    inputs.file(signatureFile)
+    doFirst {
+        palClients.each { sdk, jars -> systemProperty "pal.jars.$sdk", jars.asPath }
+        systemProperty 'pal.signatureFile', signatureFile.absolutePath
     }
 }
