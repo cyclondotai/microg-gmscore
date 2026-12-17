@@ -4,6 +4,7 @@ import android.accounts.Account
 import android.content.Context
 import android.util.Log
 import io.ktor.client.plugins.ClientRequestException
+import io.ktor.client.statement.readBytes
 import kotlinx.coroutines.CancellationException
 import org.microg.gms.checkin.DeviceConfig
 import org.microg.gms.checkin.DeviceFeature
@@ -54,8 +55,16 @@ internal fun extractFreeAppPurchaseParameters(
     )
 }
 
-private fun safeErrorSummary(error: Exception): String = when (error) {
-    is ClientRequestException -> "HTTP ${error.response.status.value}"
+private suspend fun safeErrorSummary(error: Exception): String = when (error) {
+    is ClientRequestException -> {
+        val status = error.response.status.value
+        val detail = runCatching {
+            val body = error.response.readBytes()
+            val message = GoogleApiResponse.ADAPTER.decode(body).commands?.displayErrorMessage
+            message?.replace(Regex("\\s+"), " ")?.trim()?.take(160)
+        }.getOrNull()?.takeIf { it.isNotBlank() }
+        if (detail != null) "HTTP $status: $detail" else "HTTP $status"
+    }
     else -> error.javaClass.simpleName
 }
 

@@ -10,6 +10,7 @@ import android.util.Log
 import com.android.vending.AUTH_TOKEN_SCOPE
 import com.android.vending.buildRequestHeaders
 import com.android.vending.getAuthToken
+import io.ktor.client.plugins.ClientRequestException
 import kotlinx.coroutines.CancellationException
 import org.microg.vending.billing.core.HttpClient
 import org.microg.vending.billing.proto.GoogleApiResponse
@@ -124,19 +125,45 @@ suspend fun HttpClient.checkLicense(
         return ErrorResponse(ERROR_CONTACTING_SERVER)
     }
 
-    val decodedAndroidId = androidId?.toLong(16) ?: 1
+    val decodedAndroidId = androidId?.toLongOrNull(16) ?: 1L
 
+    return checkLicenseWithToken(
+        authToken = auth,
+        androidId = decodedAndroidId,
+        packageInfo = packageInfo,
+        packageName = packageName,
+        queryData = queryData,
+    )
+}
+
+internal class LicenseAuthExpiredException : Exception("Play licensing auth token expired (HTTP 401)")
+
+@Throws(RemoteException::class)
+internal suspend fun HttpClient.checkLicenseWithToken(
+    authToken: String,
+    androidId: Long,
+    packageInfo: PackageInfo,
+    packageName: String,
+    queryData: LicenseRequestParameters,
+    propagateAuthExpired: Boolean = false,
+): LicenseResponse {
     return try {
         when (queryData) {
             is V1Parameters -> makeLicenseV1Request(
-                packageName, auth, packageInfo.versionCode, queryData.nonce, decodedAndroidId
+                packageName, authToken, packageInfo.versionCode, queryData.nonce, androidId
             )
             is V2Parameters -> makeLicenseV2Request(
-                packageName, auth, packageInfo.versionCode, decodedAndroidId
+                packageName, authToken, packageInfo.versionCode, androidId
             )
         } ?: ErrorResponse(NOT_LICENSED)
     } catch (e: CancellationException) {
         throw e
+    } catch (e: ClientRequestException) {
+        if (propagateAuthExpired && e.response.status.value == 401) {
+            throw LicenseAuthExpiredException()
+        }
+        Log.e(TAG, "Encountered HTTP ${e.response.status.value} during license check")
+        ErrorResponse(ERROR_CONTACTING_SERVER)
     } catch (e: IOException) {
         Log.e(TAG, "Encountered a network error during operation", e)
         ErrorResponse(ERROR_CONTACTING_SERVER)
@@ -146,6 +173,101 @@ suspend fun HttpClient.checkLicense(
         Log.e(TAG, "Encountered an unexpected error during license check", e)
         ErrorResponse(ERROR_CONTACTING_SERVER)
     }
+}
+
+internal fun isAcceptedLicenseResult(result: Int): Boolean =
+    result == LICENSED || result == LICENSED_OLD_KEY || result == ERROR_NOT_MARKET_MANAGED
+
+internal suspend fun <A, S> resolveLicenseWithAnonymousFallback(
+    accounts: List<A>,
+    purchaseFreeApps: Boolean,
+    checkAccount: suspend (A) -> LicenseResponse,
+    acquireFreeApp: suspend (A) -> Boolean,
+    getAnonymousSession: suspend (forceRefresh: Boolean) -> S?,
+    invalidateAnonymousSession: suspend (S) -> Unit,
+    checkAnonymous: suspend (S) -> LicenseResponse,
+    acquireAnonymousFreeApp: suspend (S) -> Boolean,
+): LicenseResponse? {
+    val personalResponse = if (accounts.isNotEmpty()) {
+        resolveLicenseAcrossAccounts(
+            accounts = accounts,
+            purchaseFreeApps = purchaseFreeApps,
+            checkAccount = checkAccount,
+            acquireFreeApp = acquireFreeApp,
+        )
+    } else {
+        null
+    }
+
+    if (personalResponse != null && isAcceptedLicenseResult(personalResponse.result)) {
+        return personalResponse
+    }
+
+    var session = try {
+        getAnonymousSession(false)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.w(TAG, "Anonymous license fallback failed to fetch session (${e.javaClass.simpleName})")
+        null
+    } ?: return personalResponse
+
+    var anonymousResponse = try {
+        checkAnonymous(session)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: LicenseAuthExpiredException) {
+        invalidateAnonymousSession(session)
+        session = try {
+            getAnonymousSession(true)
+        } catch (refreshError: CancellationException) {
+            throw refreshError
+        } catch (refreshError: Exception) {
+            Log.w(TAG, "Anonymous license fallback failed to refresh session (${refreshError.javaClass.simpleName})")
+            null
+        } ?: return personalResponse
+        try {
+            checkAnonymous(session)
+        } catch (retryError: CancellationException) {
+            throw retryError
+        } catch (retryError: Exception) {
+            Log.w(TAG, "Anonymous license check failed after refresh (${retryError.javaClass.simpleName})")
+            ErrorResponse(ERROR_CONTACTING_SERVER)
+        }
+    } catch (e: Exception) {
+        Log.w(TAG, "Anonymous license check failed (${e.javaClass.simpleName})")
+        ErrorResponse(ERROR_CONTACTING_SERVER)
+    }
+
+    if (isAcceptedLicenseResult(anonymousResponse.result)) {
+        return anonymousResponse
+    }
+
+    if (purchaseFreeApps) {
+        val acquired = try {
+            acquireAnonymousFreeApp(session)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Anonymous free license acquisition failed (${e.javaClass.simpleName})")
+            false
+        }
+        if (acquired) {
+            anonymousResponse = try {
+                checkAnonymous(session)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Anonymous license re-check failed after acquisition (${e.javaClass.simpleName})")
+                ErrorResponse(ERROR_CONTACTING_SERVER)
+            }
+            if (isAcceptedLicenseResult(anonymousResponse.result)) {
+                return anonymousResponse
+            }
+        }
+    }
+
+    return personalResponse ?: anonymousResponse
 }
 
 internal suspend fun <A> resolveLicenseAcrossAccounts(

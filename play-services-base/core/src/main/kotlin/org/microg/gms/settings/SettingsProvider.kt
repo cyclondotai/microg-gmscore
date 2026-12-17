@@ -434,8 +434,8 @@ class SettingsProvider : ContentProvider() {
 
     private fun queryVending(p: Array<out String>): Cursor = MatrixCursor(p).addRow(p) { key ->
         when (key) {
-            Vending.LICENSING -> getSettingsBoolean(key, false)
-            Vending.LICENSING_PURCHASE_FREE_APPS -> getSettingsBoolean(key, false)
+            Vending.LICENSING -> getSettingsBoolean(key, true)
+            Vending.LICENSING_PURCHASE_FREE_APPS -> getSettingsBoolean(key, true)
             Vending.BILLING -> getSettingsBoolean(key, false)
             Vending.ASSET_DELIVERY -> getSettingsBoolean(key, false)
             Vending.ASSET_DEVICE_SYNC -> getSettingsBoolean(key, false)
