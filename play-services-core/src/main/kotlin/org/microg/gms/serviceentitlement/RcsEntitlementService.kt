@@ -298,7 +298,7 @@ class RcsEntitlementService : Service() {
         val operator = sim.simOperator().orEmpty()
         val acsOverride = opts.getString("acs_url")?.takeIf { it.isNotBlank() }
         val acsBase = if (acsOverride != null) {
-            JibeProvisioning.overrideAcsUrl(acsOverride) ?: return reply.result(INVALID_ES_URL, what = PROVISION_JIBE)
+            JibeProvisioning.overrideAcsUrl(acsOverride, operator) ?: return reply.result(INVALID_ES_URL, what = PROVISION_JIBE)
         } else {
             JibeProvisioning.acsUrl(operator) ?: return reply.result(INVALID_ES_URL, what = PROVISION_JIBE)
         }
@@ -460,7 +460,7 @@ class RcsEntitlementService : Service() {
         val operator = sim.simOperator().orEmpty()
         val acsOverride = opts.getString("acs_url")?.takeIf { it.isNotBlank() }
         val acsBase = if (acsOverride != null) {
-            JibeProvisioning.overrideAcsUrl(acsOverride) ?: return reply.result(INVALID_ES_URL, what = responseWhat)
+            JibeProvisioning.overrideAcsUrl(acsOverride, operator) ?: return reply.result(INVALID_ES_URL, what = responseWhat)
         } else {
             JibeProvisioning.acsUrl(operator) ?: return reply.result(INVALID_ES_URL, what = responseWhat)
         }
@@ -507,8 +507,10 @@ class RcsEntitlementService : Service() {
             currentVersion = opts.getInt("current_version", 0),
             provisioningToken = opts.getString("provisioning_token").orEmpty(),
         )
-        val simNumber = readSimPhoneNumber(subscriptions, phone, sub)
         val providedMsisdn = opts.getString("msisdn")?.trim().orEmpty()
+        val simNumber = if (providedMsisdn.isEmpty() && !opts.getBoolean("skip_sim_msisdn", false)) {
+            readSimPhoneNumber(subscriptions, phone, sub)
+        } else ""
         val resolvedMsisdn = providedMsisdn.ifEmpty { simNumber }
         val resolvedSource = when {
             providedMsisdn.isNotEmpty() -> JibeOtpFallback.MsisdnSource.MANUAL_ENTRY

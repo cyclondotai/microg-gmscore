@@ -18,6 +18,17 @@ import java.security.spec.ECGenParameterSpec
 import java.util.Base64
 
 class JibeProvisioningTest {
+    @Test fun standardAcsOverrideIsBoundToTheCurrentSim() {
+        val url = "https://config.rcs.mnc005.mcc208.pub.3gppnetwork.org/"
+        assertEquals(URI(url), JibeProvisioning.overrideAcsUrl(url, "20805"))
+        assertEquals(null, JibeProvisioning.overrideAcsUrl(url, "20806"))
+        assertEquals(null, JibeProvisioning.overrideAcsUrl(url))
+        for (bad in listOf(url + "other", url.replace("https:", "http:"),
+                url.replace(".org/", ".org:8443/"), url.replace("config.", "other."))) {
+            assertEquals(null, JibeProvisioning.overrideAcsUrl(bad, "20805"))
+        }
+    }
+
     @Test fun acsUrlDerivesJibeCloudHostFromSimOperator() {
         assertEquals(URI("https://rcs-acs-tmo-us.jibe.google.com/"), JibeProvisioning.acsUrl("310240"))
         assertEquals(URI("https://rcs-acs-tmo-us.jibe.google.com/"), JibeProvisioning.acsUrl("310260"))

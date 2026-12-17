@@ -116,12 +116,20 @@ internal object JibeProvisioning {
         return URI("https://config.rcs.mnc$mnc.mcc$mcc.jibecloud.net/")
     }
 
-    fun overrideAcsUrl(raw: String?): URI? {
+    fun overrideAcsUrl(raw: String?, simOperator: String? = null): URI? {
         val text = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val uri = runCatching { URI(if (text.endsWith("/")) text else "$text/") }.getOrNull() ?: return null
         val host = uri.host?.lowercase(Locale.US) ?: return null
         if (!uri.scheme.equals("https", true) || uri.userInfo != null || uri.rawQuery != null || uri.fragment != null) return null
-        if (!host.endsWith(".jibe.google.com") && !host.endsWith(".jibecloud.net")) return null
+        if (uri.port != -1 && uri.port != 443) return null
+        if (!host.endsWith(".jibe.google.com") && !host.endsWith(".jibecloud.net")) {
+            // Mode 3 may select only this line’s exact standard provisioning endpoint.
+            val operator = simOperator?.takeIf { it.matches(Regex("[0-9]{5,6}")) } ?: return null
+            val mcc = operator.take(3)
+            val mnc = operator.drop(3).padStart(3, '0')
+            if (mcc == "000" || host != "config.rcs.mnc$mnc.mcc$mcc.pub.3gppnetwork.org" ||
+                uri.rawPath != "/") return null
+        }
         return uri
     }
 
