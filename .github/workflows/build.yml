@@ -88,6 +88,9 @@ jobs:
       - name: "Test mobile assessment lab backend offline"
         if: matrix.target == 'Debug'
         run: "python3 -B -m unittest discover -s cyclon/testing/recaptcha-lab"
+      - name: "Test AuthZen / CryptAuth parity comparator offline"
+        if: matrix.target == 'Debug'
+        run: "python3 -B -m unittest discover -s cyclon/testing/authzen-lab"
       - name: "Test Cyclon health and license text pagination"
         run: "./gradlew :play-services-core:testMapboxDefaultDebugUnitTest"
       - name: "Test calendar sync and geofence transitions"

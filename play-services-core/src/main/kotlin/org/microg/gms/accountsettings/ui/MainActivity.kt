@@ -53,6 +53,7 @@ import org.microg.gms.accountsettings.ui.bridge.OcUiBridge
 import org.microg.gms.auth.AuthConstants
 import org.microg.gms.auth.gcm.ACTION_GCM_NOTIFY_COMPLETE
 import org.microg.gms.auth.gcm.EXTRA_GNOTS_IDENTIFIER
+import org.microg.gms.auth.gcm.EXTRA_OPEN_EXTERNALLY
 import org.microg.gms.auth.gcm.EXTRA_PROMPT_OPENED_DIRECT
 import org.microg.gms.auth.gcm.TwoStepEvent
 import org.microg.gms.auth.gcm.twoStepDiagnostics
@@ -150,6 +151,8 @@ private val SCREEN_ID_TO_URL = hashMapOf(
 private val ALLOWED_WEB_PREFIXES = setOf(
     "https://accounts.google.com/",
     "https://myaccount.google.com/",
+    "https://security.google.com/",
+    "https://access.workspace.google.com/",
     "https://one.google.com/",
     "https://myactivity.google.com/",
     "https://timeline.google.com/",
@@ -195,7 +198,10 @@ open class MainActivity : AppCompatActivity() {
         Log.d(TAG, "Invoked with ${intent.action} and extras ${intent?.extras?.keySet()?.sorted()}")
         super.onCreate(savedInstanceState)
 
-        val screenId = ACTION_TO_SCREEN_ID[intent.action] ?: intent?.getIntExtra(EXTRA_SCREEN_ID, -1)?.takeIf { it > 0 } ?: 1
+        val screenId = ACTION_TO_SCREEN_ID[intent.action]
+            ?: intent?.getIntExtra(EXTRA_SCREEN_ID, -1)?.takeIf { it > 0 }
+            ?: intent?.getStringExtra(EXTRA_SCREEN_ID)?.toIntOrNull()?.takeIf { it > 0 }
+            ?: 1
         val product = intent?.getStringExtra(EXTRA_SCREEN_MY_ACTIVITY_PRODUCT)
         val kidOnboardingParams = intent?.getStringExtra(EXTRA_SCREEN_KID_ONBOARDING_PARAMS)
         val screenUrl = intent?.getStringExtra(EXTRA_URL)
@@ -227,8 +233,21 @@ open class MainActivity : AppCompatActivity() {
             twoStepJournal()
             twoStepDiagnostics.event(TwoStepEvent.OPENED_DIRECT)
         }
+        // GNOTS URL notifications with useWebView=false route through PromptPageActivity so NOTIFICATION_STATUS_OPENED
+        // is reported on tap without a notification trampoline before handing off to the browser.
+        if (intent.getBooleanExtra(EXTRA_OPEN_EXTERNALLY, false) && !screenUrl.isNullOrBlank()) {
+            runCatching {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(screenUrl)).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                })
+            }.onFailure {
+                Log.w(TAG, "Failed to open external notification URL: ${it.javaClass.simpleName}")
+            }
+            finish()
+            return
+        }
 
-        if (screenId in SCREEN_ID_TO_URL) {
+        if (screenUrl != null || screenId in SCREEN_ID_TO_URL) {
             val screenUrl = screenUrl ?: SCREEN_ID_TO_URL[screenId]?.run {
                 if (screenId == 547 && !product.isNullOrEmpty()) {
                     replace("search", product)

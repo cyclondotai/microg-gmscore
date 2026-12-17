@@ -539,6 +539,14 @@
             android:readPermission="ai.cyclon.microg.permission.READ_PUSH_STATE"
             android:writePermission="ai.cyclon.microg.permission.READ_PUSH_STATE" />
 
+        <!-- Cyclon: single-writer Play services Instance ID owner in :persistent so default/:ui callers
+             (CryptAuth, AppCert) share one RSA keypair and token cache with GcmInGmsService and Constellation. -->
+        <provider
+            android:name="org.microg.gms.constellation.GmsInstanceIdProvider"
+            android:authorities="${applicationId}.cyclon.iid"
+            android:exported="false"
+            android:process=":persistent" />
+
         <service
             android:name="org.microg.gms.gcm.GcmInGmsService"
             android:exported="false"

@@ -19,6 +19,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
@@ -33,6 +34,7 @@ import androidx.core.content.ContextCompat
 import androidx.legacy.content.WakefulBroadcastReceiver
 import com.google.android.gms.R
 import org.microg.gms.accountsettings.ui.EXTRA_ACCOUNT_NAME
+import org.microg.gms.accountsettings.ui.EXTRA_URL
 import org.microg.gms.accountsettings.ui.KEY_NOTIFICATION_ID
 import org.microg.gms.accountsettings.ui.PromptPageActivity
 import org.microg.gms.auth.AuthConstants
@@ -41,6 +43,8 @@ import org.microg.gms.auth.authzen.dispatchAuthZenMessage
 import org.microg.gms.auth.authzen.isSecureGcmCandidate
 import org.microg.gms.common.Constants
 import org.microg.gms.common.ForegroundServiceContext
+import org.microg.gms.cryptauth.dumpCryptAuthSummary
+import org.microg.gms.cyclon.DeviceAccount
 import org.microg.gms.gcm.AuthHeaderInterceptor
 import org.microg.gms.gcm.DEFAULT_FLAGS
 import org.microg.gms.gcm.DeviceInfo
@@ -52,6 +56,7 @@ import org.microg.gms.gcm.GcmConstants
 import org.microg.gms.gcm.GmsConfig
 import org.microg.gms.gcm.GmsGnotsSetReadStatesRequest
 import org.microg.gms.gcm.GunsGmscoreApiServiceClient
+import org.microg.gms.gcm.NotificationChannelInfo
 import org.microg.gms.gcm.NotificationData
 import org.microg.gms.gcm.NotificationIdentifier
 import org.microg.gms.gcm.NotificationIdentifierList
@@ -82,6 +87,8 @@ private const val EXTRA_GNOTS_UNIQUE_ID = "org.microg.gms.gcm.GNOTS_UNIQUE_ID"
 private const val EXTRA_PROMPT_ACCOUNT = "org.microg.gms.gcm.PROMPT_ACCOUNT"
 /** Set on a page GmsCore opened without the owner's tap, so the page can record that it really opened. */
 const val EXTRA_PROMPT_OPENED_DIRECT = "org.microg.gms.gcm.PROMPT_OPENED_DIRECT"
+/** Set when a GNOTS URL notification prefers an external browser, so PromptPageActivity reports opened before launching ACTION_VIEW. */
+const val EXTRA_OPEN_EXTERNALLY = "org.microg.gms.gcm.OPEN_EXTERNALLY"
 
 /**
  * Google's page for a prompt, opened for the account the prompt was routed to, whatever the fetched extras name. All
@@ -106,6 +113,7 @@ internal fun Context.twoStepJournal(): TwoStepJournal = twoStepJournalInstance ?
 
 /** Prints the journal for `dumpsys` (McsService runs in the same persistent process); times are epoch milliseconds. */
 internal fun Context.dumpTwoStepJournal(writer: java.io.PrintWriter) {
+    runCatching { dumpCryptAuthSummary(writer) }
     writer.println("Google prompt route journal (Gms2FA), oldest first:")
     twoStepJournal().read().forEach { writer.println("  $it") }
 }
@@ -178,7 +186,7 @@ class GcmReceiverService : ReceiverService(TAG) {
             diagnostics = twoStepDiagnostics,
             enabled = { AuthPrefs.shouldReceiveTwoStepVerification(this) },
             accounts = {
-                accountManager.getAccountsByType(AuthConstants.DEFAULT_ACCOUNT_TYPE).map { it to accountManager.getUserData(it, AuthConstants.GOOGLE_USER_ID) }
+                DeviceAccount.googleAccounts(this).map { it to accountManager.getUserData(it, AuthConstants.GOOGLE_USER_ID) }
             },
             fetch = { account, tickle ->
                 val list = requestNotificationInfo(accountManager, account, tickle).notifications
@@ -213,15 +221,41 @@ class GcmReceiverService : ReceiverService(TAG) {
      */
     private fun showNotification(account: Account, notificationData: NotificationData, timeoutMillis: Long): ShowOutcome {
         val content = notificationData.content ?: return ShowOutcome(ShowResult.NOT_SHOWABLE)
-        val intentExtras = notificationData.intentActions?.primaryPayload?.extras ?: return ShowOutcome(ShowResult.NOT_SHOWABLE)
+        val target = resolveGnotsTarget(notificationData) ?: return ShowOutcome(ShowResult.NOT_SHOWABLE)
         if (!twoStepNotificationsAllowed()) return ShowOutcome(ShowResult.NOTIFICATIONS_BLOCKED)
         val notificationId = promptNotificationId(notificationData.identifier?.uniqueId) { notificationIdGenerator.incrementAndGet() }
         val identifier = notificationData.identifier?.let { Base64.encodeToString(it.encode(), DEFAULT_FLAGS) }
-        val pageExtras = intentExtras.map { it.key to it.value_ }
-        // Tapping the notification reports the prompt as opened and takes the notification down (MainActivity).
-        val tapIntent = promptPageIntent(account.name, pageExtras).apply {
-            putExtra(KEY_NOTIFICATION_ID, notificationId)
-            putExtra(EXTRA_GNOTS_IDENTIFIER, identifier)
+
+        val (tapIntent, directOpenIntent, autoOpen) = when (target) {
+            is GnotsTarget.PromptIntent -> {
+                val baseTap = promptPageIntent(account.name, target.extras).apply {
+                    putExtra(KEY_NOTIFICATION_ID, notificationId)
+                    putExtra(EXTRA_GNOTS_IDENTIFIER, identifier)
+                }
+                val baseDirect = promptPageIntent(account.name, target.extras)
+                Triple(baseTap, baseDirect, target.autoOpen)
+            }
+            is GnotsTarget.Url -> {
+                if (target.useWebView) {
+                    val extras = listOf(EXTRA_URL to target.url)
+                    val baseTap = promptPageIntent(account.name, extras).apply {
+                        putExtra(KEY_NOTIFICATION_ID, notificationId)
+                        putExtra(EXTRA_GNOTS_IDENTIFIER, identifier)
+                    }
+                    Triple(baseTap, promptPageIntent(account.name, extras), false)
+                } else {
+                    val extras = listOf(EXTRA_URL to target.url)
+                    val baseTap = promptPageIntent(account.name, extras).apply {
+                        putExtra(KEY_NOTIFICATION_ID, notificationId)
+                        putExtra(EXTRA_GNOTS_IDENTIFIER, identifier)
+                        putExtra(EXTRA_OPEN_EXTERNALLY, true)
+                    }
+                    val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(target.url)).apply {
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                    }
+                    Triple(baseTap, viewIntent, false)
+                }
+            }
         }
         val pendingIntent = PendingIntentCompat.getActivity(this, notificationId, tapIntent, PendingIntent.FLAG_UPDATE_CURRENT, false)
         val dismissIntent = Intent(ACTION_TWO_STEP_DISMISSED).apply {
@@ -232,26 +266,31 @@ class GcmReceiverService : ReceiverService(TAG) {
         }
         val deletePendingIntent = PendingIntentCompat.getBroadcast(this, notificationId, dismissIntent, PendingIntent.FLAG_UPDATE_CURRENT, false)
         val notificationManager = getSystemService(NotificationManager::class.java)
-        val presentation = promptPresentation(
-            interactive = getSystemService(PowerManager::class.java)?.isInteractive == true,
-            keyguardLocked = getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false,
-            fullScreenAllowed = fullScreenIntentAllowed(),
-            backgroundStartAllowed = checkSelfPermission(PERMISSION_START_ACTIVITIES_FROM_BACKGROUND) == PackageManager.PERMISSION_GRANTED,
-            channelAlerts = Build.VERSION.SDK_INT < 26 ||
-                (notificationManager?.getNotificationChannel(CHANNEL_ID)?.importance ?: 0) >= NotificationManager.IMPORTANCE_HIGH,
-            interruptionsAllowed = notificationManager?.currentInterruptionFilter.let {
-                it == NotificationManager.INTERRUPTION_FILTER_ALL || it == NotificationManager.INTERRUPTION_FILTER_UNKNOWN
-            },
-        )
+        val presentation = if (autoOpen) {
+            promptPresentation(
+                interactive = getSystemService(PowerManager::class.java)?.isInteractive == true,
+                keyguardLocked = getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false,
+                fullScreenAllowed = fullScreenIntentAllowed(),
+                backgroundStartAllowed = checkSelfPermission(PERMISSION_START_ACTIVITIES_FROM_BACKGROUND) == PackageManager.PERMISSION_GRANTED,
+                channelAlerts = Build.VERSION.SDK_INT < 26 ||
+                    (notificationManager?.getNotificationChannel(CHANNEL_ID)?.importance ?: 0) >= NotificationManager.IMPORTANCE_HIGH,
+                interruptionsAllowed = notificationManager?.currentInterruptionFilter.let {
+                    it == NotificationManager.INTERRUPTION_FILTER_ALL || it == NotificationManager.INTERRUPTION_FILTER_UNKNOWN
+                },
+            )
+        } else {
+            PromptPresentation(fullScreen = false, openNow = false)
+        }
+        val (notifTitle, notifText) = resolveNotificationText(content)
         val publicVersion = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(getString(R.string.cyclon_two_step_notification_public_title))
             .setContentText(getString(R.string.cyclon_two_step_notification_public_text))
             .setSmallIcon(R.drawable.ic_google_logo)
             .build()
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle(content.accountName)
-            .setContentText(content.description)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(content.description))
+            .setContentTitle(notifTitle)
+            .setContentText(notifText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(notifText))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(publicVersion)
@@ -267,7 +306,7 @@ class GcmReceiverService : ReceiverService(TAG) {
             .setSmallIcon(R.drawable.ic_google_logo)
         if (presentation.fullScreen) {
             // Its own request code (negative ids), so it does not replace the tap intent's extras.
-            val fullScreenIntent = PendingIntentCompat.getActivity(this, -notificationId, promptPageIntent(account.name, pageExtras), PendingIntent.FLAG_UPDATE_CURRENT, false)
+            val fullScreenIntent = PendingIntentCompat.getActivity(this, -notificationId, directOpenIntent, PendingIntent.FLAG_UPDATE_CURRENT, false)
             builder.setFullScreenIntent(fullScreenIntent, true)
         }
         try {
@@ -277,7 +316,7 @@ class GcmReceiverService : ReceiverService(TAG) {
         }
         // Android may still refuse the start without an error; the page records `opened_direct` when it really opens.
         val openAttempted = presentation.openNow && try {
-            startActivity(promptPageIntent(account.name, pageExtras).putExtra(EXTRA_PROMPT_OPENED_DIRECT, true))
+            startActivity(Intent(directOpenIntent).putExtra(EXTRA_PROMPT_OPENED_DIRECT, true))
             true
         } catch (e: Exception) {
             false
@@ -344,6 +383,20 @@ class GcmReceiverService : ReceiverService(TAG) {
                     sdkVersion(SDK_INT)
                     density(resources.displayMetrics.density)
                     timeZoneId(TimeZone.getDefault().id)
+                    if (Build.VERSION.SDK_INT >= 26) {
+                        val channels = runCatching {
+                            getSystemService(NotificationManager::class.java)?.notificationChannels.orEmpty().map { ch ->
+                                NotificationChannelInfo(
+                                    id = ch.id,
+                                    description = ch.description,
+                                    groupId = ch.group,
+                                    importance = ch.importance,
+                                    name = ch.name?.toString(),
+                                )
+                            }
+                        }.getOrDefault(emptyList())
+                        notificationChannels(channels)
+                    }
                 }.build())
                 notifications(notificationData.identifier?.let { listOf(it) } ?: emptyList())
             }.build())

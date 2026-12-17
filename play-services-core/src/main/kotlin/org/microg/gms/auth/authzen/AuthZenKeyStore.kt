@@ -286,7 +286,25 @@ internal class AuthZenKeyRegistry(private val storage: AuthZenStorage, private v
         else AuthZenAccountKeys(keys.generation, keys.publicKeyHandle, keys.keys, null) to true
     }
 
-    /** Server key directives: deactivate keeps a key decrypt-only, delete removes it. */
+    /** Server key directives: activate promotes an existing key, deactivate keeps it decrypt-only, delete removes it. */
+    fun activate(account: String, handle: ByteArray) = update(account) { keys ->
+        if (keys.keys.none { it.handle.contentEquals(handle) }) return@update keys to Unit
+        val alreadyOnlyActive = keys.keys.all {
+            if (it.handle.contentEquals(handle)) it.status == AuthZenKeyStatus.ACTIVE
+            else it.status == AuthZenKeyStatus.INACTIVE
+        }
+        if (alreadyOnlyActive) return@update keys to Unit
+        AuthZenAccountKeys(
+            keys.generation + 1,
+            keys.publicKeyHandle,
+            keys.keys.map {
+                val status = if (it.handle.contentEquals(handle)) AuthZenKeyStatus.ACTIVE else AuthZenKeyStatus.INACTIVE
+                AuthZenSymmetricKey(it.handle, it.type, it.material, status)
+            },
+            keys.pending,
+        ) to Unit
+    }
+
     fun deactivate(account: String, handle: ByteArray) = update(account) { keys ->
         AuthZenAccountKeys(keys.generation + 1, keys.publicKeyHandle, keys.keys.map {
             if (it.handle.contentEquals(handle)) AuthZenSymmetricKey(it.handle, it.type, it.material, AuthZenKeyStatus.INACTIVE) else it

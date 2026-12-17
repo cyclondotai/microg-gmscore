@@ -9,6 +9,43 @@ Tracking: [useoxygen/cyclon#842](https://github.com/useoxygen/cyclon/issues/842)
 
 Status: implemented and host-tested. Nothing in this document has been built into an image, installed, or accepted on a device. The native route was never run against Google.
 
+## GMS 26.45.31 Parity Update (CYC-316, 2026-12-16)
+
+Decompilation of Google Play services `26.45.31 (264531035)` and side-by-side inspection of stock Play services
+`26.34.67 (263467035)` (`cyclon/testing/authzen-lab/contract.md`) resolved the protocol unknowns above:
+
+- **Native AuthZen `replytx` / `synctx` is disabled in GMS 26.45.31 itself** (`TransactionReplyIntentOperation` logs
+  `"Calling server is disabled."` and zero `replytx`/`synctx` RPCs exist). Live Google sign-in prompts ("Is it you?")
+  are delivered through **GNOTS / Chime** (`gcmb=notifications` -> `GmsGnotsFetchByIdentifier` -> confirmation WebView).
+- **CryptAuth v2 `["PublicKey", "authzen"]` + `FeatureMetadata(AUTHZEN)` enrollment is still active in GMS 26.45.31**
+  and is now implemented at GMS parity in `org.microg.gms.cryptauth` (`CryptAuthCrypto`, `CryptAuthEnroller`,
+  `CryptAuthEnrollmentState`, `CryptAuthFlow`):
+  - Enrolls both `PublicKey` (`P256`, handle `"device_key"`) and `authzen` (`RAW256`, 32-byte handle with cleared MSB,
+    derived via ephemeral P-256 ECDH -> `SHA-256` -> HKDF-SHA256 `"CryptAuth Enrollment"` -> `"authzen"`).
+  - Attaches the exact 34-byte `FeatureMetadata(AUTHZEN)` (`0801121e1a1c0a16636f6d2e676f6f676c652e616e64726f69642e676d7312020802`)
+    and GMS's unified `745476177629` `gcm_registration_id` in `ClientAppMetadata`.
+  - Calls gRPC `/google.cryptauth.enrollment.v1.Enrollment/{SyncKeys,EnrollKeys}` for every visible Google account
+    (excluding Cyclon's hidden device account), committing the `authzen` key through `AuthZenKeyRegistry` and honoring
+    server `KeyAction` and `ClientDirective` scheduling.
+- **Unified GMS Instance ID:** `GcmInGmsService` (`745476177629`/`GCM`), Constellation (`745476177629` READ_ONLY +
+  project senders), CryptAuth (`16502139086`/`GCM`), and `AppCertManager` (`745476177629`/`DeviceKeyRequest`) now share
+  one persistent RSA-2048 Instance ID so `745476177629` registrations no longer overwrite each other on Google's server,
+  and `CMD=RST`/`RST_FULL`/`SYNC` immediately re-register GmsCore, Chime, and CryptAuth.
+- **GNOTS & Chime parity:** `TwoStepRoute` / `GcmReceiverService` now handle inline `content` pushes and field-5
+  `action` targets (`action.intent.intentPayload` Octarine intents and `action.metadata.actionUrl`) instead of dropping
+  them as `not_showable content=true`. Chime `MultiLoginUpdate` registers only visible Google accounts and includes
+  notification channels/groups, `userSerialNumber`, `representativeTargetId`, `internalTargetId`, and request-fingerprint
+  change detection.
+- **Parity harness:** see `cyclon/testing/authzen-lab/` (`compare.py`, `contract.md`, `README.md`) and host tests
+  (`CryptAuthParityTest`, `GnotsParityTest`, `ConstellationIidTokensTest`).
+- **Live device verification (`dev-06`, 2026-12-16, bind-mounted debug candidate):** verified against Google's live
+  `c2dm/register3`, `cryptauthenrollment.googleapis.com` (`SyncKeys` + `EnrollKeys` -> `enrolled_new_keys`, followed by
+  idempotent `synced_no_new_keys` on screenlock change and `CMD=SYNC` token recovery), Chime `MultiLoginUpdate`
+  (`status=1`, `representativeTargetId`, `internalTargetId`), `0 parity differences` in
+  `cyclon/testing/authzen-lab/compare.py`, and an end-to-end Google account-recovery prompt (`received` -> `matched` ->
+  `fetched` -> `shown` -> `opened_direct` -> "Yes, it's me" -> browser advanced past "Check your phone"). Signed system
+  delivery remains separate.
+
 ## Two routes
 
 | Route | What it is | State in this fork |

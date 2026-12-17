@@ -5,6 +5,7 @@
 
 package org.microg.gms.auth.gcm
 
+import org.microg.gms.gcm.NotificationContent
 import org.microg.gms.gcm.NotificationData
 
 /** GmsCore push messages for this route carry this `gcmb` body type. */
@@ -23,6 +24,64 @@ internal const val NOTIFICATION_FETCH_ATTEMPTS = 3
 internal const val NOTIFICATION_FETCH_DELAY_MILLIS = 500L
 
 internal enum class ShowResult { SHOWN, NOTIFICATIONS_BLOCKED, NOT_SHOWABLE }
+
+/**
+ * How a GNOTS notification opens when tapped (or immediately on arrival), matching GMS `26.45.31`
+ * `GunsIntentOperation.java:278-294,408-448` and `GunsNotificationChimeraActivity.java:124-142`:
+ * - [PromptIntent] with `autoOpen = true`: field 8 (`intentActions.primaryPayload`), immediate prompt confirmation.
+ * - [PromptIntent] with `autoOpen = false`: field 5.2 (`action.intent.intentPayload`), e.g. `OctarineWebviewActivity`.
+ * - [Url]: field 5.1 (`action.metadata`), opens in `PromptPageActivity` when `useWebView = true` else browser.
+ */
+internal sealed class GnotsTarget {
+    data class PromptIntent(
+        val extras: List<Pair<String?, String?>>,
+        val autoOpen: Boolean,
+    ) : GnotsTarget()
+
+    data class Url(
+        val url: String,
+        val useWebView: Boolean,
+    ) : GnotsTarget()
+}
+
+/**
+ * Resolves the launch target for a GNOTS [NotificationData], preferring field 8 (`intentActions.primaryPayload`)
+ * for immediate sign-in prompts, then field 5.2 (`action.intent.intentPayload`) and field 5.1 (`action.metadata.actionUrl`)
+ * so modern GNOTS security alerts and URL-target notifications are never dropped as `not_showable`.
+ */
+internal fun resolveGnotsTarget(notificationData: NotificationData): GnotsTarget? {
+    val primaryPayload = notificationData.intentActions?.primaryPayload
+    if (primaryPayload != null && primaryPayload.extras.isNotEmpty()) {
+        return GnotsTarget.PromptIntent(
+            extras = primaryPayload.extras.map { it.key to it.value_ },
+            autoOpen = true,
+        )
+    }
+    val actionIntent = notificationData.action?.intent?.intentPayload
+    if (actionIntent != null && actionIntent.extras.isNotEmpty()) {
+        return GnotsTarget.PromptIntent(
+            extras = actionIntent.extras.map { it.key to it.value_ },
+            autoOpen = false,
+        )
+    }
+    val actionMeta = notificationData.action?.metadata
+    val actionUrl = actionMeta?.actionUrl?.takeIf { it.isNotBlank() }
+    if (actionUrl != null) {
+        return GnotsTarget.Url(url = actionUrl, useWebView = actionMeta.value_ != false)
+    }
+    if (primaryPayload != null) {
+        return GnotsTarget.PromptIntent(extras = emptyList(), autoOpen = true)
+    }
+    return null
+}
+
+/** Resolves notification title and body text, keeping existing sign-in prompt text while supporting title-only alerts. */
+internal fun resolveNotificationText(content: NotificationContent): Pair<String?, String?> {
+    val title = content.accountName?.takeIf { it.isNotBlank() } ?: content.title?.takeIf { it.isNotBlank() }
+    val text = content.description?.takeIf { it.isNotBlank() }
+        ?: content.title?.takeIf { it.isNotBlank() && it != title }
+    return title to text
+}
 
 /**
  * What showing a prompt did. [fullScreen]: the notification carries a full-screen intent, so Android opens Google's
@@ -208,7 +267,12 @@ internal class TwoStepRoute<A>(
         }
         // Which local account (by position, not name) the prompt was for, so multi-account phones can be checked.
         diagnostics.event(TwoStepEvent.MATCHED, session, "index" to candidates.indexOfFirst { it.first == account }, "accounts" to candidates.size)
-        val fetched = fetchWithRetries(session, account, tickle) ?: return
+        // GMS GunsIntentOperation.java:1197: if the push already carries inline content (field 4), show it directly.
+        val fetched = if (tickle.content != null) {
+            GnotsFetch(listOf(tickle), pushTimeMillis)
+        } else {
+            fetchWithRetries(session, account, tickle) ?: return
+        }
         val serverTimeMillis = fetched.serverTimeMillis ?: pushTimeMillis
         diagnostics.event(TwoStepEvent.FETCHED, session, "count" to fetched.notifications.size)
         for (notification in fetched.notifications) {

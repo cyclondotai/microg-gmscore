@@ -26,6 +26,7 @@ import org.microg.gms.auth.AuthConstants
 import org.microg.gms.auth.AuthPrefs
 import org.microg.gms.auth.authzen.ui.AuthZenActivity
 import org.microg.gms.cryptauth.getCryptAuthUserKey
+import org.microg.gms.cyclon.DeviceAccount
 import org.microg.gms.gcm.GcmConstants
 import java.util.concurrent.Executors
 
@@ -73,7 +74,7 @@ internal fun Context.authZenRepository() = AuthZenRepository(authZenStorage(), C
 internal fun Context.authZenKeys() = AuthZenKeyRegistry(authZenStorage(), CryptAuthFileLock(this))
 
 private fun Context.googleAccounts(): List<String> =
-    AccountManager.get(this).getAccountsByType(AuthConstants.DEFAULT_ACCOUNT_TYPE).map { it.name }
+    DeviceAccount.googleAccounts(this).map { it.name }
 
 internal fun Context.authZenBlocker(): AuthZenBlocker? {
     if (!AuthZenFeature.enabled) return AuthZenBlocker.FEATURE_OFF

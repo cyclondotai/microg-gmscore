@@ -41,8 +41,15 @@ internal const val KEY_PROOF_SALT = "CryptAuth Key Proof"
 /**
  * P256 user key pair enrolled in the `PublicKey` key bundle. Google expects this key to exist
  * after answering a SyncKeys request with `keyCreation: ACTIVE`.
+ *
+ * Newly generated keys use the standard GMS handle `"device_key"` (`ahbg.java:183` and stock GMS
+ * `cryptauthkeys.db`). Legacy 2-line key files persisted before handle storage retain their
+ * SHA-256(keyMaterial) handle until rotated by the server.
  */
-internal class CryptAuthUserKey(val keyPair: KeyPair) {
+internal class CryptAuthUserKey(
+    val keyPair: KeyPair,
+    private val storedHandle: ByteArray? = CryptAuthCrypto.PUBLIC_KEY_DEFAULT_HANDLE.toByteArray(Charsets.UTF_8),
+) {
 
     /** Serialized SecureMessage `GenericPublicKey`, the format CryptAuth expects for P256 keys. */
     val keyMaterial: ByteArray by lazy {
@@ -56,7 +63,9 @@ internal class CryptAuthUserKey(val keyPair: KeyPair) {
         ).encode()
     }
 
-    val handle: ByteArray by lazy { MessageDigest.getInstance("SHA-256").digest(keyMaterial) }
+    val handle: ByteArray by lazy {
+        storedHandle?.copyOf() ?: MessageDigest.getInstance("SHA-256").digest(keyMaterial)
+    }
 
     /** ECDSA (SHA-256, DER encoded) signature over salt || random session id. */
     fun computeKeyProof(randomSessionId: ByteArray): ByteArray = Signature.getInstance("SHA256withECDSA").run {
@@ -66,26 +75,39 @@ internal class CryptAuthUserKey(val keyPair: KeyPair) {
         sign()
     }
 
-    /** Two Base64 lines: X.509 public key, then PKCS#8 private key. */
+    /** Three Base64 lines: X.509 public key, PKCS#8 private key, and key handle. */
     fun serialize(): String =
-        keyPair.public.encoded.toByteString().base64() + "\n" + keyPair.private.encoded.toByteString().base64() + "\n"
+        keyPair.public.encoded.toByteString().base64() + "\n" +
+            keyPair.private.encoded.toByteString().base64() + "\n" +
+            handle.toByteString().base64() + "\n"
 
     companion object {
-        fun generate(): CryptAuthUserKey =
-            CryptAuthUserKey(KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair())
+        fun generate(
+            handle: ByteArray = CryptAuthCrypto.PUBLIC_KEY_DEFAULT_HANDLE.toByteArray(Charsets.UTF_8),
+        ): CryptAuthUserKey =
+            CryptAuthUserKey(
+                KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair(),
+                handle.copyOf(),
+            )
 
-        /** @return `null` if [serialized] is not a key written by [serialize]. */
+        /** @return `null` if [serialized] is not a key written by [serialize] (supports legacy 2-line format). */
         fun deserialize(serialized: String): CryptAuthUserKey? = try {
             val lines = serialized.lines().filter { it.isNotBlank() }
-            if (lines.size != 2) null else {
+            if (lines.size !in 2..3) null else {
                 val publicKey = lines[0].decodeBase64() ?: return null
                 val privateKey = lines[1].decodeBase64() ?: return null
+                val handleBytes = if (lines.size == 3) {
+                    (lines[2].decodeBase64() ?: return null).toByteArray()
+                } else {
+                    null
+                }
                 val keyFactory = KeyFactory.getInstance("EC")
                 CryptAuthUserKey(
                     KeyPair(
                         keyFactory.generatePublic(X509EncodedKeySpec(publicKey.toByteArray())),
                         keyFactory.generatePrivate(PKCS8EncodedKeySpec(privateKey.toByteArray()))
-                    )
+                    ),
+                    handleBytes,
                 )
             }
         } catch (e: Exception) {
@@ -131,14 +153,30 @@ internal fun Context.getCryptAuthUserKey(accountName: String): CryptAuthUserKey?
  */
 internal fun Context.getOrCreateCryptAuthUserKey(accountName: String): CryptAuthUserKey = withCryptAuthLock("key", accountName, wait = true) {
     getCryptAuthUserKey(accountName) ?: CryptAuthUserKey.generate().also { key ->
-        val file = cryptAuthKeyFile(accountName)
-        val stream = file.startWrite()
-        try {
-            stream.write(key.serialize().toByteArray())
-            file.finishWrite(stream)
-        } catch (e: Exception) {
-            file.failWrite(stream)
-            throw e
-        }
+        saveCryptAuthUserKeyLocked(accountName, key)
     }
 }!!
+
+internal fun Context.saveCryptAuthUserKey(accountName: String, key: CryptAuthUserKey) {
+    withCryptAuthLock("key", accountName, wait = true) {
+        saveCryptAuthUserKeyLocked(accountName, key)
+    }
+}
+
+private fun Context.saveCryptAuthUserKeyLocked(accountName: String, key: CryptAuthUserKey) {
+    val file = cryptAuthKeyFile(accountName)
+    val stream = file.startWrite()
+    try {
+        stream.write(key.serialize().toByteArray())
+        file.finishWrite(stream)
+    } catch (e: Exception) {
+        file.failWrite(stream)
+        throw e
+    }
+}
+
+internal fun Context.deleteCryptAuthUserKey(accountName: String) {
+    withCryptAuthLock("key", accountName, wait = true) {
+        cryptAuthKeyFile(accountName).delete()
+    }
+}

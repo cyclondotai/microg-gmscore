@@ -218,7 +218,10 @@ class TwoStepRouteTest {
         val ready = TwoStepReadiness(true, true, SelfRegistration.ALLOWED, true, 2, 2, true, true)
         ready.log(diagnostics)
         assertEquals(listOf("readiness"), events())
-        assertEquals("event=readiness pref=true gcm=true self_registration=allowed gms_registered=true accounts=2 chime_registered=2 notifications=true channel=true", logs.single())
+        assertEquals(
+            "event=readiness pref=true gcm=true self_registration=allowed gms_registered=true iid_aligned=true accounts=2 chime_registered=2 cryptauth_enrolled=0 notifications=true channel=true",
+            logs.single(),
+        )
 
         logs.clear()
         ready.copy(chimeRegisteredAccounts = 0).log(diagnostics)

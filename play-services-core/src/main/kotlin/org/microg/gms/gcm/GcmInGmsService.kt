@@ -26,6 +26,7 @@ import androidx.legacy.content.WakefulBroadcastReceiver
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.google.android.gms.BuildConfig
+import cryptauthv2.ClientMetadata
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.microg.gms.auth.AuthConstants
@@ -42,6 +43,11 @@ import org.microg.gms.auth.gcm.twoStepNotificationsAllowed
 import org.microg.gms.checkin.LastCheckinInfo
 import org.microg.gms.common.Constants
 import org.microg.gms.common.ForegroundServiceContext
+import org.microg.gms.constellation.ConstellationIidTokens
+import org.microg.gms.constellation.DEFAULT_IID_SCOPE
+import org.microg.gms.cryptauth.cryptAuthEnrolledAccountCount
+import org.microg.gms.cryptauth.ensureAllAccountsCryptAuthEnrolled
+import org.microg.gms.cyclon.DeviceAccount
 import org.microg.gms.gcm.registeration.ChimeGmsRegistrationHelper
 import org.microg.gms.profile.ProfileManager
 
@@ -124,12 +130,22 @@ class GcmInGmsService : LifecycleService() {
         }
         Log.d(TAG, "handleIntent: action: $action")
         when (action) {
-            ACTION_GCM_REGISTER_ALL_ACCOUNTS -> updateLocalAccountGroups(explicit = true)
-            ACTION_GCM_CONNECTED -> updateLocalAccountGroups(explicit = false)
+            ACTION_GCM_REGISTER_ALL_ACCOUNTS -> updateLocalAccountGroups(
+                explicit = true,
+                cryptAuthReason = ClientMetadata.InvocationReason.ADDRESS_CHANGE,
+            )
+            ACTION_GCM_CONNECTED -> updateLocalAccountGroups(
+                explicit = false,
+                cryptAuthReason = ClientMetadata.InvocationReason.INITIALIZATION,
+            )
             ACTION_GCM_REGISTER_ACCOUNT -> {
                 val accountName = intent.getStringExtra(KEY_GCM_REGISTER_ACCOUNT_NAME) ?: return
-                val account = accountManager?.getAccountsByType(AuthConstants.DEFAULT_ACCOUNT_TYPE)?.find { it.name == accountName } ?: return
-                updateLocalAccountGroups(account, explicit = true)
+                val account = DeviceAccount.googleAccounts(this).find { it.name == accountName } ?: return
+                updateLocalAccountGroups(
+                    account = account,
+                    explicit = true,
+                    cryptAuthReason = ClientMetadata.InvocationReason.NEW_ACCOUNT,
+                )
             }
         }
         logTwoStepReadiness()
@@ -141,6 +157,11 @@ class GcmInGmsService : LifecycleService() {
         twoStepJournal()
         val database = GcmDatabase(this@GcmInGmsService)
         val app = try { database.getApp(Constants.GMS_PACKAGE_NAME) } finally { database.close() }
+        val regId = sp?.getString(KEY_GCM_REG_ID, null)
+        val iid = runCatching { ConstellationIidTokens.get(this@GcmInGmsService) }.getOrNull()
+        val cached745 = iid?.cachedToken(GMS_GCM_REGISTER_SENDER, GMS_GCM_REGISTER_SCOPE)?.token
+        val iidAligned = regId != null && cached745 != null && regId == cached745 &&
+            iid.instanceId().let { regId.startsWith("$it:") }
         TwoStepReadiness(
             prefOn = true,
             gcmEnabled = GcmPrefs.get(this@GcmInGmsService).isEnabled,
@@ -150,10 +171,12 @@ class GcmInGmsService : LifecycleService() {
                 else -> SelfRegistration.DENIED
             },
             gmsRegistered = !checkGmsGcmStatus(),
-            accounts = accountManager?.getAccountsByType(AuthConstants.DEFAULT_ACCOUNT_TYPE)?.size ?: 0,
+            accounts = DeviceAccount.googleAccounts(this@GcmInGmsService).size,
             chimeRegisteredAccounts = chimeGmsRegistrationHelper.registeredAccountCount(),
             notificationsAllowed = twoStepNotificationsAllowed(),
             channelAllowed = twoStepChannelAllowed(),
+            iidAligned = iidAligned,
+            cryptAuthEnrolledAccounts = cryptAuthEnrolledAccountCount(),
         ).log(twoStepDiagnostics)
     }
 
@@ -190,79 +213,99 @@ class GcmInGmsService : LifecycleService() {
         sendOrderedBroadcast(intent, null)
     }
 
-    private suspend fun updateLocalAccountGroups(account: Account? = null, explicit: Boolean) {
+    private suspend fun updateLocalAccountGroups(
+        account: Account? = null,
+        explicit: Boolean,
+        cryptAuthReason: ClientMetadata.InvocationReason = ClientMetadata.InvocationReason.INITIALIZATION,
+    ) {
         val regId = sp?.getString(KEY_GCM_REG_ID, null) ?: return
         // Accounts are registered for prompt notifications only while the owner wants prompts. Turning the setting off
         // stops new registrations; existing ones are not withdrawn (see docs/google-prompt.md), and prompts that still
         // arrive are dropped at the receiver.
-        val accounts = if (AuthPrefs.shouldReceiveTwoStepVerification(this)) {
+        val twoStepOn = AuthPrefs.shouldReceiveTwoStepVerification(this)
+        val accounts = if (twoStepOn) {
             chimeGmsRegistrationHelper.handleRegistration(regId, explicit = explicit)
         } else emptyList()
         if (accounts.isNotEmpty()) {
             accounts.forEach { updateGroupsWithAccount(it, regId) }
-            return
+        } else {
+            val localGoogleAccounts = DeviceAccount.googleAccounts(this)
+            val accountList = sp?.getString(KEY_GCM_REG_ACCOUNT_LIST, null)
+            if (account != null && accountList?.contains(account.name) != true) {
+                updateGroupsWithAccount(account, regId)
+            } else {
+                val needRegisterAccounts = if (accountList == null) localGoogleAccounts.toList() else localGoogleAccounts.filter { !accountList.contains(it.name) }
+                if (needRegisterAccounts.isNotEmpty()) {
+                    Log.d(TAG, "updateLocalAccountGroups: ${needRegisterAccounts.size} account group(s) to update")
+                    needRegisterAccounts.forEach { updateGroupsWithAccount(it, regId) }
+                }
+            }
         }
-        val localGoogleAccounts = accountManager?.getAccountsByType(AuthConstants.DEFAULT_ACCOUNT_TYPE) ?: return
-        val accountList = sp?.getString(KEY_GCM_REG_ACCOUNT_LIST, null)
-        if (account != null && accountList?.contains(account.name) != true) {
-            updateGroupsWithAccount(account, regId)
-            return
+        // Keep CryptAuth v2 enrollment (PublicKey + authzen + FeatureMetadata(AUTHZEN)) aligned with the
+        // unified 745476177629 regId for every visible Google account (GMS 26.45.31 parity).
+        if (twoStepOn) {
+            runCatching {
+                ensureAllAccountsCryptAuthEnrolled(
+                    gcmRegId = regId,
+                    invocationReason = cryptAuthReason,
+                    force = false,
+                )
+            }.onFailure {
+                Log.w(TAG, "updateLocalAccountGroups: CryptAuth upkeep failed: ${it.javaClass.simpleName}")
+            }
         }
-        val needRegisterAccounts = if (accountList == null) localGoogleAccounts.toList() else localGoogleAccounts.filter { !accountList.contains(it.name) }
-        if (needRegisterAccounts.isEmpty()) return
-        Log.d(TAG, "updateLocalAccountGroups: ${needRegisterAccounts.size} account group(s) to update")
-        needRegisterAccounts.forEach { updateGroupsWithAccount(it, regId) }
     }
 
     /**
-     * Registers GmsCore for Google's notification sender, then broadcasts [followUp] so accounts get registered for
-     * the new id. While the two-step setting is on, GmsCore's own push permission is granted here when microG has not
-     * asked yet (a permission dialog cannot open from this background service; see [mayGrantOwnPushPermission]); an
-     * explicit grant or denial in microG's push settings is kept, and with the setting off microG's usual check
-     * applies. [followUp] is only sent when the registration is complete, so a failed write cannot loop.
+     * Registers GmsCore for Google's notification sender through Play services' unified Instance ID
+     * ([ConstellationIidTokens]), then broadcasts [followUp] so accounts get registered for the new id.
+     * Sharing the unified Instance ID keeps `GcmInGmsService`, Chime, CryptAuth, and Constellation's `READ_ONLY`
+     * `745476177629` registration on the exact same `<InstanceID>:...` token (GMS `dbvc` parity).
      */
     private suspend fun registerGcmInGms(context: Context, followUp: Intent) {
-        Log.i(TAG, "Registering GMS $GMS_GCM_REGISTER_SENDER")
+        Log.i(TAG, "Registering GMS $GMS_GCM_REGISTER_SENDER via unified Instance ID")
+        val prevRegId = sp?.getString(KEY_GCM_REG_ID, null)
         val regId = withContext(Dispatchers.IO) {
-            val request = RegisterRequest().build(context)
-                .checkin(LastCheckinInfo.read(context))
-                .app(Constants.GMS_PACKAGE_NAME, Constants.GMS_PACKAGE_SIGNATURE_SHA1, BuildConfig.VERSION_CODE)
-                .sender(GMS_GCM_REGISTER_SENDER)
-                .extraParam("subscription", GMS_GCM_REGISTER_SUBSCRIPTION)
-                .extraParam("X-subscription", GMS_GCM_REGISTER_SUBSCRIPTION)
-                .extraParam("subtype", GMS_GCM_REGISTER_SUBTYPE)
-                .extraParam("X-subtype", GMS_GCM_REGISTER_SUBTYPE)
-                .extraParam("scope", GMS_GCM_REGISTER_SCOPE)
             val gcmDatabase = GcmDatabase(context)
             try {
                 grantOwnPushPermissionIfAbsent(
                     gcmDatabase,
-                    packageName = request.app,
+                    packageName = Constants.GMS_PACKAGE_NAME,
                     gmsPackageName = Constants.GMS_PACKAGE_NAME,
                     twoStepOn = AuthPrefs.shouldReceiveTwoStepVerification(context),
                     gcmEnabled = GcmPrefs.get(context).isEnabled,
                 )
-                ensureAppRegistrationAllowed(context, gcmDatabase, request.app)
-                completeRegisterRequest(context, gcmDatabase, request).getString(GcmConstants.EXTRA_REGISTRATION_ID)
+                ensureAppRegistrationAllowed(context, gcmDatabase, Constants.GMS_PACKAGE_NAME)
+                val iid = ConstellationIidTokens.get(context)
+                val currentAndroidId = LastCheckinInfo.read(context).androidId
+                val existingCached = iid.cachedToken(GMS_GCM_REGISTER_SENDER, GMS_GCM_REGISTER_SCOPE, currentAndroidId)
+                // Force a fresh token only if our stored regId matches the cached token and the 7-day timer elapsed.
+                val forceRefresh = existingCached != null && existingCached.token == prevRegId && isRegTimeExpired()
+                val token = iid.token(GMS_GCM_REGISTER_SENDER, GMS_GCM_REGISTER_SCOPE, forceRefresh = forceRefresh).token
+                gcmDatabase.noteAppRegistered(Constants.GMS_PACKAGE_NAME, Constants.GMS_PACKAGE_SIGNATURE_SHA1, token)
+                token
             } finally {
                 gcmDatabase.close()
             }
         }
-        if (regId == null) {
+        if (regId.isEmpty()) {
             Log.w(TAG, "registerGcmInGms: no registration id")
             return
         }
+        val regIdChanged = prevRegId != regId
         val sharedPreferencesEditor = sp?.edit()
         sharedPreferencesEditor?.putLong(KEY_GCM_ANDROID_ID, LastCheckinInfo.read(context).androidId)
         sharedPreferencesEditor?.putString(KEY_GCM_REG_ID, regId)
         sharedPreferencesEditor?.putString(KEY_GCM_REG_SENDER, GMS_GCM_REGISTER_SENDER)
         sharedPreferencesEditor?.putLong(KEY_GCM_REG_TIME, System.currentTimeMillis())
-        sharedPreferencesEditor?.remove(KEY_GCM_REG_ACCOUNT_LIST)
-        chimeGmsRegistrationHelper.resetAllData()
+        if (regIdChanged) {
+            sharedPreferencesEditor?.remove(KEY_GCM_REG_ACCOUNT_LIST)
+            chimeGmsRegistrationHelper.resetAllData()
+        }
         if (sharedPreferencesEditor?.commit() != true || checkGmsGcmStatus()) {
             Log.w(TAG, "Failed to write GMS registration")
         } else {
-            Log.d(TAG, "registerGcmInGms: sendBroadcast: ${followUp.action}")
+            Log.d(TAG, "registerGcmInGms: sendBroadcast: ${followUp.action} (changed=$regIdChanged)")
             Intent(followUp.action).apply {
                 setPackage(Constants.GMS_PACKAGE_NAME)
                 putExtras(followUp)
@@ -270,13 +313,23 @@ class GcmInGmsService : LifecycleService() {
         }
     }
 
+    private fun isRegTimeExpired(): Boolean {
+        val regTime = sp?.getLong(KEY_GCM_REG_TIME, 0) ?: 0L
+        return regTime + GCM_GMS_REG_REFRESH_S * 1000 < System.currentTimeMillis()
+    }
+
     private fun checkGmsGcmStatus(): Boolean {
         val targetId = LastCheckinInfo.read(this).androidId
         val regSender = sp?.getString(KEY_GCM_REG_SENDER, null)
         val regId = sp?.getString(KEY_GCM_REG_ID, null)
         val androidId = sp?.getLong(KEY_GCM_ANDROID_ID, 0)
-        val regTime = sp?.getLong(KEY_GCM_REG_TIME, 0) ?: 0L
-        return targetId != androidId || regSender == null || regId == null || regTime + GCM_GMS_REG_REFRESH_S * 1000 < System.currentTimeMillis()
+        if (targetId != androidId || regSender == null || regId == null || isRegTimeExpired()) return true
+        // Migrate legacy no-appid regIds and resync immediately after Instance ID reset/rotation.
+        val iid = runCatching { ConstellationIidTokens.get(this) }.getOrNull() ?: return false
+        val expectedPrefix = "${iid.instanceId()}:"
+        if (!regId.startsWith(expectedPrefix)) return true
+        val cached745 = iid.cachedToken(GMS_GCM_REGISTER_SENDER, DEFAULT_IID_SCOPE, targetId)
+        return cached745 == null || cached745.token != regId
     }
 }
 
