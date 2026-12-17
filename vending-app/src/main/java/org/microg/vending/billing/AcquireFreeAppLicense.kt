@@ -58,11 +58,15 @@ internal fun extractFreeAppPurchaseParameters(
 private suspend fun safeErrorSummary(error: Exception): String = when (error) {
     is ClientRequestException -> {
         val status = error.response.status.value
-        val detail = runCatching {
+        val detail = try {
             val body = error.response.readBytes()
             val message = GoogleApiResponse.ADAPTER.decode(body).commands?.displayErrorMessage
             message?.replace(Regex("\\s+"), " ")?.trim()?.take(160)
-        }.getOrNull()?.takeIf { it.isNotBlank() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }?.takeIf { it.isNotBlank() }
         if (detail != null) "HTTP $status: $detail" else "HTTP $status"
     }
     else -> error.javaClass.simpleName
@@ -105,7 +109,8 @@ internal suspend fun acquireFreeAppLicenseWithTransport(
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        Log.w(TAG, "acquireFreeAppLicense: purchase failed (${safeErrorSummary(e)})")
+        val errorSummary = safeErrorSummary(e)
+        Log.w(TAG, "acquireFreeAppLicense: purchase failed ($errorSummary)")
         if (isDeviceConfigRetryable(e)) {
             val deviceConfigResultToken = try {
                 uploadConfig(headers)
@@ -138,7 +143,7 @@ internal suspend fun acquireFreeAppLicenseWithTransport(
                 return false
             }
         } else {
-            Log.e(TAG, "Unable to auto-purchase $packageName: purchase request failed (${safeErrorSummary(e)})")
+            Log.e(TAG, "Unable to auto-purchase $packageName: purchase request failed ($errorSummary)")
             return false
         }
     }

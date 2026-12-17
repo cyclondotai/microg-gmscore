@@ -5,12 +5,18 @@
 
 package com.android.vending.licensing
 
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
 class LicensingFallbackTest {
 
     @Test
@@ -122,5 +128,77 @@ class LicensingFallbackTest {
         )
 
         assertEquals(NOT_LICENSED, result?.result)
+    }
+
+    @Test
+    fun transportErrorsSkipAutoPurchaseOnBothPersonalAndAnonymous() = runBlocking {
+        var personalAcquireCalled = false
+        var anonAcquireCalled = false
+        val result = resolveLicenseWithAnonymousFallback(
+            accounts = listOf("user@example.com"),
+            purchaseFreeApps = true,
+            checkAccount = { ErrorResponse(ERROR_CONTACTING_SERVER) },
+            acquireFreeApp = {
+                personalAcquireCalled = true
+                true
+            },
+            getAnonymousSession = { "anon-session" },
+            invalidateAnonymousSession = {},
+            checkAnonymous = { ErrorResponse(ERROR_CONTACTING_SERVER) },
+            acquireAnonymousFreeApp = {
+                anonAcquireCalled = true
+                true
+            },
+        )
+
+        assertFalse("Personal transport error must not trigger auto-purchase", personalAcquireCalled)
+        assertFalse("Anonymous transport error must not trigger auto-purchase", anonAcquireCalled)
+        assertEquals(ERROR_CONTACTING_SERVER, result?.result)
+    }
+
+    @Test
+    fun secondAnonymous401InvalidatesRefreshedSessionAndSkipsAcquire() = runBlocking {
+        val invalidated = mutableListOf<String>()
+        var acquireCalled = false
+        val result = resolveLicenseWithAnonymousFallback<String, String>(
+            accounts = emptyList(),
+            purchaseFreeApps = true,
+            checkAccount = { error("unused") },
+            acquireFreeApp = { error("unused") },
+            getAnonymousSession = { forceRefresh ->
+                if (forceRefresh) "refreshed-session" else "stale-session"
+            },
+            invalidateAnonymousSession = { invalidated.add(it) },
+            checkAnonymous = { throw LicenseAuthExpiredException() },
+            acquireAnonymousFreeApp = {
+                acquireCalled = true
+                true
+            },
+        )
+
+        assertEquals(listOf("stale-session", "refreshed-session"), invalidated)
+        assertFalse(acquireCalled)
+        assertEquals(ERROR_CONTACTING_SERVER, result?.result)
+    }
+
+    @Test
+    fun hungPersonalPhaseTimesOutAndReachesAnonymousFallback() = runBlocking {
+        val result = resolveLicenseWithAnonymousFallback(
+            accounts = listOf("hung@example.com"),
+            purchaseFreeApps = true,
+            checkAccount = {
+                delay(5_000L)
+                ErrorResponse(NOT_LICENSED)
+            },
+            acquireFreeApp = { false },
+            getAnonymousSession = { "anon-session" },
+            invalidateAnonymousSession = {},
+            checkAnonymous = { V2Response(LICENSED, "anon-after-timeout-jwt") },
+            acquireAnonymousFreeApp = { false },
+            personalPhaseTimeoutMs = 50L,
+        )
+
+        assertEquals(LICENSED, result?.result)
+        assertEquals("anon-after-timeout-jwt", (result as V2Response).jwt)
     }
 }

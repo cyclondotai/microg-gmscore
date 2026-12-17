@@ -19,6 +19,7 @@ import com.android.vending.VendingPreferences.isLicensingEnabled
 import com.android.vending.VendingPreferences.isLicensingPurchaseFreeAppsEnabled
 import com.google.android.finsky.DefaultAuroraAnonymousAuth
 import com.google.android.finsky.orderPlayIntegrityAccountNames
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -67,9 +68,15 @@ class LicensingService : Service() {
         ) {
             val callingUid = getCallingUid()
             serviceScope.launch {
-                Log.v(TAG, "checkLicense($nonce, $packageName)")
-
-                val response = checkLicenseCommon(packageName, callingUid, V1Parameters(nonce))
+                val response = try {
+                    Log.v(TAG, "checkLicense($nonce, $packageName)")
+                    checkLicenseCommon(packageName, callingUid, V1Parameters(nonce))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    Log.e(TAG, "Unexpected error during checkLicense($packageName)", e)
+                    ErrorResponse(ERROR_CONTACTING_SERVER)
+                }
 
                 /* If a license is found, it is now stored in `lastResponse`. Otherwise, it now contains
                  * an error. In either case, we should send it to the application.
@@ -95,9 +102,15 @@ class LicensingService : Service() {
         ) {
             val callingUid = getCallingUid()
             serviceScope.launch {
-                Log.v(TAG, "checkLicenseV2($packageName, $extraParams)")
-
-                val response = checkLicenseCommon(packageName, callingUid, V2Parameters)
+                val response = try {
+                    Log.v(TAG, "checkLicenseV2($packageName, $extraParams)")
+                    checkLicenseCommon(packageName, callingUid, V2Parameters)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    Log.e(TAG, "Unexpected error during checkLicenseV2($packageName)", e)
+                    null
+                }
 
                 /*
                  * Suppress failures on V2. V2 is commonly used by free apps whose checker
@@ -228,7 +241,13 @@ class LicensingService : Service() {
 
             if (accounts.isEmpty() && (result == null || !isAcceptedLicenseResult(result.result))) {
                 handleNoAccounts(packageName, packageManager)
-                return null
+                // Preserve completed V1 responses (or transport error) so V1 clients aren't
+                // stranded without a callback; keep V2 negative suppression separate.
+                return if (request is V1Parameters) {
+                    result ?: ErrorResponse(ERROR_CONTACTING_SERVER)
+                } else {
+                    null
+                }
             }
 
             return result
@@ -255,6 +274,14 @@ class LicensingService : Service() {
         }
     }
 
+    override fun onCreate() {
+        super.onCreate()
+        ensureInitialized(this)
+        accountManager = AccountManager.get(this)
+        httpClient = HttpClient()
+        refreshAndroidId()
+    }
+
     override fun onBind(intent: Intent): IBinder {
         ensureInitialized(this)
 
@@ -262,6 +289,14 @@ class LicensingService : Service() {
             return backgroundLicenseService
         }
 
+        if (androidId == null) {
+            refreshAndroidId()
+        }
+
+        return mLicenseService
+    }
+
+    private fun refreshAndroidId() {
         runCatching {
             contentResolver.query(
                 CHECKIN_SETTINGS_PROVIDER,
@@ -275,10 +310,6 @@ class LicensingService : Service() {
                 }
             }
         }
-        accountManager = AccountManager.get(this)
-        httpClient = HttpClient()
-
-        return mLicenseService
     }
 
     override fun onDestroy() {

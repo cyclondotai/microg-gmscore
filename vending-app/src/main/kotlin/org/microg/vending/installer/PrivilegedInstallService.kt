@@ -12,6 +12,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.IntentSender
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.os.Binder
@@ -30,9 +31,10 @@ import java.util.UUID
  *
  * Only callers holding `android.permission.INSTALL_PACKAGES` (e.g. Cyclon's preinstalled Aurora Store)
  * may bind or invoke this service. Because `com.android.vending` creates and commits the
- * `PackageInstaller.Session`, Android records `com.android.vending` as the initiating, installing,
- * and update-owner package, satisfying Play Pairip local installer checks (including API 30+
- * `useInitiatingPackageForLocalCheck`) without interactive dialogs or background activity launches.
+ * `PackageInstaller.Session`, Android records `com.android.vending` as the initiating and
+ * installing package (and update owner on fresh installs), satisfying Play Pairip local installer
+ * checks (including API 30+ `useInitiatingPackageForLocalCheck`) without interactive dialogs or
+ * background activity launches.
  */
 @RequiresApi(21)
 class PrivilegedInstallService : Service() {
@@ -45,7 +47,10 @@ class PrivilegedInstallService : Service() {
         override fun onCreated(sessionId: Int) {}
         override fun onBadgingChanged(sessionId: Int) {}
         override fun onActiveChanged(sessionId: Int, active: Boolean) {}
-        override fun onFinished(sessionId: Int, success: Boolean) {}
+
+        override fun onFinished(sessionId: Int, success: Boolean) {
+            broker.onSessionFinished(sessionId, success)
+        }
 
         override fun onProgressChanged(sessionId: Int, progress: Float) {
             broker.onSessionProgress(sessionId, progress)
@@ -80,6 +85,7 @@ class PrivilegedInstallService : Service() {
             splitFds: Array<out ParcelFileDescriptor?>?,
             splitSizes: LongArray?,
             totalSize: Long,
+            statusReceiver: IntentSender?,
             callback: IPrivilegedInstallCallback?,
         ) {
             try {
@@ -132,7 +138,7 @@ class PrivilegedInstallService : Service() {
             Log.i(TAG, "Accepted privileged install for $pkg (vc=$versionCode, splits=${splits.size}, totalSize=$totalSize)")
             val identity = Binder.clearCallingIdentity()
             try {
-                broker.install(pkg, totalSize, splits, callback)
+                broker.install(pkg, totalSize, splits, callback, statusReceiver)
             } finally {
                 Binder.restoreCallingIdentity(identity)
             }
@@ -160,6 +166,7 @@ class PrivilegedInstallService : Service() {
                     setPackage(packageName)
                     putExtra(EXTRA_NONCE, receiverNonce)
                     putExtra(EXTRA_PACKAGE_NAME, pkg)
+                    addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
                 }
                 PendingIntentCompat.getBroadcast(
                     this,

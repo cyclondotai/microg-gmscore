@@ -9,9 +9,10 @@ import android.os.RemoteException
 import android.util.Log
 import com.android.vending.AUTH_TOKEN_SCOPE
 import com.android.vending.buildRequestHeaders
-import com.android.vending.getAuthToken
+import com.google.android.finsky.getAuthTokenForAccount
 import io.ktor.client.plugins.ClientRequestException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withTimeoutOrNull
 import org.microg.vending.billing.core.HttpClient
 import org.microg.vending.billing.proto.GoogleApiResponse
 import java.io.IOException
@@ -106,8 +107,12 @@ suspend fun HttpClient.checkLicense(
 ) : LicenseResponse {
 
     val auth = try {
-        getAuthToken(accountManager, account, AUTH_TOKEN_SCOPE)
-            .getString(AccountManager.KEY_AUTHTOKEN)
+        getAuthTokenForAccount(
+            accountManager = accountManager,
+            account = account,
+            authTokenType = AUTH_TOKEN_SCOPE,
+            timeoutMs = LICENSE_AUTH_TOKEN_TIMEOUT_MS,
+        )
     } catch (e: CancellationException) {
         throw e
     } catch (e: AuthenticatorException) {
@@ -175,6 +180,9 @@ internal suspend fun HttpClient.checkLicenseWithToken(
     }
 }
 
+internal const val LICENSE_AUTH_TOKEN_TIMEOUT_MS = 15_000L
+internal const val PERSONAL_PHASE_TIMEOUT_MS = 45_000L
+
 internal fun isAcceptedLicenseResult(result: Int): Boolean =
     result == LICENSED || result == LICENSED_OLD_KEY || result == ERROR_NOT_MARKET_MANAGED
 
@@ -187,14 +195,20 @@ internal suspend fun <A, S> resolveLicenseWithAnonymousFallback(
     invalidateAnonymousSession: suspend (S) -> Unit,
     checkAnonymous: suspend (S) -> LicenseResponse,
     acquireAnonymousFreeApp: suspend (S) -> Boolean,
+    personalPhaseTimeoutMs: Long = PERSONAL_PHASE_TIMEOUT_MS,
 ): LicenseResponse? {
     val personalResponse = if (accounts.isNotEmpty()) {
-        resolveLicenseAcrossAccounts(
-            accounts = accounts,
-            purchaseFreeApps = purchaseFreeApps,
-            checkAccount = checkAccount,
-            acquireFreeApp = acquireFreeApp,
-        )
+        withTimeoutOrNull(personalPhaseTimeoutMs) {
+            resolveLicenseAcrossAccounts(
+                accounts = accounts,
+                purchaseFreeApps = purchaseFreeApps,
+                checkAccount = checkAccount,
+                acquireFreeApp = acquireFreeApp,
+            )
+        } ?: run {
+            Log.w(TAG, "Personal account license phase timed out after ${personalPhaseTimeoutMs}ms; falling back to anonymous session")
+            ErrorResponse(ERROR_CONTACTING_SERVER)
+        }
     } else {
         null
     }
@@ -230,6 +244,10 @@ internal suspend fun <A, S> resolveLicenseWithAnonymousFallback(
             checkAnonymous(session)
         } catch (retryError: CancellationException) {
             throw retryError
+        } catch (_: LicenseAuthExpiredException) {
+            invalidateAnonymousSession(session)
+            Log.w(TAG, "Anonymous license check rejected after session refresh (HTTP 401)")
+            ErrorResponse(ERROR_CONTACTING_SERVER)
         } catch (retryError: Exception) {
             Log.w(TAG, "Anonymous license check failed after refresh (${retryError.javaClass.simpleName})")
             ErrorResponse(ERROR_CONTACTING_SERVER)
@@ -243,7 +261,8 @@ internal suspend fun <A, S> resolveLicenseWithAnonymousFallback(
         return anonymousResponse
     }
 
-    if (purchaseFreeApps) {
+    // Only attempt free-app acquisition after a genuine NOT_LICENSED response (not transport/auth errors).
+    if (purchaseFreeApps && anonymousResponse.result == NOT_LICENSED) {
         val acquired = try {
             acquireAnonymousFreeApp(session)
         } catch (e: CancellationException) {
@@ -257,6 +276,9 @@ internal suspend fun <A, S> resolveLicenseWithAnonymousFallback(
                 checkAnonymous(session)
             } catch (e: CancellationException) {
                 throw e
+            } catch (_: LicenseAuthExpiredException) {
+                invalidateAnonymousSession(session)
+                ErrorResponse(ERROR_CONTACTING_SERVER)
             } catch (e: Exception) {
                 Log.w(TAG, "Anonymous license re-check failed after acquisition (${e.javaClass.simpleName})")
                 ErrorResponse(ERROR_CONTACTING_SERVER)
@@ -278,6 +300,7 @@ internal suspend fun <A> resolveLicenseAcrossAccounts(
 ): LicenseResponse {
     var lastResponse: LicenseResponse = ErrorResponse(ERROR_CONTACTING_SERVER)
     var licensedOldKeyResponse: LicenseResponse? = null
+    val unlicensedAccounts = mutableListOf<A>()
     for (account in accounts) {
         lastResponse = try {
             checkAccount(account)
@@ -294,6 +317,9 @@ internal suspend fun <A> resolveLicenseAcrossAccounts(
         if (lastResponse.result == LICENSED_OLD_KEY && licensedOldKeyResponse == null) {
             licensedOldKeyResponse = lastResponse
         }
+        if (lastResponse.result == NOT_LICENSED) {
+            unlicensedAccounts.add(account)
+        }
     }
 
     if (licensedOldKeyResponse != null) {
@@ -301,7 +327,7 @@ internal suspend fun <A> resolveLicenseAcrossAccounts(
     }
 
     if (purchaseFreeApps) {
-        for (account in accounts) {
+        for (account in unlicensedAccounts) {
             val acquired = try {
                 acquireFreeApp(account)
             } catch (e: CancellationException) {
@@ -319,10 +345,7 @@ internal suspend fun <A> resolveLicenseAcrossAccounts(
                     Log.w(TAG, "License re-check failed after free license acquisition", e)
                     ErrorResponse(ERROR_CONTACTING_SERVER)
                 }
-                if (lastResponse.result == LICENSED ||
-                    lastResponse.result == LICENSED_OLD_KEY ||
-                    lastResponse.result == ERROR_NOT_MARKET_MANAGED
-                ) {
+                if (isAcceptedLicenseResult(lastResponse.result)) {
                     return lastResponse
                 }
             }
