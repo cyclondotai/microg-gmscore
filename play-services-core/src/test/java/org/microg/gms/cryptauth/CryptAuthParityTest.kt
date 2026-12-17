@@ -201,6 +201,15 @@ class CryptAuthParityTest {
                 currentScreenlock = true, nowMillis = clock + 60_000L,
             )
         )
+        // Dropped 16502139086 Instance ID token (e.g. CMD=SYNC) also triggers re-sync immediately.
+        assertTrue(
+            needsCryptAuthEnrollment(
+                savedState, hasPublicKey = true, hasAuthZenKey = true,
+                currentRegIdSha256 = CryptAuthCrypto.sha256Hex(gcmRegId),
+                currentScreenlock = true, nowMillis = clock + 60_000L,
+                hasCryptAuthIidToken = false,
+            )
+        )
         clock += 60_000L
         server.requestKeyCreation = false
         val second = enroller.enroll(

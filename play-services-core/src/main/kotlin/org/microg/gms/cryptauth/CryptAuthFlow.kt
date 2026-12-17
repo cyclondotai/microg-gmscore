@@ -164,10 +164,13 @@ internal suspend fun Context.enrollAccountWithCryptAuth(
     val azKeys = authZenKeys()
     val hasPk = getCryptAuthUserKey(accountName) != null
     val hasAz = azKeys.keys(accountName).active != null
+    val hasCryptAuthIid = runCatching {
+        ConstellationIidTokens.get(this).cachedToken(CRYPTAUTH_IID_SENDER, DEFAULT_IID_SCOPE, checkinInfo.androidId) != null
+    }.getOrDefault(true)
     val regIdSha = CryptAuthCrypto.sha256Hex(effectiveGcmRegId)
     val currentState = stateStore.read(accountName)
 
-    if (!needsCryptAuthEnrollment(currentState, hasPk, hasAz, regIdSha, screenlock, System.currentTimeMillis(), force)) {
+    if (!needsCryptAuthEnrollment(currentState, hasPk, hasAz, regIdSha, screenlock, System.currentTimeMillis(), force, hasCryptAuthIid)) {
         return CryptAuthEnrollmentResult(
             outcome = CryptAuthEnrollmentOutcome.SYNCED_NO_NEW_KEYS,
             publicKeyEnrolled = hasPk,
@@ -187,8 +190,12 @@ internal suspend fun Context.enrollAccountWithCryptAuth(
             runBlocking {
                 val insidePk = getCryptAuthUserKey(accountName) != null
                 val insideAz = azKeys.keys(accountName).active != null
+                val insideCryptAuthIid = runCatching {
+                    ConstellationIidTokens.get(this@enrollAccountWithCryptAuth)
+                        .cachedToken(CRYPTAUTH_IID_SENDER, DEFAULT_IID_SCOPE, checkinInfo.androidId) != null
+                }.getOrDefault(true)
                 val insideState = stateStore.read(accountName)
-                if (!needsCryptAuthEnrollment(insideState, insidePk, insideAz, regIdSha, screenlock, System.currentTimeMillis(), force)) {
+                if (!needsCryptAuthEnrollment(insideState, insidePk, insideAz, regIdSha, screenlock, System.currentTimeMillis(), force, insideCryptAuthIid)) {
                     return@runBlocking CryptAuthEnrollmentResult(
                         outcome = CryptAuthEnrollmentOutcome.SYNCED_NO_NEW_KEYS,
                         publicKeyEnrolled = insidePk,

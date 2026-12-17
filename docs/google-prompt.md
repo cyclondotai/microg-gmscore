@@ -38,6 +38,13 @@ Decompilation of Google Play services `26.45.31 (264531035)` and side-by-side in
   change detection.
 - **Parity harness:** see `cyclon/testing/authzen-lab/` (`compare.py`, `contract.md`, `README.md`) and host tests
   (`CryptAuthParityTest`, `GnotsParityTest`, `ConstellationIidTokensTest`).
+- **Live device verification (`dev-06`, 2026-12-16, bind-mounted debug candidate):** verified against Google's live
+  `c2dm/register3`, `cryptauthenrollment.googleapis.com` (`SyncKeys` + `EnrollKeys` -> `enrolled_new_keys`, followed by
+  idempotent `synced_no_new_keys` on screenlock change and `CMD=SYNC` token recovery), Chime `MultiLoginUpdate`
+  (`status=1`, `representativeTargetId`, `internalTargetId`), `0 parity differences` in
+  `cyclon/testing/authzen-lab/compare.py`, and an end-to-end Google account-recovery prompt (`received` -> `matched` ->
+  `fetched` -> `shown` -> `opened_direct` -> "Yes, it's me" -> browser advanced past "Check your phone"). Signed system
+  delivery remains separate.
 
 ## Two routes
 

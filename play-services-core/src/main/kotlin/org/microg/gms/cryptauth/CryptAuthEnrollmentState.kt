@@ -108,13 +108,14 @@ internal fun needsCryptAuthEnrollment(
     currentScreenlock: Boolean,
     nowMillis: Long,
     force: Boolean = false,
+    hasCryptAuthIidToken: Boolean = true,
 ): Boolean {
     if (force) return true
     if (state != null && state.nextRetryAfterMillis > nowMillis && nowMillis >= state.lastSuccessMillis) {
         return false
     }
     if (state == null) return true
-    if (!hasPublicKey || !hasAuthZenKey) return true
+    if (!hasPublicKey || !hasAuthZenKey || !hasCryptAuthIidToken) return true
     if (!state.publicKeyEnrolled || !state.authzenKeyEnrolled) return true
     if (state.regIdSha256 != currentRegIdSha256) return true
     if (state.screenlock != currentScreenlock) return true
