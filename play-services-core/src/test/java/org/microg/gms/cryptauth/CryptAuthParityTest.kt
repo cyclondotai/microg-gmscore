@@ -287,7 +287,10 @@ class CryptAuthParityTest {
             DirectoryFileLock(tempFolder.newFolder("locks-fail2")),
         )
         val enroller = CryptAuthEnroller(pkStore, azKeys, stateStore, logInfo = {})
-        val server = FakeCryptAuthServer().apply { forceCreatePublicKey = true }.apply { failEnroll = true }
+        val server = FakeCryptAuthServer().apply {
+            forceCreatePublicKey = true
+            enrollFailure = CryptAuthHttpException(400, "INVALID_ARGUMENT")
+        }
         val account = "fail@example.com"
         val meta = ClientAppMetadata(feature_metadata = listOf(CryptAuthCrypto.authZenFeatureMetadata()))
 
@@ -301,6 +304,109 @@ class CryptAuthParityTest {
         assertNull(pkStore.get(account))
         assertNull(azKeys.keys(account).active)
         assertNull(azKeys.keys(account).pending)
+    }
+
+    @Test
+    fun lostEnrollKeysResponseKeepsSentPendingKeyAndSettlesOnNextSync() = runBlocking {
+        val pkStore = InMemoryPublicKeyStore()
+        val azKeys = AuthZenKeyRegistry(
+            AtomicFileStorage(tempFolder.newFolder("authzen-lost")),
+            DirectoryFileLock(tempFolder.newFolder("locks-lost1")),
+        )
+        val stateStore = CryptAuthStateStore(
+            CryptAuthJsonFileStorage(tempFolder.newFolder("state-lost")),
+            DirectoryFileLock(tempFolder.newFolder("locks-lost2")),
+        )
+        var clock = 1_797_100_000_000L
+        val enroller = CryptAuthEnroller(pkStore, azKeys, stateStore, now = { clock }, logInfo = {})
+        val account = "lost@example.com"
+        val meta = ClientAppMetadata(feature_metadata = listOf(CryptAuthCrypto.authZenFeatureMetadata()))
+
+        // 1. Response lost (network IOException after sending): pending sent key must be preserved.
+        val server = FakeCryptAuthServer().apply {
+            enrollFailure = IOException("connection reset after server write")
+        }
+        var threw = false
+        try {
+            enroller.enroll(account, server, meta, ClientMetadata.InvocationReason.NEW_ACCOUNT, "iid:reg", true)
+        } catch (e: IOException) {
+            threw = true
+        }
+        assertTrue(threw)
+        val pending = azKeys.keys(account).pending
+        assertNotNull("Sent pending key must survive uncertain failure", pending)
+        assertTrue(pending!!.sent)
+        val pendingHandle = pending.handle
+
+        // 2. Next SyncKeys includes the sent pending handle; server replies ACTIVATE + NONE -> commits surviving key.
+        server.enrollFailure = null
+        server.requestKeyCreation = false
+        server.authzenActionForExisting = SyncKeysResponse.SyncSingleKeyResponse.KeyAction.ACTIVATE
+        clock += 1000L
+        val settled = enroller.enroll(account, server, meta, ClientMetadata.InvocationReason.PERIODIC, "iid:reg", true)
+        assertEquals(CryptAuthEnrollmentOutcome.SYNCED_NO_NEW_KEYS, settled.outcome)
+        assertTrue(settled.authzenKeyEnrolled)
+        assertNull(azKeys.keys(account).pending)
+        assertArrayEquals(pendingHandle, azKeys.keys(account).active!!.handle)
+        assertEquals(listOf(pendingHandle.toByteString()), server.syncCalls[1].sync_single_key_requests[1].key_handles)
+    }
+
+    @Test
+    fun retiredAuthZenKeyReactivatesWhenServerSendsActivateAction() = runBlocking {
+        val pkStore = InMemoryPublicKeyStore()
+        val azKeys = AuthZenKeyRegistry(
+            AtomicFileStorage(tempFolder.newFolder("authzen-react")),
+            DirectoryFileLock(tempFolder.newFolder("locks-react1")),
+        )
+        val stateStore = CryptAuthStateStore(
+            CryptAuthJsonFileStorage(tempFolder.newFolder("state-react")),
+            DirectoryFileLock(tempFolder.newFolder("locks-react2")),
+        )
+        var clock = 1_797_100_000_000L
+        val enroller = CryptAuthEnroller(pkStore, azKeys, stateStore, now = { clock }, logInfo = {})
+        val server = FakeCryptAuthServer()
+        val account = "reactivate@example.com"
+        val meta = ClientAppMetadata(feature_metadata = listOf(CryptAuthCrypto.authZenFeatureMetadata()))
+
+        // Enroll key A, then rotate to key B (retiring key A to INACTIVE).
+        enroller.enroll(account, server, meta, ClientMetadata.InvocationReason.INITIALIZATION, "iid:reg", true)
+        val handleA = azKeys.keys(account).active!!.handle
+
+        server.authzenActionForExisting = SyncKeysResponse.SyncSingleKeyResponse.KeyAction.DEACTIVATE
+        clock += 1000L
+        enroller.enroll(account, server, meta, ClientMetadata.InvocationReason.PERIODIC, "iid:reg", true)
+        val handleB = azKeys.keys(account).active!!.handle
+        assertFalse(handleA.contentEquals(handleB))
+
+        // Server now asks to DEACTIVATE key B (index 0, currently active) and ACTIVATE retired key A (index 1).
+        server.requestKeyCreation = false
+        server.authzenActionsOverride = listOf(
+            SyncKeysResponse.SyncSingleKeyResponse.KeyAction.DEACTIVATE,
+            SyncKeysResponse.SyncSingleKeyResponse.KeyAction.ACTIVATE,
+        )
+        clock += 1000L
+        val res = enroller.enroll(account, server, meta, ClientMetadata.InvocationReason.PERIODIC, "iid:reg", true)
+        assertEquals(CryptAuthEnrollmentOutcome.SYNCED_NO_NEW_KEYS, res.outcome)
+        assertTrue(res.authzenKeyEnrolled)
+        assertArrayEquals(handleA, azKeys.keys(account).active!!.handle)
+        assertEquals(AuthZenKeyStatus.INACTIVE, azKeys.keys(account).keys.first { it.handle.contentEquals(handleB) }.status)
+    }
+
+    @Test
+    fun nextCryptAuthScheduleTimeMillisPicksEarliestRetryOrCheckin() {
+        val now = 1_797_100_000_000L
+        assertNull(nextCryptAuthScheduleTimeMillis(emptyList(), now))
+        val states = listOf(
+            CryptAuthAccountState(nextCheckinMillis = now + 10_000_000L, nextRetryAfterMillis = 0L),
+            CryptAuthAccountState(nextCheckinMillis = now + 20_000_000L, nextRetryAfterMillis = now + 600_000L),
+            CryptAuthAccountState(nextCheckinMillis = now - 1000L, nextRetryAfterMillis = 0L),
+        )
+        assertEquals(now + 600_000L, nextCryptAuthScheduleTimeMillis(states, now))
+        val checkinsOnly = listOf(
+            CryptAuthAccountState(nextCheckinMillis = now + 10_000_000L),
+            CryptAuthAccountState(nextCheckinMillis = now + 5_000_000L),
+        )
+        assertEquals(now + 5_000_000L, nextCryptAuthScheduleTimeMillis(checkinsOnly, now))
     }
 
     @Test
@@ -352,8 +458,9 @@ class CryptAuthParityTest {
         var requestKeyCreation = true
         var forceCreatePublicKey = false
         var overloaded = false
-        var failEnroll = false
+        var enrollFailure: IOException? = null
         var authzenActionForExisting = SyncKeysResponse.SyncSingleKeyResponse.KeyAction.ACTIVATE
+        var authzenActionsOverride: List<SyncKeysResponse.SyncSingleKeyResponse.KeyAction>? = null
 
         private var serverDhKeyPair = CryptAuthCrypto.generateP256KeyPair()
         private var sessionId = ByteArray(32).also { SecureRandom().nextBytes(it) }
@@ -379,8 +486,12 @@ class CryptAuthParityTest {
 
             val responses = request.sync_single_key_requests.map { single ->
                 val isPk = single.key_name == CryptAuthCrypto.KEY_NAME_PUBLIC_KEY
-                val actions = single.key_handles.map {
-                    if (isPk) SyncKeysResponse.SyncSingleKeyResponse.KeyAction.ACTIVATE else authzenActionForExisting
+                val actions = if (!isPk && authzenActionsOverride != null) {
+                    authzenActionsOverride!!
+                } else {
+                    single.key_handles.map {
+                        if (isPk) SyncKeysResponse.SyncSingleKeyResponse.KeyAction.ACTIVATE else authzenActionForExisting
+                    }
                 }
                 val creation = if (requestKeyCreation && ((isPk && (single.key_handles.isEmpty() || forceCreatePublicKey)) || !isPk)) {
                     SyncKeysResponse.SyncSingleKeyResponse.KeyCreation.ACTIVE
@@ -411,7 +522,7 @@ class CryptAuthParityTest {
 
         override suspend fun enrollKeys(request: EnrollKeysRequest): EnrollKeysResponse {
             enrollCalls.add(request)
-            if (failEnroll) throw CryptAuthHttpException(500, "simulated server failure")
+            enrollFailure?.let { throw it }
             assertArrayEquals(sessionId, request.random_session_id.toByteArray())
 
             for (single in request.enroll_single_key_requests) {

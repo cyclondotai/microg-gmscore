@@ -87,6 +87,8 @@ private const val EXTRA_GNOTS_UNIQUE_ID = "org.microg.gms.gcm.GNOTS_UNIQUE_ID"
 private const val EXTRA_PROMPT_ACCOUNT = "org.microg.gms.gcm.PROMPT_ACCOUNT"
 /** Set on a page GmsCore opened without the owner's tap, so the page can record that it really opened. */
 const val EXTRA_PROMPT_OPENED_DIRECT = "org.microg.gms.gcm.PROMPT_OPENED_DIRECT"
+/** Set when a GNOTS URL notification prefers an external browser, so PromptPageActivity reports opened before launching ACTION_VIEW. */
+const val EXTRA_OPEN_EXTERNALLY = "org.microg.gms.gcm.OPEN_EXTERNALLY"
 
 /**
  * Google's page for a prompt, opened for the account the prompt was routed to, whatever the fetched extras name. All
@@ -242,10 +244,16 @@ class GcmReceiverService : ReceiverService(TAG) {
                     }
                     Triple(baseTap, promptPageIntent(account.name, extras), false)
                 } else {
+                    val extras = listOf(EXTRA_URL to target.url)
+                    val baseTap = promptPageIntent(account.name, extras).apply {
+                        putExtra(KEY_NOTIFICATION_ID, notificationId)
+                        putExtra(EXTRA_GNOTS_IDENTIFIER, identifier)
+                        putExtra(EXTRA_OPEN_EXTERNALLY, true)
+                    }
                     val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(target.url)).apply {
                         flags = Intent.FLAG_ACTIVITY_NEW_TASK
                     }
-                    Triple(viewIntent, viewIntent, false)
+                    Triple(baseTap, viewIntent, false)
                 }
             }
         }

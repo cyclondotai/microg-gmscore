@@ -150,14 +150,26 @@ internal class CryptAuthEnroller(
         val existingPublicKey = publicKeyStore.get(accountName)
         val existingAuthZenKeys = authZenKeys.keys(accountName)
 
-        // Resolve any unfinished staged key before starting a new SyncKeys round.
-        if (existingAuthZenKeys.pending != null) {
-            authZenKeys.abort(accountName, force = true)
+        // Drop any unsent staged key; keep a sent pending key so SyncKeys settles whether Google accepted it.
+        var pendingSentHandle: ByteArray? = null
+        val pending = existingAuthZenKeys.pending
+        if (pending != null) {
+            if (pending.sent) {
+                pendingSentHandle = pending.handle
+            } else {
+                authZenKeys.abort(accountName, force = false)
+            }
         }
 
-        val currentAuthZenHandles = authZenKeys.keys(accountName).keys
+        val existingCommittedHandles = authZenKeys.keys(accountName).keys
             .sortedBy { if (it.status == org.microg.gms.auth.authzen.AuthZenKeyStatus.ACTIVE) 0 else 1 }
             .map { it.handle }
+        val currentAuthZenHandles = buildList {
+            if (pendingSentHandle != null && existingCommittedHandles.none { it.contentEquals(pendingSentHandle) }) {
+                add(pendingSentHandle)
+            }
+            addAll(existingCommittedHandles)
+        }
 
         val publicKeyHandles = if (existingPublicKey != null) listOf(existingPublicKey.handle) else emptyList()
 
@@ -228,15 +240,38 @@ internal class CryptAuthEnroller(
             }
         }
 
-        // 2. Apply server KeyActions for existing authzen handles.
+        // 2. Apply server KeyActions for existing authzen handles (including settling any previously sent pending key).
+        var pendingSettled = pendingSentHandle == null
         if (currentAuthZenHandles.isNotEmpty() && azResp.key_actions.size == currentAuthZenHandles.size) {
+            val boundPkHandle = (activePublicKey?.handle
+                ?: CryptAuthCrypto.PUBLIC_KEY_DEFAULT_HANDLE.toByteArray(Charsets.UTF_8))
             currentAuthZenHandles.forEachIndexed { idx, handle ->
-                when (azResp.key_actions[idx]) {
-                    SyncKeysResponse.SyncSingleKeyResponse.KeyAction.DEACTIVATE -> authZenKeys.deactivate(accountName, handle)
-                    SyncKeysResponse.SyncSingleKeyResponse.KeyAction.DELETE -> authZenKeys.delete(accountName, handle)
-                    else -> Unit
+                val action = azResp.key_actions[idx]
+                if (pendingSentHandle != null && handle.contentEquals(pendingSentHandle)) {
+                    when (action) {
+                        SyncKeysResponse.SyncSingleKeyResponse.KeyAction.ACTIVATE -> {
+                            authZenKeys.commit(accountName, handle, boundPkHandle)
+                        }
+                        SyncKeysResponse.SyncSingleKeyResponse.KeyAction.DEACTIVATE -> {
+                            authZenKeys.commit(accountName, handle, boundPkHandle)
+                            authZenKeys.deactivate(accountName, handle)
+                        }
+                        else -> authZenKeys.abort(accountName, force = true)
+                    }
+                    pendingSettled = true
+                } else {
+                    when (action) {
+                        SyncKeysResponse.SyncSingleKeyResponse.KeyAction.ACTIVATE -> authZenKeys.activate(accountName, handle)
+                        SyncKeysResponse.SyncSingleKeyResponse.KeyAction.DEACTIVATE -> authZenKeys.deactivate(accountName, handle)
+                        SyncKeysResponse.SyncSingleKeyResponse.KeyAction.DELETE -> authZenKeys.delete(accountName, handle)
+                        else -> Unit
+                    }
                 }
             }
+        }
+        if (!pendingSettled && pendingSentHandle != null) {
+            // Server did not return a matching KeyAction list for our sent pending handle; clear it before staging a new one.
+            authZenKeys.abort(accountName, force = true)
         }
 
         // 3. Build EnrollSingleKeyRequests for keys the server asked to create.
@@ -331,9 +366,13 @@ internal class CryptAuthEnroller(
                 }
                 CryptAuthEnrollmentOutcome.ENROLLED_NEW_KEYS
             } catch (e: Exception) {
-                // On rejected enrollment, clear the staged key so the next sync can cleanly generate a new one.
+                // Only abort a sent key on a definite server rejection; keep it as sent on uncertain network/5xx
+                // failures so the next SyncKeys settles whether Google accepted it.
                 if (stagedAuthZenHandle != null) {
-                    runCatching { authZenKeys.abort(accountName, force = sent) }
+                    val definiteRejection = !sent || isDefiniteEnrollRejection(e)
+                    if (definiteRejection) {
+                        runCatching { authZenKeys.abort(accountName, force = sent) }
+                    }
                 }
                 throw e
             }
@@ -393,5 +432,11 @@ internal class CryptAuthEnroller(
                 lastOutcome = outcomeTag,
             ),
         )
+    }
+
+    private fun isDefiniteEnrollRejection(e: Exception): Boolean = when (e) {
+        is CryptAuthInvalidInstanceIdTokenException -> true
+        is CryptAuthHttpException -> e.code in setOf(400, 401, 403, 429)
+        else -> false
     }
 }

@@ -3,8 +3,11 @@
 package org.microg.gms.cryptauth
 
 import android.accounts.Account
+import android.app.AlarmManager
 import android.app.KeyguardManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.os.Build as AndroidBuild
@@ -12,6 +15,7 @@ import android.provider.Settings
 import android.util.Base64
 import android.util.Log
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.PendingIntentCompat
 import com.google.android.gms.BuildConfig
 import com.google.android.gms.common.Scopes
 import com.google.android.gms.droidguard.DroidGuardClient
@@ -38,6 +42,7 @@ import org.microg.gms.constellation.DEFAULT_IID_SCOPE
 import org.microg.gms.constellation.dropGmsInstanceIdToken
 import org.microg.gms.constellation.gmsInstanceIdToken
 import org.microg.gms.cyclon.DeviceAccount
+import org.microg.gms.gcm.ACTION_GCM_REGISTER_ALL_ACCOUNTS
 import org.microg.gms.profile.Build
 import java.io.PrintWriter
 import java.security.KeyPairGenerator
@@ -54,6 +59,7 @@ private const val RSA_KEY_SIZE = 2048
 private const val AFTER_REQUEST_DELAY = 5000L
 private const val DROIDGUARD_TIMEOUT_MILLIS = 10_000L
 private const val SPATULA_TIMEOUT_MILLIS = 5_000L
+private const val CRYPTAUTH_UPKEEP_ALARM_REQUEST_CODE = 0x43525950 // "CRYP"
 
 suspend fun Context.sendDeviceScreenlockState(account: Account): Boolean = sendDeviceScreenlockState(account.name)
 
@@ -104,7 +110,37 @@ suspend fun Context.ensureAllAccountsCryptAuthEnrolled(
         }.getOrDefault(false)
         if (ok) enrolledCount++
     }
+    scheduleNextCryptAuthUpkeep(visibleAccounts)
     return enrolledCount
+}
+
+/**
+ * Schedules a single coalesced `AlarmManager` wakeup for the earliest pending CryptAuth retry
+ * (`nextRetryAfterMillis`) or server-directed check-in (`nextCheckinMillis`) across visible accounts,
+ * or cancels any existing alarm if no accounts remain.
+ */
+internal fun Context.scheduleNextCryptAuthUpkeep(visibleAccounts: Array<Account> = DeviceAccount.googleAccounts(this)) {
+    runCatching {
+        val alarmManager = getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+        val broadcastIntent = Intent(ACTION_GCM_REGISTER_ALL_ACCOUNTS).setPackage(Constants.GMS_PACKAGE_NAME)
+        val pendingIntent = PendingIntentCompat.getBroadcast(
+            this,
+            CRYPTAUTH_UPKEEP_ALARM_REQUEST_CODE,
+            broadcastIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT,
+            false,
+        ) ?: return
+        val stateStore = cryptAuthStateStore()
+        val states = visibleAccounts.mapNotNull { stateStore.read(it.name) }
+        val nextAt = nextCryptAuthScheduleTimeMillis(states, System.currentTimeMillis())
+        if (nextAt != null) {
+            alarmManager.set(AlarmManager.RTC, nextAt, pendingIntent)
+        } else {
+            alarmManager.cancel(pendingIntent)
+        }
+    }.onFailure {
+        Log.w(TAG, "Failed to schedule CryptAuth upkeep alarm: ${it.javaClass.simpleName}")
+    }
 }
 
 /** Count of visible Google accounts with both an enrolled `PublicKey` and an active `authzen` key. */
@@ -277,7 +313,11 @@ internal suspend fun Context.enrollAccountWithCryptAuth(
                 CryptAuthEnrollmentResult(CryptAuthEnrollmentOutcome.FAILED, insidePk, insideAz)
             }
         }
-        locked ?: CryptAuthEnrollmentResult(CryptAuthEnrollmentOutcome.SYNCED_NO_NEW_KEYS, hasPk, hasAz)
+        try {
+            locked ?: CryptAuthEnrollmentResult(CryptAuthEnrollmentOutcome.SYNCED_NO_NEW_KEYS, hasPk, hasAz)
+        } finally {
+            scheduleNextCryptAuthUpkeep()
+        }
     }
 }
 

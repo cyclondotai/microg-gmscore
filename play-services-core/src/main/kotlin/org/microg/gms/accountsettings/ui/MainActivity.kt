@@ -53,6 +53,7 @@ import org.microg.gms.accountsettings.ui.bridge.OcUiBridge
 import org.microg.gms.auth.AuthConstants
 import org.microg.gms.auth.gcm.ACTION_GCM_NOTIFY_COMPLETE
 import org.microg.gms.auth.gcm.EXTRA_GNOTS_IDENTIFIER
+import org.microg.gms.auth.gcm.EXTRA_OPEN_EXTERNALLY
 import org.microg.gms.auth.gcm.EXTRA_PROMPT_OPENED_DIRECT
 import org.microg.gms.auth.gcm.TwoStepEvent
 import org.microg.gms.auth.gcm.twoStepDiagnostics
@@ -231,6 +232,19 @@ open class MainActivity : AppCompatActivity() {
         if (savedInstanceState == null && intent.getBooleanExtra(EXTRA_PROMPT_OPENED_DIRECT, false)) {
             twoStepJournal()
             twoStepDiagnostics.event(TwoStepEvent.OPENED_DIRECT)
+        }
+        // GNOTS URL notifications with useWebView=false route through PromptPageActivity so NOTIFICATION_STATUS_OPENED
+        // is reported on tap without a notification trampoline before handing off to the browser.
+        if (intent.getBooleanExtra(EXTRA_OPEN_EXTERNALLY, false) && !screenUrl.isNullOrBlank()) {
+            runCatching {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(screenUrl)).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                })
+            }.onFailure {
+                Log.w(TAG, "Failed to open external notification URL: ${it.javaClass.simpleName}")
+            }
+            finish()
+            return
         }
 
         if (screenUrl != null || screenId in SCREEN_ID_TO_URL) {

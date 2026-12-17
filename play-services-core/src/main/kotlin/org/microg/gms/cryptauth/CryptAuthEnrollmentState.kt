@@ -146,6 +146,26 @@ internal fun computeRetryAfterMillis(
     return nowMillis + clamped
 }
 
+/**
+ * Earliest future timestamp (epoch ms) at which CryptAuth upkeep should wake up across [states]:
+ * prefers any pending retry deadline (`nextRetryAfterMillis > nowMillis`), otherwise the next
+ * server-directed check-in (`nextCheckinMillis > nowMillis`), or `null` if nothing needs scheduling.
+ */
+internal fun nextCryptAuthScheduleTimeMillis(states: List<CryptAuthAccountState>, nowMillis: Long): Long? {
+    var earliest: Long? = null
+    for (state in states) {
+        val candidate = when {
+            state.nextRetryAfterMillis > nowMillis -> state.nextRetryAfterMillis
+            state.nextCheckinMillis > nowMillis -> state.nextCheckinMillis
+            else -> null
+        }
+        if (candidate != null && (earliest == null || candidate < earliest)) {
+            earliest = candidate
+        }
+    }
+    return earliest
+}
+
 internal class CryptAuthStateStore(
     private val storage: AuthZenStorage,
     private val lock: AuthZenLock,
