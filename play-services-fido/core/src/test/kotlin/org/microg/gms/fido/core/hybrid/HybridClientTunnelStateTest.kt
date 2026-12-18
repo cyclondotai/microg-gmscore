@@ -11,6 +11,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -189,7 +190,20 @@ class HybridClientTunnelStateTest {
         assertNotNull(ex)
     }
 
-    @Test fun revisionZeroTrailingZeroPaddedPostHandshakeMapDecodesCleanly() {
+    @Test fun revisionZeroTrailingZeroPaddedPostHandshakeUsesUntypedCtapFraming() = runBlocking {
+        val staticKey = generateEcKeyPair()
+        val psk = ByteArray(32) { 0x55 }
+        val sentFrames = ArrayList<ByteArray>()
+        val state = HybridClientTunnelState(staticKey, sendRaw = { sentFrames += it }, log = {})
+
+        state.onSocketConnected(psk)
+        val (serverHello, peer) = performAuthenticatorHandshake(
+            CryptoHelper.uncompress(staticKey.first),
+            psk,
+            sentFrames[0],
+        )
+        state.onMessage(serverHello)
+
         val getInfoBytes = AuthenticatorGetInfoResponse(
             versions = listOf("FIDO_2_0"),
             extensions = listOf("largeBlob"),
@@ -199,9 +213,25 @@ class HybridClientTunnelStateTest {
             set(1, CBORObject.FromObject(getInfoBytes))
         }.EncodeToBytes()
         val padded = mapBytes + ByteArray(12) { 0x00 }
-        val decoded = HybridClientTunnelState.decodePostHandshakeCbor(padded)
-        assertNotNull(decoded)
-        assertTrue(decoded!![1] != null)
-        assertArrayEquals(getInfoBytes, decoded[1].GetByteString())
+        // Non-zero trailing garbage must be rejected.
+        assertNull(HybridClientTunnelState.decodePostHandshakeCbor(mapBytes + byteArrayOf(0x00, 0x01)))
+
+        state.onMessage(peer.encryptWithBlockSize(padded, blockSize = 32))
+        val peerInfo = state.awaitReady()
+        assertEquals(listOf("largeBlob"), peerInfo.extensions)
+
+        // Revision-0 sends raw CTAP bytes (no 0x01 prefix) and treats leading 0x00 response as CTAP2_OK, not SHUTDOWN!
+        val ctapCmd = byteArrayOf(0x02, 0xA0.toByte())
+        val respDeferred = async { state.transact(ctapCmd) }
+        while (sentFrames.size < 2) kotlinx.coroutines.yield()
+        assertArrayEquals(ctapCmd, peer.decrypt(sentFrames[1]))
+
+        val ctapOkResp = byteArrayOf(0x00, 0xA1.toByte(), 0x01, 0x02)
+        state.onMessage(peer.encryptWithBlockSize(ctapOkResp, blockSize = 32))
+        assertArrayEquals(ctapOkResp, respDeferred.await())
+
+        // Revision-0 does not emit a typed SHUTDOWN frame on close.
+        state.sendShutdown()
+        assertEquals(2, sentFrames.size)
     }
 }

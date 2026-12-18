@@ -39,7 +39,11 @@ object HybridClientExtensions {
     const val EXT_PRF = "prf"
     const val EXT_LARGE_BLOB = "largeBlob"
     const val EXT_LARGE_BLOB_KEY = "largeBlobKey"
-    const val MAX_LARGE_BLOB_READ_SIZE = 1024 * 1024 // Chromium kMaxLargeBlobReadSize (1 MiB)
+    /**
+     * Maximum inflated largeBlob payload accepted for Binder delivery (200 KiB raw -> ~267 KB
+     * Base64Url -> ~534 KB UTF-16 in Parcel, safely inside Android's 1 MiB Binder buffer).
+     */
+    const val MAX_LARGE_BLOB_READ_SIZE = 200 * 1024
     const val LARGE_BLOB_KEY_LENGTH = 32
     private const val TRUNCATED_HASH_BYTES = 16
     private const val LARGE_BLOB_NONCE_LENGTH = 12
@@ -129,16 +133,21 @@ object HybridClientExtensions {
                         throw RequestHandlingException(ErrorCode.DATA_ERR, "largeBlob cannot request both read and write")
                     }
                 }
+                val hasPrf = ext.has("prf") && !ext.isNull("prf")
+                val hasPrfHashed = ext.has("prfAlreadyHashed") && !ext.isNull("prfAlreadyHashed")
+                if (hasPrf && hasPrfHashed) {
+                    throw RequestHandlingException(ErrorCode.DATA_ERR, "Cannot specify both prf and prfAlreadyHashed")
+                }
                 when {
-                    ext.has("prf") && !ext.isNull("prf") -> {
-                        ext.optJSONObject("prf")?.let { prfObj ->
-                            prf = parsePrfJson(prfObj, alreadyHashed = false)
-                        }
+                    hasPrf -> {
+                        val prfObj = ext.optJSONObject("prf")
+                            ?: throw RequestHandlingException(ErrorCode.DATA_ERR, "Invalid prf extension object")
+                        prf = parsePrfJson(prfObj, alreadyHashed = false)
                     }
-                    ext.has("prfAlreadyHashed") && !ext.isNull("prfAlreadyHashed") -> {
-                        ext.optJSONObject("prfAlreadyHashed")?.let { prfObj ->
-                            prf = parsePrfJson(prfObj, alreadyHashed = true)
-                        }
+                    hasPrfHashed -> {
+                        val prfObj = ext.optJSONObject("prfAlreadyHashed")
+                            ?: throw RequestHandlingException(ErrorCode.DATA_ERR, "Invalid prfAlreadyHashed extension object")
+                        prf = parsePrfJson(prfObj, alreadyHashed = true)
                     }
                 }
             }
@@ -394,19 +403,24 @@ object HybridClientExtensions {
                 writtenObj == null && blobObj != null && blobObj.type == CBORType.ByteString &&
                     originalSizeObj != null && originalSizeObj.isIntegral -> {
                     val originalSize = originalSizeObj.AsInt64Value()
-                    if (originalSize !in 0L..MAX_LARGE_BLOB_READ_SIZE.toLong()) {
-                        throw RequestHandlingException(ErrorCode.DATA_ERR, "Invalid largeBlob originalSize: $originalSize")
+                    if (originalSize in 0L..MAX_LARGE_BLOB_READ_SIZE.toLong()) {
+                        // Optional largeBlob reads must not discard an already-signed assertion
+                        // if decompression fails or exceeds the Binder-safe budget (WebAuthn §10.5).
+                        largeBlobRead = runCatching {
+                            rawInflate(blobObj.GetByteString(), originalSize.toInt(), MAX_LARGE_BLOB_READ_SIZE)
+                        }.getOrNull()
                     }
-                    largeBlobRead = rawInflate(blobObj.GetByteString(), originalSize.toInt())
                 }
             }
-        } else if (parsed.largeBlobWrite != null) {
+        }
+        if (parsed.largeBlobWrite != null && largeBlobWritten == null) {
             largeBlobWritten = false
         }
 
         return ClientExtensionOutputs(
             prf = prfOut,
             largeBlobRead = largeBlobRead,
+            largeBlobReadRequested = parsed.largeBlobRead,
             largeBlobWritten = largeBlobWritten,
         )
     }
@@ -547,7 +561,7 @@ object HybridClientExtensions {
                 }
             }.getOrNull() ?: continue
 
-            return rawInflate(compressed, origSize.toInt())
+            return runCatching { rawInflate(compressed, origSize.toInt(), MAX_LARGE_BLOB_READ_SIZE) }.getOrNull()
         }
         return null
     }

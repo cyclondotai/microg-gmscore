@@ -39,11 +39,13 @@ import com.google.android.gms.fido.fido2.api.common.PublicKeyCredentialRequestOp
 import com.google.android.gms.fido.fido2.api.common.PublicKeyCredentialRpEntity
 import com.google.android.gms.fido.fido2.api.common.PublicKeyCredentialUserEntity
 import com.google.android.gms.fido.fido2.internal.privileged.IFido2PrivilegedCallbacks
+import com.google.android.gms.fido.fido2.internal.regular.IFido2AppCallbacks
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -52,8 +54,11 @@ import org.microg.gms.fido.core.ClientExtensionOutputs
 import org.microg.gms.fido.core.WebAuthnJson
 import org.microg.gms.fido.core.hybrid.HybridClientExtensions
 import org.microg.gms.fido.core.privileged.Fido2PrivilegedServiceImpl
+import org.microg.gms.fido.core.regular.Fido2AppServiceImpl
+import org.microg.gms.fido.core.ui.AuthenticatorActivity
 import org.microg.gms.fido.core.ui.AuthenticatorActivity.Companion.KEY_HYBRID_ONLY
 import org.microg.gms.fido.core.ui.AuthenticatorActivity.Companion.KEY_OPTIONS
+import org.microg.gms.fido.core.ui.AuthenticatorActivity.Companion.KEY_RESULT_RECEIVER
 import org.microg.gms.fido.core.ui.AuthenticatorActivity.Companion.KEY_SOURCE
 import org.microg.gms.fido.core.ui.AuthenticatorActivity.Companion.KEY_TYPE
 import org.microg.gms.fido.core.ui.AuthenticatorActivity.Companion.SOURCE_BROWSER
@@ -377,5 +382,120 @@ class FidoHybridWireParityTest {
             "androidx.credentials.TYPE_GET_PUBLIC_KEY_CREDENTIAL_DOM_EXCEPTION/androidx.credentials.TYPE_NOT_ALLOWED_ERROR",
             getError!!.type,
         )
+    }
+
+    @Test fun fidoServicesForwardResultReceiverExtraAndStripFromSerializedOptions() {
+        val owner = object : LifecycleOwner {
+            val registry = LifecycleRegistry(this).apply { currentState = Lifecycle.State.STARTED }
+            override val lifecycle: Lifecycle get() = registry
+        }
+        val receiver = ResultReceiver(null)
+
+        val privService = Fido2PrivilegedServiceImpl(context, owner.lifecycle, context.packageName, Binder.getCallingUid())
+        var browserGetPi: PendingIntent? = null
+        var browserCreatePi: PendingIntent? = null
+        val privCb = object : IFido2PrivilegedCallbacks.Stub() {
+            override fun onPendingIntent(status: Status, pendingIntent: PendingIntent?) {
+                if (browserGetPi == null) browserGetPi = pendingIntent else browserCreatePi = pendingIntent
+            }
+        }
+        val browserReq = BrowserPublicKeyCredentialRequestOptions.Builder()
+            .setPublicKeyCredentialRequestOptions(
+                PublicKeyCredentialRequestOptions.Builder()
+                    .setChallenge(byteArrayOf(1, 2, 3))
+                    .setRpId("example.com")
+                    .setResultReceiver(receiver)
+                    .build()
+            )
+            .setOrigin(Uri.parse("https://example.com"))
+            .build()
+        privService.getSignPendingIntent(privCb, browserReq)
+        val browserGetIntent = shadowOf(requireNotNull(browserGetPi)).savedIntent
+        assertNotNull(browserGetIntent.getParcelableExtra(KEY_RESULT_RECEIVER, ResultReceiver::class.java))
+        assertNull(BrowserPublicKeyCredentialRequestOptions.deserializeFromBytes(browserGetIntent.getByteArrayExtra(KEY_OPTIONS)).resultReceiver)
+
+        val browserCreate = BrowserPublicKeyCredentialCreationOptions.Builder()
+            .setPublicKeyCredentialCreationOptions(
+                PublicKeyCredentialCreationOptions.Builder()
+                    .setRp(PublicKeyCredentialRpEntity("example.com", "Example", null))
+                    .setUser(PublicKeyCredentialUserEntity(byteArrayOf(1), "u", null, "U"))
+                    .setChallenge(byteArrayOf(4, 5, 6))
+                    .setParameters(listOf(PublicKeyCredentialParameters("public-key", -7)))
+                    .setResultReceiver(receiver)
+                    .build()
+            )
+            .setOrigin(Uri.parse("https://example.com"))
+            .build()
+        privService.getRegisterPendingIntent(privCb, browserCreate)
+        val browserCreateIntent = shadowOf(requireNotNull(browserCreatePi)).savedIntent
+        assertNotNull(browserCreateIntent.getParcelableExtra(KEY_RESULT_RECEIVER, ResultReceiver::class.java))
+        assertNull(BrowserPublicKeyCredentialCreationOptions.deserializeFromBytes(browserCreateIntent.getByteArrayExtra(KEY_OPTIONS)).resultReceiver)
+
+        val appService = Fido2AppServiceImpl(context, owner.lifecycle)
+        var appGetPi: PendingIntent? = null
+        var appCreatePi: PendingIntent? = null
+        val appCb = object : IFido2AppCallbacks.Stub() {
+            override fun onPendingIntent(status: Status, pendingIntent: PendingIntent?) {
+                if (appGetPi == null) appGetPi = pendingIntent else appCreatePi = pendingIntent
+            }
+        }
+        appService.getSignPendingIntent(appCb, browserReq.publicKeyCredentialRequestOptions)
+        appService.getRegisterPendingIntent(appCb, browserCreate.publicKeyCredentialCreationOptions)
+        assertNotNull(shadowOf(requireNotNull(appGetPi)).savedIntent.getParcelableExtra(KEY_RESULT_RECEIVER, ResultReceiver::class.java))
+        assertNotNull(shadowOf(requireNotNull(appCreatePi)).savedIntent.getParcelableExtra(KEY_RESULT_RECEIVER, ResultReceiver::class.java))
+    }
+
+    @Test fun credManRejectsMalformedAndDualPrfInputsInsteadOfSilentlyDropping() {
+        val bothJson = JSONObject("""{"prf":{"eval":{"first":"AQID"}},"prfAlreadyHashed":{"eval":{"first":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}}""")
+        assertThrows(IllegalArgumentException::class.java) {
+            bothJson.parseAuthenticationExtensions()
+        }
+        val badHashedLen = JSONObject("""{"prfAlreadyHashed":{"eval":{"first":"AQID"}}}""")
+        assertThrows(IllegalArgumentException::class.java) {
+            badHashedLen.parseAuthenticationExtensions()
+        }
+    }
+
+    @Test fun authenticatorActivityDeliversCredentialAndCancelToResultReceiver() {
+        var deliveredCode: Int? = null
+        var deliveredBundle: Bundle? = null
+        val receiver = object : ResultReceiver(null) {
+            override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
+                deliveredCode = resultCode
+                deliveredBundle = resultData
+            }
+        }
+        val reqOptions = PublicKeyCredentialRequestOptions.Builder()
+            .setChallenge(byteArrayOf(1, 2, 3))
+            .setRpId("example.com")
+            .build()
+        val intent = Intent(context, AuthenticatorActivity::class.java)
+            .putExtra(KEY_SOURCE, AuthenticatorActivity.SOURCE_APP)
+            .putExtra(KEY_TYPE, TYPE_SIGN)
+            .putExtra(KEY_OPTIONS, reqOptions.serializeToBytes())
+            .putExtra(KEY_RESULT_RECEIVER, receiver)
+        val controller = Robolectric.buildActivity(AuthenticatorActivity::class.java, intent).create()
+        controller.get().finishWithError(ErrorCode.NOT_ALLOWED_ERR, "Cancelled on peer")
+        assertEquals(Activity.RESULT_OK, deliveredCode)
+        val raw = deliveredBundle?.getByteArray(FIDO2_KEY_CREDENTIAL_EXTRA)
+        assertNotNull(raw)
+        val pkc = PublicKeyCredential.deserializeFromBytes(raw!!)
+        assertEquals(ErrorCode.NOT_ALLOWED_ERR, (pkc.response as AuthenticatorErrorResponse).errorCode)
+
+        // Cancel path: finishing without delivering a credential notifies ResultReceiver with RESULT_CANCELED.
+        var cancelCode: Int? = null
+        val cancelReceiver = object : ResultReceiver(null) {
+            override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
+                cancelCode = resultCode
+            }
+        }
+        val cancelIntent = Intent(context, AuthenticatorActivity::class.java)
+            .putExtra(KEY_SOURCE, AuthenticatorActivity.SOURCE_APP)
+            .putExtra(KEY_TYPE, TYPE_SIGN)
+            .putExtra(KEY_OPTIONS, reqOptions.serializeToBytes())
+            .putExtra(KEY_RESULT_RECEIVER, cancelReceiver)
+        val cancelController = Robolectric.buildActivity(AuthenticatorActivity::class.java, cancelIntent)
+        cancelController.get().finish()
+        assertEquals(Activity.RESULT_CANCELED, cancelCode)
     }
 }

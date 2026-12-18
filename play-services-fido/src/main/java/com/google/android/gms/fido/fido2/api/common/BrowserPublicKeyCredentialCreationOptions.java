@@ -8,6 +8,7 @@ package com.google.android.gms.fido.fido2.api.common;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Parcel;
+import android.os.ResultReceiver;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import com.google.android.gms.common.internal.safeparcel.SafeParcelable;
@@ -102,6 +103,13 @@ public class BrowserPublicKeyCredentialCreationOptions extends BrowserRequestOpt
     @Nullable
     public String getRequestJson() {
         return delegate.getRequestJson();
+    }
+
+    @Hide
+    @Override
+    @Nullable
+    public ResultReceiver getResultReceiver() {
+        return delegate.getResultReceiver();
     }
 
     @Hide

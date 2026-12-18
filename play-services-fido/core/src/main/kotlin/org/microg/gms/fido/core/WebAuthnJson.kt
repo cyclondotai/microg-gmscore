@@ -26,6 +26,7 @@ data class ClientExtensionOutputs(
     val prf: AuthenticationExtensionsPrfOutputs? = null,
     val largeBlobSupported: Boolean? = null,
     val largeBlobRead: ByteArray? = null,
+    val largeBlobReadRequested: Boolean = false,
     val largeBlobWritten: Boolean? = null,
     val appId: Boolean? = null,
 ) {
@@ -36,6 +37,7 @@ data class ClientExtensionOutputs(
             prf == other.prf &&
             largeBlobSupported == other.largeBlobSupported &&
             largeBlobRead.contentEquals(other.largeBlobRead) &&
+            largeBlobReadRequested == other.largeBlobReadRequested &&
             largeBlobWritten == other.largeBlobWritten &&
             appId == other.appId
     }
@@ -45,6 +47,7 @@ data class ClientExtensionOutputs(
         result = 31 * result + (prf?.hashCode() ?: 0)
         result = 31 * result + (largeBlobSupported?.hashCode() ?: 0)
         result = 31 * result + (largeBlobRead?.contentHashCode() ?: 0)
+        result = 31 * result + largeBlobReadRequested.hashCode()
         result = 31 * result + (largeBlobWritten?.hashCode() ?: 0)
         result = 31 * result + (appId?.hashCode() ?: 0)
         return result
@@ -131,6 +134,8 @@ internal object Base64Url {
  * field 9 (`jsonString`) and consumed by Chromium's `value_conversions.cc` and Android CredMan.
  */
 object WebAuthnJson {
+    private val KNOWN_WEBAUTHN_TRANSPORTS = setOf("usb", "nfc", "ble", "smart-card", "hybrid", "internal")
+
     // SubjectPublicKeyInfo ASN.1 DER prefixes matching GMS PublicKeyCredential.e() & Chromium.
     // P-256 uncompressed point prefix (27 bytes + 32-byte X + 32-byte Y = 91 bytes).
     private val P256_SPKI_PREFIX = byteArrayOf(
@@ -197,7 +202,10 @@ object WebAuthnJson {
 
         val transports = JSONArray()
         for (transport in response.transports) {
-            transports.put(if (transport == Transport.HYBRID.toString()) "hybrid" else transport)
+            val normalized = if (transport == Transport.HYBRID.toString()) "hybrid" else transport
+            if (normalized in KNOWN_WEBAUTHN_TRANSPORTS) {
+                transports.put(normalized)
+            }
         }
 
         return JSONObject().apply {
@@ -239,7 +247,7 @@ object WebAuthnJson {
     private fun encodeAssertionExtensions(ext: ClientExtensionOutputs?): JSONObject = JSONObject().apply {
         if (ext == null) return@apply
         ext.appId?.let { put("appid", it) }
-        if (ext.largeBlobRead != null || ext.largeBlobWritten != null) {
+        if (ext.largeBlobRead != null || ext.largeBlobReadRequested || ext.largeBlobWritten != null) {
             val largeBlobObj = JSONObject()
             ext.largeBlobRead?.let { largeBlobObj.put("blob", Base64Url.encode(it)) }
             ext.largeBlobWritten?.let { largeBlobObj.put("written", it) }

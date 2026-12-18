@@ -50,11 +50,12 @@ class TunnelWebsocket @VisibleForTesting constructor(
     private var socket: WebSocket? = null
 
     private val client: OkHttpClient by lazy {
-        // caBLE v2 tunnels stay idle while the user authenticates on the remote device;
-        // do not apply a short idle read timeout to the upgraded WebSocket.
+        // Bound the initial HTTP 101 WebSocket upgrade handshake; OkHttp clears socket soTimeout
+        // to 0 in RealConnection.newWebSocketStreams after upgrade so idle tunnels stay open
+        // until the ceremony timeout or peer completion.
         OkHttpClient.Builder()
             .connectTimeout(30, TimeUnit.SECONDS)
-            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(10, TimeUnit.SECONDS)
             .build()
     }

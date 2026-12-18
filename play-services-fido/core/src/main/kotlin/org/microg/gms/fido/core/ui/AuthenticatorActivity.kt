@@ -11,6 +11,7 @@ import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.os.Build.VERSION.SDK_INT
 import android.os.Bundle
+import android.os.ResultReceiver
 import android.util.Base64
 import android.util.Log
 import android.util.TypedValue
@@ -93,6 +94,10 @@ class AuthenticatorActivity : AppCompatActivity(), TransportHandlerCallback {
         get() = intent.getStringExtra(KEY_SOURCE)
     private val route: RequestRoute
         get() = RequestRoute(intent.getBooleanExtra(KEY_HYBRID_ONLY, false))
+    @Suppress("DEPRECATION")
+    private val resultReceiver: ResultReceiver?
+        get() = intent.getParcelableExtra(KEY_RESULT_RECEIVER)
+    private var resultDelivered = false
 
     enum class AllowedInstantLevel {
         NONE, PRESELECT, INSTANT
@@ -452,8 +457,9 @@ class AuthenticatorActivity : AppCompatActivity(), TransportHandlerCallback {
         if (source == SOURCE_HYBRID && runCatching { HybridAccountRequests.verifyAuthenticator(this, options ?: error("Missing options")) }.isFailure) {
             finishWithError(NOT_ALLOWED_ERR, "Hybrid session expired"); return
         }
+        val credentialBytes = publicKeyCredential.serializeToBytes()
         val intent = Intent()
-        intent.putExtra(FIDO2_KEY_CREDENTIAL_EXTRA, publicKeyCredential.serializeToBytes())
+        intent.putExtra(FIDO2_KEY_CREDENTIAL_EXTRA, credentialBytes)
         if (source == SOURCE_HYBRID && user != null) {
             intent.putExtra(KEY_USER_JSON, user.toJson())
         }
@@ -463,6 +469,10 @@ class AuthenticatorActivity : AppCompatActivity(), TransportHandlerCallback {
         } else {
             intent.putExtra(FIDO2_KEY_RESPONSE_EXTRA, response.serializeToBytes())
         }
+        resultDelivered = true
+        resultReceiver?.send(RESULT_OK, Bundle().apply {
+            putByteArray(FIDO2_KEY_CREDENTIAL_EXTRA, credentialBytes)
+        })
         setResult(RESULT_OK, intent)
         finish()
     }
@@ -594,6 +604,22 @@ class AuthenticatorActivity : AppCompatActivity(), TransportHandlerCallback {
         return super.onSupportNavigateUp()
     }
 
+    override fun finish() {
+        if (!resultDelivered) {
+            resultDelivered = true
+            resultReceiver?.send(RESULT_CANCELED, null)
+        }
+        super.finish()
+    }
+
+    override fun onDestroy() {
+        if (isFinishing && !resultDelivered) {
+            resultDelivered = true
+            resultReceiver?.send(RESULT_CANCELED, null)
+        }
+        super.onDestroy()
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putBoolean(STATE_ACCOUNT_CHOICE_OFFERED, accountChoiceOffered)
@@ -618,6 +644,8 @@ class AuthenticatorActivity : AppCompatActivity(), TransportHandlerCallback {
         const val KEY_PRESELECTED_TRANSPORT = "transport"
         /** Boolean: offer only the cross-device QR flow, as for Android's "another device" entry. */
         const val KEY_HYBRID_ONLY = "hybridOnly"
+        /** Optional [ResultReceiver] forwarded from [RequestOptions.getResultReceiver] for WebView callers. */
+        const val KEY_RESULT_RECEIVER = "resultReceiver"
         val REQUIRED_EXTRAS = setOf(KEY_SOURCE, KEY_TYPE, KEY_OPTIONS)
 
         const val SOURCE_BROWSER = "browser"

@@ -164,6 +164,7 @@ public class PublicKeyCredentialCreationOptions extends RequestOptions {
     }
 
     @Hide
+    @Override
     @Nullable
     public ResultReceiver getResultReceiver() {
         return resultReceiver;

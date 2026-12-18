@@ -8,6 +8,7 @@
 
 package com.google.android.gms.fido.fido2.api.common;
 
+import android.os.ResultReceiver;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import com.google.android.gms.common.internal.safeparcel.AbstractSafeParcelable;
@@ -34,6 +35,12 @@ public abstract class RequestOptions extends AbstractSafeParcelable {
     @Hide
     @Nullable
     public String getRequestJson() {
+        return null;
+    }
+
+    @Hide
+    @Nullable
+    public ResultReceiver getResultReceiver() {
         return null;
     }
 

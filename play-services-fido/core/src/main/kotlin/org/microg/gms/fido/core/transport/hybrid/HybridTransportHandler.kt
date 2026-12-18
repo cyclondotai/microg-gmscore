@@ -24,6 +24,7 @@ import com.google.android.gms.fido.fido2.api.common.UserVerificationRequirement
 import com.upokecenter.cbor.CBORObject
 import java.io.ByteArrayOutputStream
 import java.security.SecureRandom
+import kotlinx.coroutines.CancellationException
 import org.microg.gms.fido.core.RequestHandlingException
 import org.microg.gms.fido.core.RequestOptionsType
 import org.microg.gms.fido.core.getClientDataAndHash
@@ -44,6 +45,7 @@ import org.microg.gms.fido.core.protocol.msgs.AuthenticatorMakeCredentialRespons
 import org.microg.gms.fido.core.registerOptions
 import org.microg.gms.fido.core.signOptions
 import org.microg.gms.fido.core.transport.AuthenticatorResponseWithUser
+import org.microg.gms.fido.core.transport.CtapStatus
 import org.microg.gms.fido.core.transport.Transport
 import org.microg.gms.fido.core.transport.TransportHandler
 import org.microg.gms.fido.core.transport.TransportHandlerCallback
@@ -75,7 +77,7 @@ class HybridTransportHandler(private val context: Context, callback: TransportHa
             callback?.onStatusChanged(Transport.HYBRID, "CONNECTING", null)
 
             val (clientData, clientDataHash) = getClientDataAndHash(context, options, callerPackage)
-            return hybridClientController.connectClientTunnel(eid, qrSecret) { session ->
+            return hybridClientController.connectClientTunnel(eid, qrSecret, resolveCeremonyTimeoutMs(options)) { session ->
                 executeSession(session, options, clientData, clientDataHash)
             }
         } catch (e: Throwable) {
@@ -93,6 +95,14 @@ class HybridTransportHandler(private val context: Context, callback: TransportHa
         internal const val FLOW_HINT_MAKE_CREDENTIAL = "mc"
         private const val LARGE_BLOB_READ_OVERHEAD = 64
         private const val DEFAULT_MAX_MSG_SIZE = 1024
+        private const val MIN_CEREMONY_TIMEOUT_MS = 30_000L
+        private const val MAX_CEREMONY_TIMEOUT_MS = 300_000L
+
+        internal fun resolveCeremonyTimeoutMs(options: RequestOptions): Long {
+            val requestedMs = options.timeoutSeconds?.takeIf { it.isFinite() && it > 0.0 }?.times(1000.0)?.toLong()
+                ?: HybridClientController.DEFAULT_CEREMONY_TIMEOUT_MS
+            return requestedMs.coerceIn(MIN_CEREMONY_TIMEOUT_MS, MAX_CEREMONY_TIMEOUT_MS)
+        }
 
         /** Fresh 16-byte caBLE v2 QR secret per session (Chromium rejects non-16-byte secrets). */
         internal fun newQrSecret(random: SecureRandom = SecureRandom()): ByteArray =
@@ -106,17 +116,24 @@ class HybridTransportHandler(private val context: Context, callback: TransportHa
             selection: AuthenticatorSelectionCriteria?,
             peerGetInfo: AuthenticatorGetInfoResponse,
         ): Boolean {
-            val peerSupportsRk = peerGetInfo.options?.residentKey != false
+            val peerSupportsRk = peerGetInfo.options?.residentKey == true
             val requirement = selection?.residentKeyRequirement
             return when {
-                selection?.requireResidentKey == true || requirement == ResidentKeyRequirement.RESIDENT_KEY_REQUIRED -> {
-                    if (!peerSupportsRk) {
+                requirement == ResidentKeyRequirement.RESIDENT_KEY_REQUIRED -> {
+                    if (peerGetInfo.options?.residentKey == false) {
                         throw RequestHandlingException(ErrorCode.CONSTRAINT_ERR, "Authenticator does not support resident keys")
                     }
                     true
                 }
                 requirement == ResidentKeyRequirement.RESIDENT_KEY_DISCOURAGED -> false
-                else -> peerSupportsRk
+                requirement == ResidentKeyRequirement.RESIDENT_KEY_PREFERRED -> peerSupportsRk
+                selection?.requireResidentKey == true -> {
+                    if (peerGetInfo.options?.residentKey == false) {
+                        throw RequestHandlingException(ErrorCode.CONSTRAINT_ERR, "Authenticator does not support resident keys")
+                    }
+                    true
+                }
+                else -> false
             }
         }
 
@@ -211,7 +228,15 @@ class HybridTransportHandler(private val context: Context, callback: TransportHa
                         largeBlobMode == HybridClientExtensions.LargeBlobMode.CTAP2_KEY &&
                         result.largeBlobKey != null
                     ) {
-                        readLargeBlobViaCtap2(session, peerGetInfo, result.largeBlobKey)
+                        try {
+                            readLargeBlobViaCtap2(session, peerGetInfo, result.largeBlobKey)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                            // Best-effort optional read: preserve the signed assertion even if the peer
+                            // closes the tunnel or the blob array fails integrity/inflation checks.
+                            null
+                        }
                     } else {
                         null
                     }
@@ -281,26 +306,48 @@ class HybridTransportHandler(private val context: Context, callback: TransportHa
             }
         }
 
-        /** Maps CTAP2 status bytes to WebAuthn [ErrorCode] values (matching GMS `chtc` / Chromium). */
-        internal fun mapCtapStatusToErrorCode(status: Int): ErrorCode = when (status) {
-            0x19 -> ErrorCode.INVALID_STATE_ERR // CTAP2_ERR_CREDENTIAL_EXCLUDED
-            0x22 -> ErrorCode.TIMEOUT_ERR       // CTAP2_ERR_USER_ACTION_TIMEOUT
-            0x27,                               // CTAP2_ERR_OPERATION_DENIED
-            0x2E,                               // CTAP2_ERR_NO_CREDENTIALS
-            0x31,                               // CTAP2_ERR_PIN_INVALID
-            0x33,                               // CTAP2_ERR_PIN_AUTH_INVALID
-            0x36,                               // CTAP2_ERR_PIN_REQUIRED
-            0x3A,                               // CTAP2_ERR_KEEPALIVE_CANCEL
-            0x3C,                               // CTAP2_ERR_UV_BLOCKED
-            0x3F -> ErrorCode.NOT_ALLOWED_ERR   // CTAP2_ERR_UV_INVALID
-            0x17,                               // CTAP2_ERR_KEY_STORE_FULL
-            0x18 -> ErrorCode.CONSTRAINT_ERR    // CTAP2_ERR_LARGE_BLOB_STORAGE_FULL
-            0x26,                               // CTAP2_ERR_UNSUPPORTED_ALGORITHM
-            0x2B,                               // CTAP2_ERR_UNSUPPORTED_OPTION
-            0x2C,                               // CTAP2_ERR_INVALID_OPTION
-            0x2F -> ErrorCode.NOT_SUPPORTED_ERR // CTAP2_ERR_USER_ACTION_PENDING / unsupported
-            0x01, 0x02, 0x11, 0x12, 0x14, 0x16 -> ErrorCode.DATA_ERR
-            else -> ErrorCode.UNKNOWN_ERR
+        /** Maps CTAP2 status bytes to WebAuthn [ErrorCode] values using [CtapStatus] / GMS `chvp`. */
+        internal fun mapCtapStatusToErrorCode(status: Int): ErrorCode {
+            if (status == 0x41) return ErrorCode.NOT_ALLOWED_ERR // CTAP2_ERR_CROSS_DEVICE_FALLBACK
+            return when (CtapStatus.fromByte(status.toByte())) {
+                CtapStatus.CTAP2_ERR_CREDENTIAL_EXCLUDED -> ErrorCode.INVALID_STATE_ERR
+                CtapStatus.CTAP1_ERR_TIMEOUT,
+                CtapStatus.CTAP2_ERR_USER_ACTION_TIMEOUT,
+                CtapStatus.CTAP2_ERR_ACTION_TIMEOUT -> ErrorCode.TIMEOUT_ERR
+                CtapStatus.CTAP2_ERR_KEEPALIVE_CANCEL -> ErrorCode.ABORT_ERR
+                CtapStatus.CTAP2_ERR_OPERATION_DENIED,
+                CtapStatus.CTAP2_ERR_NO_CREDENTIALS,
+                CtapStatus.CTAP2_ERR_NOT_ALLOWED,
+                CtapStatus.CTAP2_ERR_INVALID_CREDENTIAL,
+                CtapStatus.CTAP2_ERR_PIN_INVALID,
+                CtapStatus.CTAP2_ERR_PIN_BLOCKED,
+                CtapStatus.CTAP2_ERR_PIN_AUTH_INVALID,
+                CtapStatus.CTAP2_ERR_PIN_NOT_SET,
+                CtapStatus.CTAP2_ERR_PUAT_REQUIRED,
+                CtapStatus.CTAP2_ERR_UP_REQUIRED,
+                CtapStatus.CTAP2_ERR_UNAUTHORIZED_PERMISSION,
+                CtapStatus.CTAP1_ERR_OTHER -> ErrorCode.NOT_ALLOWED_ERR
+                CtapStatus.CTAP2_ERR_KEY_STORE_FULL,
+                CtapStatus.CTAP2_ERR_LARGE_BLOB_STORAGE_FULL,
+                CtapStatus.CTAP2_ERR_FP_DATABASE_FULL,
+                CtapStatus.CTAP2_ERR_PIN_AUTH_BLOCKED,
+                CtapStatus.CTAP2_ERR_PIN_POLICY_VIOLATION,
+                CtapStatus.CTAP2_ERR_UV_BLOCKED,
+                CtapStatus.CTAP2_ERR_UV_INVALID -> ErrorCode.CONSTRAINT_ERR
+                CtapStatus.CTAP1_ERR_INVALID_COMMAND,
+                CtapStatus.CTAP2_ERR_UNSUPPORTED_ALGORITHM,
+                CtapStatus.CTAP2_ERR_UNSUPPORTED_OPTION,
+                CtapStatus.CTAP2_ERR_INVALID_OPTION,
+                CtapStatus.CTAP2_ERR_INVALID_SUBCOMMAND -> ErrorCode.NOT_SUPPORTED_ERR
+                CtapStatus.CTAP1_ERR_INVALID_PARAMETER,
+                CtapStatus.CTAP2_ERR_CBOR_UNEXPECTED_TYPE,
+                CtapStatus.CTAP2_ERR_INVALID_CBOR,
+                CtapStatus.CTAP2_ERR_MISSING_PARAMETER,
+                CtapStatus.CTAP2_ERR_LIMIT_EXCEEDED,
+                CtapStatus.CTAP2_ERR_REQUEST_TOO_LARGE,
+                CtapStatus.CTAP2_ERR_INTEGRITY_FAILURE -> ErrorCode.DATA_ERR
+                else -> ErrorCode.UNKNOWN_ERR
+            }
         }
     }
 }

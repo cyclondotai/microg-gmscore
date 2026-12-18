@@ -226,9 +226,12 @@ fun JSONObject.parseAuthenticationExtensions(): AuthenticationExtensions {
     val builder = AuthenticationExtensions.Builder()
     if (has("fidoAppIdExtension")) builder.setFido2Extension(FidoAppIdExtension(getJSONObject("fidoAppIdExtension").getString("appid")))
     if (has("appid")) builder.setFido2Extension(FidoAppIdExtension(getString("appid")))
+    val hasPrf = has("prf") && !isNull("prf")
+    val hasPrfHashed = has("prfAlreadyHashed") && !isNull("prfAlreadyHashed")
+    require(!(hasPrf && hasPrfHashed)) { "Cannot specify both prf and prfAlreadyHashed" }
     when {
-        has("prf") && !isNull("prf") -> runCatching { builder.setPrfExtension(getJSONObject("prf").parsePrfExtension(alreadyHashed = false)) }
-        has("prfAlreadyHashed") && !isNull("prfAlreadyHashed") -> runCatching { builder.setPrfExtension(getJSONObject("prfAlreadyHashed").parsePrfExtension(alreadyHashed = true)) }
+        hasPrf -> builder.setPrfExtension(getJSONObject("prf").parsePrfExtension(alreadyHashed = false))
+        hasPrfHashed -> builder.setPrfExtension(getJSONObject("prfAlreadyHashed").parsePrfExtension(alreadyHashed = true))
     }
     return builder.build()
 }

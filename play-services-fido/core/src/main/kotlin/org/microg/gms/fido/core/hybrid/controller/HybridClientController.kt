@@ -22,10 +22,12 @@ import com.google.android.gms.fido.fido2.api.common.ErrorCode
 import com.upokecenter.cbor.CBORObject
 import com.upokecenter.cbor.CBORType
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import org.microg.gms.fido.core.RequestHandlingException
 import org.microg.gms.fido.core.hybrid.ble.HybridClientScan
@@ -78,6 +80,7 @@ internal class HybridClientTunnelState(
     private var ephemeralKeyPair: Pair<ECPublicKey, ECPrivateKey>? = null
     private var noise: NoiseHandshakeState? = null
     private var crypter: NoiseCrypter? = null
+    private var protocolRevision: Int = 1
     private var cachedGetInfo: AuthenticatorGetInfoResponse? = null
     private val readyDeferred = CompletableDeferred<AuthenticatorGetInfoResponse>()
     private var pendingCtapResponse: CompletableDeferred<ByteArray>? = null
@@ -148,9 +151,13 @@ internal class HybridClientTunnelState(
             }
             val activeCrypter = crypter
                 ?: throw RequestHandlingException(ErrorCode.UNKNOWN_ERR, "Hybrid crypter unavailable")
-            val frame = ByteArray(1 + ctapCommand.size).apply {
-                this[0] = MSG_TYPE_CTAP
-                System.arraycopy(ctapCommand, 0, this, 1, ctapCommand.size)
+            val frame = if (protocolRevision == 0) {
+                ctapCommand
+            } else {
+                ByteArray(1 + ctapCommand.size).apply {
+                    this[0] = MSG_TYPE_CTAP
+                    System.arraycopy(ctapCommand, 0, this, 1, ctapCommand.size)
+                }
             }
             val ct = activeCrypter.encrypt(frame)
                 ?: throw RequestHandlingException(ErrorCode.UNKNOWN_ERR, "Hybrid encryption failed")
@@ -172,7 +179,7 @@ internal class HybridClientTunnelState(
     override fun sendShutdown() {
         val encrypted = synchronized(lock) {
             if (phase == Phase.CLOSED) return
-            val shouldSend = phase == Phase.READY || phase == Phase.AWAITING_POST_HANDSHAKE
+            val shouldSend = protocolRevision > 0 && (phase == Phase.READY || phase == Phase.AWAITING_POST_HANDSHAKE)
             phase = Phase.CLOSED
             val ct = if (shouldSend) crypter?.encrypt(byteArrayOf(MSG_TYPE_SHUTDOWN)) else null
             val pending = pendingCtapResponse
@@ -226,8 +233,9 @@ internal class HybridClientTunnelState(
             return failLocked(RequestHandlingException(ErrorCode.UNKNOWN_ERR, "Empty post-handshake message"))
         }
 
-        val cbor = decodePostHandshakeCbor(plain)
+        val decodedPostHandshake = decodePostHandshakeCbor(plain)
             ?: return failLocked(RequestHandlingException(ErrorCode.DATA_ERR, "Invalid post-handshake CBOR"))
+        val (cbor, revision) = decodedPostHandshake
         val getInfoBytes = cbor[1]?.takeIf { it.type == CBORType.ByteString }?.GetByteString()
             ?: return failLocked(RequestHandlingException(ErrorCode.DATA_ERR, "Post-handshake message missing getInfo"))
         val getInfo = runCatching {
@@ -236,10 +244,11 @@ internal class HybridClientTunnelState(
             return failLocked(RequestHandlingException(ErrorCode.DATA_ERR, "Failed to decode peer getInfo"))
         }
 
+        protocolRevision = revision
         cachedGetInfo = getInfo
         phase = Phase.READY
         return {
-            log("Post-handshake getInfo decoded: extensions=${getInfo.extensions}, options=${getInfo.options}")
+            log("Post-handshake getInfo decoded (rev=$revision): extensions=${getInfo.extensions}, options=${getInfo.options}")
             readyDeferred.complete(getInfo)
         }
     }
@@ -249,6 +258,18 @@ internal class HybridClientTunnelState(
             ?: return failLocked(RequestHandlingException(ErrorCode.UNKNOWN_ERR, "Failed to decrypt tunnel message"))
         if (plain.isEmpty()) {
             return failLocked(RequestHandlingException(ErrorCode.UNKNOWN_ERR, "Empty tunnel message"))
+        }
+        if (protocolRevision == 0) {
+            // caBLE v2 revision-0 carries raw untyped CTAP responses (a leading 0x00 is CTAP2_OK, not SHUTDOWN).
+            val target = pendingCtapResponse
+            pendingCtapResponse = null
+            return {
+                if (target != null && !target.isCompleted) {
+                    target.complete(plain)
+                } else {
+                    log("Received unexpected rev-0 CTAP response with no pending request")
+                }
+            }
         }
         val type = plain[0]
         val payload = plain.copyOfRange(1, plain.size)
@@ -297,15 +318,22 @@ internal class HybridClientTunnelState(
         internal const val MSG_TYPE_CTAP: Byte = 0x01
         internal const val MSG_TYPE_UPDATE: Byte = 0x02
 
-        internal fun decodePostHandshakeCbor(plain: ByteArray): CBORObject? {
+        internal fun decodePostHandshakeCbor(plain: ByteArray): Pair<CBORObject, Int>? {
             runCatching { CBORObject.DecodeFromBytes(plain) }
                 .getOrNull()
                 ?.takeIf { it.type == CBORType.Map }
-                ?.let { return it }
-            // Fallback for caBLE v2 revision-0 padded post-handshake CBOR map (trailing zero padding).
+                ?.let { return it to 1 }
+            // Fallback for caBLE v2 revision-0 padded post-handshake CBOR map: validate that every
+            // trailing byte after the CBOR map is zero padding.
             return runCatching {
-                CBORObject.Read(ByteArrayInputStream(plain))
-            }.getOrNull()?.takeIf { it.type == CBORType.Map }
+                val stream = ByteArrayInputStream(plain)
+                val obj = CBORObject.Read(stream)
+                if (obj.type != CBORType.Map || stream.available() <= 0) return null
+                while (stream.available() > 0) {
+                    if (stream.read() != 0) return null
+                }
+                obj to 0
+            }.getOrNull()
         }
     }
 }
@@ -343,6 +371,7 @@ class HybridClientController(context: Context, val staticKey: Pair<ECPublicKey, 
     suspend fun <T> connectClientTunnel(
         eid: ByteArray,
         seed: ByteArray,
+        timeoutMs: Long = DEFAULT_CEREMONY_TIMEOUT_MS,
         block: suspend (HybridClientSession) -> T,
     ): T {
         val activeWs = AtomicReference<TunnelWebsocket?>()
@@ -380,8 +409,12 @@ class HybridClientController(context: Context, val staticKey: Pair<ECPublicKey, 
         clientTransport.startConnecting()
 
         return try {
-            state.awaitReady()
-            block(state)
+            withTimeout(timeoutMs) {
+                state.awaitReady()
+                block(state)
+            }
+        } catch (_: TimeoutCancellationException) {
+            throw RequestHandlingException(ErrorCode.TIMEOUT_ERR, "Hybrid tunnel timed out")
         } finally {
             runCatching { state.sendShutdown() }
             runCatching { clientTransport.stopConnecting() }
@@ -489,5 +522,6 @@ class HybridClientController(context: Context, val staticKey: Pair<ECPublicKey, 
     companion object {
         private const val BLUETOOTH_ENABLE_TIMEOUT_MS = 5_000L
         private const val SCANNER_READY_TIMEOUT_MS = 1_500L
+        internal const val DEFAULT_CEREMONY_TIMEOUT_MS = 120_000L
     }
 }

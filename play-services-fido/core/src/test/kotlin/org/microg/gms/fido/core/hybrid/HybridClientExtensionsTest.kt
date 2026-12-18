@@ -10,6 +10,7 @@ import com.google.android.gms.fido.fido2.api.common.AuthenticationExtensions
 import com.google.android.gms.fido.fido2.api.common.AuthenticationExtensionsPrfOutputs
 import com.google.android.gms.fido.fido2.api.common.AuthenticatorAssertionResponse
 import com.google.android.gms.fido.fido2.api.common.AuthenticatorAttestationResponse
+import com.google.android.gms.fido.fido2.api.common.AuthenticatorSelectionCriteria
 import com.google.android.gms.fido.fido2.api.common.ErrorCode
 import com.google.android.gms.fido.fido2.api.common.PrfExtension
 import com.google.android.gms.fido.fido2.api.common.PublicKeyCredentialCreationOptions
@@ -18,6 +19,7 @@ import com.google.android.gms.fido.fido2.api.common.PublicKeyCredentialParameter
 import com.google.android.gms.fido.fido2.api.common.PublicKeyCredentialRequestOptions
 import com.google.android.gms.fido.fido2.api.common.PublicKeyCredentialRpEntity
 import com.google.android.gms.fido.fido2.api.common.PublicKeyCredentialUserEntity
+import com.google.android.gms.fido.fido2.api.common.ResidentKeyRequirement
 import com.google.android.gms.fido.fido2.api.common.UserVerificationRequirement
 import com.upokecenter.cbor.CBORObject
 import kotlinx.coroutines.runBlocking
@@ -305,6 +307,11 @@ class HybridClientExtensionsTest {
             .setUser(PublicKeyCredentialUserEntity(byteArrayOf(1, 2, 3), "alice", null, "Alice"))
             .setChallenge(byteArrayOf(9, 8, 7))
             .setParameters(listOf(PublicKeyCredentialParameters("public-key", -7)))
+            .setAuthenticatorSelection(
+                AuthenticatorSelectionCriteria.Builder()
+                    .setResidentKeyRequirement(ResidentKeyRequirement.RESIDENT_KEY_PREFERRED)
+                    .build()
+            )
             .setRequestJson(requestJson)
             .build()
 
@@ -460,13 +467,212 @@ class HybridClientExtensionsTest {
     }
 
     @Test fun ctapStatusCodesMapToProperWebAuthnErrorCodes() {
-        assertEquals(ErrorCode.NOT_ALLOWED_ERR, HybridTransportHandler.mapCtapStatusToErrorCode(0x2E))
-        assertEquals(ErrorCode.NOT_ALLOWED_ERR, HybridTransportHandler.mapCtapStatusToErrorCode(0x27))
-        assertEquals(ErrorCode.NOT_ALLOWED_ERR, HybridTransportHandler.mapCtapStatusToErrorCode(0x3A))
         assertEquals(ErrorCode.INVALID_STATE_ERR, HybridTransportHandler.mapCtapStatusToErrorCode(0x19))
-        assertEquals(ErrorCode.TIMEOUT_ERR, HybridTransportHandler.mapCtapStatusToErrorCode(0x22))
+        assertEquals(ErrorCode.TIMEOUT_ERR, HybridTransportHandler.mapCtapStatusToErrorCode(0x05))
+        assertEquals(ErrorCode.TIMEOUT_ERR, HybridTransportHandler.mapCtapStatusToErrorCode(0x2F))
+        assertEquals(ErrorCode.TIMEOUT_ERR, HybridTransportHandler.mapCtapStatusToErrorCode(0x3A))
+        assertEquals(ErrorCode.ABORT_ERR, HybridTransportHandler.mapCtapStatusToErrorCode(0x2D))
+        assertEquals(ErrorCode.NOT_ALLOWED_ERR, HybridTransportHandler.mapCtapStatusToErrorCode(0x22))
+        assertEquals(ErrorCode.NOT_ALLOWED_ERR, HybridTransportHandler.mapCtapStatusToErrorCode(0x27))
+        assertEquals(ErrorCode.NOT_ALLOWED_ERR, HybridTransportHandler.mapCtapStatusToErrorCode(0x2E))
+        assertEquals(ErrorCode.NOT_ALLOWED_ERR, HybridTransportHandler.mapCtapStatusToErrorCode(0x30))
+        assertEquals(ErrorCode.NOT_ALLOWED_ERR, HybridTransportHandler.mapCtapStatusToErrorCode(0x32))
+        assertEquals(ErrorCode.NOT_ALLOWED_ERR, HybridTransportHandler.mapCtapStatusToErrorCode(0x41))
+        assertEquals(ErrorCode.NOT_ALLOWED_ERR, HybridTransportHandler.mapCtapStatusToErrorCode(0x7F))
+        assertEquals(ErrorCode.CONSTRAINT_ERR, HybridTransportHandler.mapCtapStatusToErrorCode(0x18))
+        assertEquals(ErrorCode.CONSTRAINT_ERR, HybridTransportHandler.mapCtapStatusToErrorCode(0x28))
+        assertEquals(ErrorCode.CONSTRAINT_ERR, HybridTransportHandler.mapCtapStatusToErrorCode(0x34))
         assertEquals(ErrorCode.NOT_SUPPORTED_ERR, HybridTransportHandler.mapCtapStatusToErrorCode(0x26))
+        assertEquals(ErrorCode.NOT_SUPPORTED_ERR, HybridTransportHandler.mapCtapStatusToErrorCode(0x2B))
         assertEquals(ErrorCode.DATA_ERR, HybridTransportHandler.mapCtapStatusToErrorCode(0x12))
+    }
+
+    @Test fun evalByCredentialDepth5EncodesAndTransactsThroughExecuteSession() = runBlocking {
+        val credId = byteArrayOf(0x10, 0x20, 0x30, 0x40)
+        val rawFirst = "cred-salt-1".toByteArray()
+        val rawSecond = "cred-salt-2".toByteArray()
+        val prfOut1 = ByteArray(32) { 0x41 }
+        val prfOut2 = ByteArray(32) { 0x42 }
+        val requestJson = JSONObject().apply {
+            put("extensions", JSONObject().apply {
+                put("prf", JSONObject().apply {
+                    put("evalByCredential", JSONObject().apply {
+                        put(Base64Url.encode(credId), JSONObject().apply {
+                            put("first", Base64Url.encode(rawFirst))
+                            put("second", Base64Url.encode(rawSecond))
+                        })
+                    })
+                })
+            })
+        }.toString()
+        val options = PublicKeyCredentialRequestOptions.Builder()
+            .setChallenge(byteArrayOf(1, 2, 3))
+            .setRpId("example.com")
+            .setAllowList(listOf(PublicKeyCredentialDescriptor("public-key", credId, null)))
+            .setRequestJson(requestJson)
+            .build()
+        val peerInfo = AuthenticatorGetInfoResponse(
+            versions = listOf("FIDO_2_1"),
+            extensions = listOf("prf"),
+            aaguid = aaguid,
+            options = AuthenticatorGetInfoResponse.Companion.Options(userVerification = true),
+        )
+        var receivedPrfFirst: ByteArray? = null
+        var receivedPrfSecond: ByteArray? = null
+        val session = fakeSession(peerInfo) { cmd ->
+            assertEquals(Ctap2CommandCode.AuthenticatorGetAssertion.byte, cmd[0])
+            val reqCbor = CBORObject.DecodeFromBytes(cmd.copyOfRange(1, cmd.size))
+            val byCred = reqCbor[4]["prf"]["evalByCredential"]
+            val entry = byCred[CBORObject.FromObject(credId)]
+            receivedPrfFirst = entry["first"].GetByteString()
+            receivedPrfSecond = entry["second"].GetByteString()
+            val unsigned = CBORObject.NewMap().apply {
+                set("prf", CBORObject.NewMap().apply {
+                    set("results", CBORObject.NewMap().apply {
+                        set("first", CBORObject.FromObject(prfOut1))
+                        set("second", CBORObject.FromObject(prfOut2))
+                    })
+                })
+            }
+            val resp = AuthenticatorGetAssertionResponse(
+                credential = PublicKeyCredentialDescriptor("public-key", credId, null),
+                authData = sampleAuthData,
+                signature = sampleSig,
+                user = null,
+                numberOfCredentials = null,
+                unsignedExtensionOutputs = unsigned,
+            )
+            byteArrayOf(0x00) + resp.encodePayload()
+        }
+
+        val result = HybridTransportHandler.executeSession(session, options, clientData, clientDataHash)
+        assertArrayEquals(HybridClientExtensions.hashPrfInput(rawFirst), receivedPrfFirst)
+        assertArrayEquals(HybridClientExtensions.hashPrfInput(rawSecond), receivedPrfSecond)
+        assertArrayEquals(prfOut1, result.clientExtensionOutputs?.prf?.first)
+        assertArrayEquals(prfOut2, result.clientExtensionOutputs?.prf?.second)
+    }
+
+    @Test fun omittedResidentKeyDefaultsFalseEvenWhenPeerSupportsRk() {
+        val peerSupportsRk = AuthenticatorGetInfoResponse(
+            versions = listOf("FIDO_2_1"),
+            aaguid = aaguid,
+            options = AuthenticatorGetInfoResponse.Companion.Options(residentKey = true),
+        )
+        assertFalse(HybridTransportHandler.resolveResidentKey(null, peerSupportsRk))
+        assertFalse(HybridTransportHandler.resolveResidentKey(AuthenticatorSelectionCriteria.Builder().build(), peerSupportsRk))
+        assertTrue(
+            HybridTransportHandler.resolveResidentKey(
+                AuthenticatorSelectionCriteria.Builder().setRequireResidentKey(true).build(),
+                peerSupportsRk,
+            )
+        )
+        assertTrue(
+            HybridTransportHandler.resolveResidentKey(
+                AuthenticatorSelectionCriteria.Builder()
+                    .setResidentKeyRequirement(ResidentKeyRequirement.RESIDENT_KEY_PREFERRED)
+                    .build(),
+                peerSupportsRk,
+            )
+        )
+        assertFalse(
+            HybridTransportHandler.resolveResidentKey(
+                AuthenticatorSelectionCriteria.Builder()
+                    .setResidentKeyRequirement(ResidentKeyRequirement.RESIDENT_KEY_DISCOURAGED)
+                    .setRequireResidentKey(true)
+                    .build(),
+                peerSupportsRk,
+            )
+        )
+    }
+
+    @Test fun optionalLargeBlobReadFailureAndTunnelClosePreserveSignedAssertionAndEchoEmptyLargeBlob() = runBlocking {
+        val credId = byteArrayOf(0x71, 0x72, 0x73, 0x74)
+        val readJson = JSONObject().put("extensions", JSONObject().put("largeBlob", JSONObject().put("read", true))).toString()
+        val options = PublicKeyCredentialRequestOptions.Builder()
+            .setChallenge(byteArrayOf(1, 2, 3))
+            .setRpId("apple.com")
+            .setAllowList(listOf(PublicKeyCredentialDescriptor("public-key", credId, null)))
+            .setRequestJson(readJson)
+            .build()
+
+        // Case 1: Inline largeBlob returns corrupt DEFLATE stream -> assertion still succeeds, largeBlob: {}.
+        val inlinePeer = AuthenticatorGetInfoResponse(
+            versions = listOf("FIDO_2_1"),
+            extensions = listOf("largeBlob"),
+            aaguid = aaguid,
+            options = AuthenticatorGetInfoResponse.Companion.Options(userVerification = true),
+        )
+        val corruptSession = fakeSession(inlinePeer) {
+            val unsigned = CBORObject.NewMap().apply {
+                set("largeBlob", CBORObject.NewMap().apply {
+                    set("blob", CBORObject.FromObject(byteArrayOf(0xFF.toByte(), 0xEE.toByte(), 0xDD.toByte())))
+                    set("originalSize", CBORObject.FromObject(64))
+                })
+            }
+            byteArrayOf(0x00) + AuthenticatorGetAssertionResponse(
+                credential = PublicKeyCredentialDescriptor("public-key", credId, null),
+                authData = sampleAuthData,
+                signature = sampleSig,
+                user = null,
+                numberOfCredentials = null,
+                unsignedExtensionOutputs = unsigned,
+            ).encodePayload()
+        }
+        val corruptRes = HybridTransportHandler.executeSession(corruptSession, options, clientData, clientDataHash)
+        assertNull(corruptRes.clientExtensionOutputs?.largeBlobRead)
+        assertTrue(corruptRes.clientExtensionOutputs?.largeBlobReadRequested == true)
+        val corruptJson = JSONObject(
+            WebAuthnJson.encode(Base64Url.encode(credId), credId, corruptRes.response, "cross-platform", corruptRes.clientExtensionOutputs)
+        )
+        val lbObj = corruptJson.getJSONObject("clientExtensionResults").getJSONObject("largeBlob")
+        assertFalse(lbObj.has("blob"))
+
+        // Case 2: CTAP2 largeBlobKey fallback where peer closes tunnel right after assertion -> assertion preserved.
+        val ctap2Peer = AuthenticatorGetInfoResponse(
+            versions = listOf("FIDO_2_1"),
+            extensions = listOf("largeBlobKey"),
+            aaguid = aaguid,
+            options = AuthenticatorGetInfoResponse.Companion.Options(largeBlobs = true, userVerification = true),
+        )
+        val closeAfterAssertionSession = fakeSession(ctap2Peer) { cmd ->
+            if (cmd[0] == Ctap2CommandCode.AuthenticatorGetAssertion.byte) {
+                byteArrayOf(0x00) + AuthenticatorGetAssertionResponse(
+                    credential = PublicKeyCredentialDescriptor("public-key", credId, null),
+                    authData = sampleAuthData,
+                    signature = sampleSig,
+                    user = null,
+                    numberOfCredentials = null,
+                    largeBlobKey = ByteArray(32) { 0x22 },
+                ).encodePayload()
+            } else {
+                throw RequestHandlingException(ErrorCode.UNKNOWN_ERR, "Tunnel closed after assertion")
+            }
+        }
+        val closedRes = HybridTransportHandler.executeSession(closeAfterAssertionSession, options, clientData, clientDataHash)
+        assertNull(closedRes.clientExtensionOutputs?.largeBlobRead)
+        assertTrue(closedRes.clientExtensionOutputs?.largeBlobReadRequested == true)
+
+        // Case 3: Inline largeBlob write answered with empty map {} -> written=false.
+        val writeJson = JSONObject().put("extensions", JSONObject().put("largeBlob", JSONObject().put("write", Base64Url.encode("hi".toByteArray())))).toString()
+        val writeOpts = PublicKeyCredentialRequestOptions.Builder()
+            .setChallenge(byteArrayOf(1, 2, 3))
+            .setRpId("apple.com")
+            .setAllowList(listOf(PublicKeyCredentialDescriptor("public-key", credId, null)))
+            .setRequestJson(writeJson)
+            .build()
+        val emptyWriteSession = fakeSession(inlinePeer) {
+            val unsigned = CBORObject.NewMap().apply { set("largeBlob", CBORObject.NewMap()) }
+            byteArrayOf(0x00) + AuthenticatorGetAssertionResponse(
+                credential = PublicKeyCredentialDescriptor("public-key", credId, null),
+                authData = sampleAuthData,
+                signature = sampleSig,
+                user = null,
+                numberOfCredentials = null,
+                unsignedExtensionOutputs = unsigned,
+            ).encodePayload()
+        }
+        val writeRes = HybridTransportHandler.executeSession(emptyWriteSession, writeOpts, clientData, clientDataHash)
+        assertEquals(false, writeRes.clientExtensionOutputs?.largeBlobWritten)
     }
 
     @Test fun qrCodePayloadIncludesOptionalFlowHint() {
