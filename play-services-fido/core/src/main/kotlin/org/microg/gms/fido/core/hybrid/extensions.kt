@@ -23,8 +23,8 @@ enum class HandshakePhase { NONE, CLIENT_HELLO_SENT, READY }
 const val HKDF_ALGORITHM = "HmacSHA256"
 const val AEMK_ALGORITHM = "AES"
 const val EC_ALGORITHM = "EC"
-val UUID_ANDROID: ParcelUuid = ParcelUuid.fromString("0000fff9-0000-1000-8000-00805f9b34fb")
-val UUID_IOS: ParcelUuid = ParcelUuid.fromString("0000fde2-0000-1000-8000-00805f9b34fb")
+val UUID_ANDROID: ParcelUuid by lazy { ParcelUuid.fromString("0000fff9-0000-1000-8000-00805f9b34fb") }
+val UUID_IOS: ParcelUuid by lazy { ParcelUuid.fromString("0000fde2-0000-1000-8000-00805f9b34fb") }
 val EMPTY_SERVICE_DATA = ByteArray(20)
 val EMPTY_SERVICE_DATA_MASK = ByteArray(20)
 

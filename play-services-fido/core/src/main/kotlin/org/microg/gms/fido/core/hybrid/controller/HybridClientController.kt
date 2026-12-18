@@ -19,11 +19,15 @@ import androidx.annotation.RequiresApi
 import androidx.annotation.RequiresPermission
 import androidx.annotation.VisibleForTesting
 import com.google.android.gms.fido.fido2.api.common.ErrorCode
+import com.upokecenter.cbor.CBORObject
+import com.upokecenter.cbor.CBORType
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import org.microg.gms.fido.core.RequestHandlingException
-import org.microg.gms.fido.core.hybrid.HandshakePhase
 import org.microg.gms.fido.core.hybrid.ble.HybridClientScan
 import org.microg.gms.fido.core.hybrid.generateEcKeyPair
 import org.microg.gms.fido.core.hybrid.transport.ClientTunnelTransport
@@ -35,27 +39,287 @@ import org.microg.gms.fido.core.hybrid.tunnel.TunnelWebsocket
 import org.microg.gms.fido.core.hybrid.utils.CryptoHelper
 import org.microg.gms.fido.core.hybrid.utils.NoiseCrypter
 import org.microg.gms.fido.core.hybrid.utils.NoiseHandshakeState
+import org.microg.gms.fido.core.protocol.msgs.AuthenticatorGetInfoResponse
+import java.io.ByteArrayInputStream
 import java.security.interfaces.ECPrivateKey
 import java.security.interfaces.ECPublicKey
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 private const val TAG = "HybridClientController"
+
+interface HybridClientSession {
+    val peerGetInfo: AuthenticatorGetInfoResponse
+    suspend fun transact(ctapCommand: ByteArray): ByteArray
+    fun sendShutdown()
+}
+
+/**
+ * Pure caBLE v2 initiator state machine matching GMS `ClientTunnelTransport` (`ciwq`) and Chromium
+ * `FidoTunnelDevice`: Noise KNpsk0 handshake with ServerHello tag verification, post-handshake
+ * `getInfo` extraction before sending any CTAP command, sequential CTAP transactions, out-of-band
+ * `UPDATE` (0x02) frame handling, and graceful `SHUTDOWN` (0x00).
+ */
+internal class HybridClientTunnelState(
+    private val staticKey: Pair<ECPublicKey, ECPrivateKey>,
+    private val sendRaw: (ByteArray) -> Unit,
+    private val log: (String) -> Unit = { Log.d(TAG, it) },
+) : HybridClientSession {
+    private enum class Phase {
+        NONE,
+        CLIENT_HELLO_SENT,
+        AWAITING_POST_HANDSHAKE,
+        READY,
+        CLOSED,
+    }
+
+    private val lock = Any()
+    private val transactMutex = Mutex()
+    private var phase = Phase.NONE
+    private var ephemeralKeyPair: Pair<ECPublicKey, ECPrivateKey>? = null
+    private var noise: NoiseHandshakeState? = null
+    private var crypter: NoiseCrypter? = null
+    private var cachedGetInfo: AuthenticatorGetInfoResponse? = null
+    private val readyDeferred = CompletableDeferred<AuthenticatorGetInfoResponse>()
+    private var pendingCtapResponse: CompletableDeferred<ByteArray>? = null
+
+    override val peerGetInfo: AuthenticatorGetInfoResponse
+        get() = cachedGetInfo ?: error("Hybrid tunnel not ready")
+
+    suspend fun awaitReady(): AuthenticatorGetInfoResponse = readyDeferred.await()
+
+    fun onSocketConnected(psk: ByteArray) {
+        val hello = synchronized(lock) {
+            if (phase != Phase.NONE) return
+            val nh = NoiseHandshakeState(mode = 3).also { noise = it }
+            nh.mixHash(byteArrayOf(1))
+            nh.mixHash(CryptoHelper.uncompress(staticKey.first))
+            nh.mixKeyAndHash(psk)
+
+            val eph = generateEcKeyPair().also { ephemeralKeyPair = it }
+            val ephPub = CryptoHelper.uncompress(eph.first)
+            nh.mixHash(ephPub)
+            nh.mixKey(ephPub)
+
+            val ciphertext = nh.encryptAndHash(ByteArray(0))
+            phase = Phase.CLIENT_HELLO_SENT
+            ephPub + ciphertext
+        }
+        log(">> ClientHello sent")
+        sendRaw(hello)
+    }
+
+    fun onMessage(data: ByteArray) {
+        val action: () -> Unit = synchronized(lock) {
+            when (phase) {
+                Phase.CLIENT_HELLO_SENT -> handleServerHelloLocked(data)
+                Phase.AWAITING_POST_HANDSHAKE -> handlePostHandshakeLocked(data)
+                Phase.READY -> handleTunnelMessageLocked(data)
+                Phase.CLOSED -> ({})
+                Phase.NONE -> failLocked(RequestHandlingException(ErrorCode.UNKNOWN_ERR, "Message received before handshake"))
+            }
+        }
+        action()
+    }
+
+    fun onSocketError(error: Throwable) {
+        val action = synchronized(lock) {
+            val wrapped = if (error is RequestHandlingException) {
+                error
+            } else {
+                RequestHandlingException(ErrorCode.UNKNOWN_ERR, error.message ?: "Tunnel error")
+            }
+            failLocked(wrapped)
+        }
+        action()
+    }
+
+    fun onSocketClosed() {
+        val action = synchronized(lock) {
+            failLocked(RequestHandlingException(ErrorCode.UNKNOWN_ERR, "Tunnel closed"))
+        }
+        action()
+    }
+
+    override suspend fun transact(ctapCommand: ByteArray): ByteArray = transactMutex.withLock {
+        val deferred = CompletableDeferred<ByteArray>()
+        val encrypted = synchronized(lock) {
+            if (phase != Phase.READY) {
+                throw RequestHandlingException(ErrorCode.UNKNOWN_ERR, "Hybrid tunnel is not ready ($phase)")
+            }
+            val activeCrypter = crypter
+                ?: throw RequestHandlingException(ErrorCode.UNKNOWN_ERR, "Hybrid crypter unavailable")
+            val frame = ByteArray(1 + ctapCommand.size).apply {
+                this[0] = MSG_TYPE_CTAP
+                System.arraycopy(ctapCommand, 0, this, 1, ctapCommand.size)
+            }
+            val ct = activeCrypter.encrypt(frame)
+                ?: throw RequestHandlingException(ErrorCode.UNKNOWN_ERR, "Hybrid encryption failed")
+            pendingCtapResponse = deferred
+            ct
+        }
+        try {
+            sendRaw(encrypted)
+            deferred.await()
+        } finally {
+            synchronized(lock) {
+                if (pendingCtapResponse === deferred) {
+                    pendingCtapResponse = null
+                }
+            }
+        }
+    }
+
+    override fun sendShutdown() {
+        val encrypted = synchronized(lock) {
+            if (phase == Phase.CLOSED) return
+            val shouldSend = phase == Phase.READY || phase == Phase.AWAITING_POST_HANDSHAKE
+            phase = Phase.CLOSED
+            val ct = if (shouldSend) crypter?.encrypt(byteArrayOf(MSG_TYPE_SHUTDOWN)) else null
+            val pending = pendingCtapResponse
+            pendingCtapResponse = null
+            if (pending != null && !pending.isCompleted) {
+                pending.cancel()
+            }
+            ct
+        }
+        if (encrypted != null) {
+            runCatching { sendRaw(encrypted) }
+        }
+    }
+
+    private fun handleServerHelloLocked(msg: ByteArray): () -> Unit {
+        if (msg.size <= 65) {
+            return failLocked(RequestHandlingException(ErrorCode.UNKNOWN_ERR, "Handshake response too short"))
+        }
+        val nh = noise ?: return failLocked(RequestHandlingException(ErrorCode.UNKNOWN_ERR, "Noise state missing"))
+        val eph = ephemeralKeyPair ?: return failLocked(RequestHandlingException(ErrorCode.UNKNOWN_ERR, "Ephemeral key missing"))
+
+        val serverPub = msg.copyOfRange(0, 65)
+        val ciphertext = msg.copyOfRange(65, msg.size)
+        return try {
+            nh.mixHash(serverPub)
+            nh.mixKey(serverPub)
+            nh.mixKey(CryptoHelper.recd(eph.second, serverPub))
+            nh.mixKey(CryptoHelper.recd(staticKey.second, serverPub))
+
+            // Verify authenticator ServerHello GCM tag (matches GMS ClientTunnelTransport.p / Chromium).
+            val plaintext = nh.decryptAndHash(ciphertext)
+            if (plaintext.isNotEmpty()) {
+                return failLocked(RequestHandlingException(ErrorCode.UNKNOWN_ERR, "Unexpected ServerHello payload"))
+            }
+
+            val (sendKey, recvKey) = nh.splitSessionKeys()
+            crypter = NoiseCrypter(recvKey, sendKey)
+            noise = null
+            ephemeralKeyPair = null
+            phase = Phase.AWAITING_POST_HANDSHAKE
+            ({ log("Handshake verified; waiting for post-handshake getInfo") })
+        } catch (e: Throwable) {
+            failLocked(RequestHandlingException(ErrorCode.UNKNOWN_ERR, "Handshake verification failed"))
+        }
+    }
+
+    private fun handlePostHandshakeLocked(raw: ByteArray): () -> Unit {
+        val plain = crypter?.decrypt(raw)
+            ?: return failLocked(RequestHandlingException(ErrorCode.UNKNOWN_ERR, "Failed to decrypt post-handshake message"))
+        if (plain.isEmpty()) {
+            return failLocked(RequestHandlingException(ErrorCode.UNKNOWN_ERR, "Empty post-handshake message"))
+        }
+
+        val cbor = decodePostHandshakeCbor(plain)
+            ?: return failLocked(RequestHandlingException(ErrorCode.DATA_ERR, "Invalid post-handshake CBOR"))
+        val getInfoBytes = cbor[1]?.takeIf { it.type == CBORType.ByteString }?.GetByteString()
+            ?: return failLocked(RequestHandlingException(ErrorCode.DATA_ERR, "Post-handshake message missing getInfo"))
+        val getInfo = runCatching {
+            AuthenticatorGetInfoResponse.decodeFromCbor(CBORObject.DecodeFromBytes(getInfoBytes))
+        }.getOrElse {
+            return failLocked(RequestHandlingException(ErrorCode.DATA_ERR, "Failed to decode peer getInfo"))
+        }
+
+        cachedGetInfo = getInfo
+        phase = Phase.READY
+        return {
+            log("Post-handshake getInfo decoded: extensions=${getInfo.extensions}, options=${getInfo.options}")
+            readyDeferred.complete(getInfo)
+        }
+    }
+
+    private fun handleTunnelMessageLocked(raw: ByteArray): () -> Unit {
+        val plain = crypter?.decrypt(raw)
+            ?: return failLocked(RequestHandlingException(ErrorCode.UNKNOWN_ERR, "Failed to decrypt tunnel message"))
+        if (plain.isEmpty()) {
+            return failLocked(RequestHandlingException(ErrorCode.UNKNOWN_ERR, "Empty tunnel message"))
+        }
+        val type = plain[0]
+        val payload = plain.copyOfRange(1, plain.size)
+        return when (type) {
+            MSG_TYPE_SHUTDOWN -> {
+                log("Received caBLE v2 SHUTDOWN")
+                failLocked(RequestHandlingException(ErrorCode.NOT_ALLOWED_ERR, "Authenticator closed connection"))
+            }
+            MSG_TYPE_CTAP -> {
+                val target = pendingCtapResponse
+                pendingCtapResponse = null
+                ({
+                    if (target != null && !target.isCompleted) {
+                        target.complete(payload)
+                    } else {
+                        log("Received unexpected CTAP response with no pending request")
+                    }
+                })
+            }
+            MSG_TYPE_UPDATE -> {
+                // Out-of-band link-data update sent by iOS/Android authenticators; do not interrupt CTAP.
+                ({ log("Ignoring caBLE v2 UPDATE frame (${payload.size} bytes)") })
+            }
+            else -> {
+                ({ log("Ignoring unrecognized caBLE v2 frame type=0x${(type.toInt() and 0xFF).toString(16)}") })
+            }
+        }
+    }
+
+    private fun failLocked(cause: Throwable): () -> Unit {
+        phase = Phase.CLOSED
+        val pending = pendingCtapResponse
+        pendingCtapResponse = null
+        return {
+            if (!readyDeferred.isCompleted) {
+                readyDeferred.completeExceptionally(cause)
+            }
+            if (pending != null && !pending.isCompleted) {
+                pending.completeExceptionally(cause)
+            }
+        }
+    }
+
+    companion object {
+        internal const val MSG_TYPE_SHUTDOWN: Byte = 0x00
+        internal const val MSG_TYPE_CTAP: Byte = 0x01
+        internal const val MSG_TYPE_UPDATE: Byte = 0x02
+
+        internal fun decodePostHandshakeCbor(plain: ByteArray): CBORObject? {
+            runCatching { CBORObject.DecodeFromBytes(plain) }
+                .getOrNull()
+                ?.takeIf { it.type == CBORType.Map }
+                ?.let { return it }
+            // Fallback for caBLE v2 revision-0 padded post-handshake CBOR map (trailing zero padding).
+            return runCatching {
+                CBORObject.Read(ByteArrayInputStream(plain))
+            }.getOrNull()?.takeIf { it.type == CBORType.Map }
+        }
+    }
+}
 
 @RequiresApi(Build.VERSION_CODES.LOLLIPOP)
 class HybridClientController(context: Context, val staticKey: Pair<ECPublicKey, ECPrivateKey>) {
     private val appContext = context.applicationContext
     private val adapter = (appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
 
-    private var ephemeralKeyPair: Pair<ECPublicKey, ECPrivateKey>? = null
-    private var noise: NoiseHandshakeState? = null
-    private var crypter: NoiseCrypter? = null
-
-    private var phase = HandshakePhase.NONE
     private var scan: HybridClientScan? = null
+    @Volatile
     private var transport: ClientTunnelTransport? = null
-
-    private var postHandshakeDone = false
-    private val firstSend = AtomicBoolean(false)
+    @Volatile
+    private var tunnelState: HybridClientTunnelState? = null
 
     @RequiresPermission(Manifest.permission.BLUETOOTH_SCAN)
     fun release() {
@@ -64,6 +328,11 @@ class HybridClientController(context: Context, val staticKey: Pair<ECPublicKey, 
         }
         scan = null
 
+        runCatching { tunnelState?.sendShutdown() }.onFailure {
+            Log.w(TAG, "release: shutdown frame send failed")
+        }
+        tunnelState = null
+
         runCatching { transport?.stopConnecting() }.onFailure {
             Log.w(TAG, "release: websocket close failed")
         }
@@ -71,113 +340,53 @@ class HybridClientController(context: Context, val staticKey: Pair<ECPublicKey, 
     }
 
     @RequiresPermission(Manifest.permission.BLUETOOTH_SCAN)
-    suspend fun startClientTunnel(
-        eid: ByteArray, seed: ByteArray, frameBuilder: () -> ByteArray?
-    ) = suspendCancellableCoroutine { cont ->
-        transport = ClientTunnelTransport(eid, seed, object : TunnelCallback {
+    suspend fun <T> connectClientTunnel(
+        eid: ByteArray,
+        seed: ByteArray,
+        block: suspend (HybridClientSession) -> T,
+    ): T {
+        val activeWs = AtomicReference<TunnelWebsocket?>()
+        val state = HybridClientTunnelState(
+            staticKey = staticKey,
+            sendRaw = { bytes ->
+                activeWs.get()?.send(bytes)
+                    ?: throw RequestHandlingException(ErrorCode.UNKNOWN_ERR, "Tunnel websocket unavailable")
+            }
+        )
+        tunnelState = state
+
+        val clientTransport = ClientTunnelTransport(eid, seed, object : TunnelCallback {
             override fun onSocketConnect(websocket: TunnelWebsocket?, bytes: ByteArray) {
-                runCatching { sendNoiseHello(websocket, bytes) }.onFailure { if (!cont.isCompleted) cont.tryResumeWithError(it) }
+                activeWs.set(websocket)
+                runCatching { state.onSocketConnected(bytes) }
+                    .onFailure { state.onSocketError(it) }
             }
 
             override fun onSocketError(error: TunnelException) {
-                if (!cont.isCompleted) cont.tryResumeWithError(RequestHandlingException(ErrorCode.UNKNOWN_ERR, error.message ?: "error"))
+                state.onSocketError(error)
             }
 
             override fun onSocketClose() {
-                if (!cont.isCompleted) cont.tryResumeWithError(RequestHandlingException(ErrorCode.UNKNOWN_ERR, "Tunnel closed"))
+                state.onSocketClosed()
             }
 
             override fun onMessage(websocket: TunnelWebsocket?, data: ByteArray) {
-                runCatching {
-                    when (phase) {
-                        HandshakePhase.CLIENT_HELLO_SENT -> if (data.size == 81) handleServerHello(websocket, data, frameBuilder())
-                        else error("Unexpected handshake payload size")
-
-                        HandshakePhase.READY -> handlePostHandshake(websocket, data, frameBuilder())?.also { if (!cont.isCompleted) cont.tryResumeData(it) }
-
-                        else -> error("Data received in invalid phase=$phase")
-                    }
-                }.onFailure {
-                    if (!cont.isCompleted) cont.tryResumeWithError(it)
-                }
+                activeWs.set(websocket)
+                runCatching { state.onMessage(data) }
+                    .onFailure { state.onSocketError(it) }
             }
         })
+        transport = clientTransport
+        clientTransport.startConnecting()
 
-        transport!!.startConnecting()
-
-        cont.invokeOnCancellation { runCatching { transport?.stopConnecting() } }
-    }
-
-    private fun sendNoiseHello(ws: TunnelWebsocket?, socketHash: ByteArray) {
-        val nh = NoiseHandshakeState(mode = 3).also { noise = it }
-        nh.mixHash(byteArrayOf(1))
-        nh.mixHash(CryptoHelper.uncompress(staticKey.first))
-        nh.mixKeyAndHash(socketHash)
-
-        ephemeralKeyPair = generateEcKeyPair()
-        val ephPub = CryptoHelper.uncompress(ephemeralKeyPair!!.first)
-
-        nh.mixHash(ephPub)
-        nh.mixKey(ephPub)
-
-        val ciphertext = nh.encryptAndHash(ByteArray(0))
-        ws?.send(ephPub + ciphertext)
-
-        phase = HandshakePhase.CLIENT_HELLO_SENT
-        Log.d(TAG, ">> ClientHello sent")
-    }
-
-    private fun handleServerHello(ws: TunnelWebsocket?, msg: ByteArray, rawFrame: ByteArray?) {
-        val frame = rawFrame ?: error("Frame null")
-        val nh = noise ?: error("Noise state null")
-        val eph = ephemeralKeyPair ?: error("Ephemeral missing")
-
-        val serverPub = msg.sliceArray(0..64)
-
-        nh.mixHash(serverPub)
-        nh.mixKey(serverPub)
-        nh.mixKey(CryptoHelper.recd(eph.second, serverPub))
-        nh.mixKey(CryptoHelper.recd(staticKey.second, serverPub))
-
-        val (send, recv) = nh.splitSessionKeys()
-        crypter = NoiseCrypter(recv, send)
-
-        phase = HandshakePhase.READY
-        Log.d(TAG, "✓ Handshake done")
-
-        trySendEncrypted(ws, frame)
-    }
-
-    private fun handlePostHandshake(ws: TunnelWebsocket?, raw: ByteArray, plainFrame: ByteArray?): ByteArray? {
-        val plain = crypter?.decrypt(raw) ?: error("Decrypt failed")
-        require(plain.isNotEmpty()) { "Decrypted empty" }
-
-        val type = plain[0].toInt() and 0xFF
-        val payload = plain.copyOfRange(1, plain.size)
-
-        return when (type) {
-            0x01 -> handleSuccessFrame(payload)
-            in 0xA0..0xBF -> handlePostHandshakeFrame(ws, plainFrame)
-            else -> error("Unexpected frame: 0x${type.toString(16)}")
-        }
-    }
-
-    private fun handleSuccessFrame(b: ByteArray): ByteArray {
-        val first = b.firstOrNull()?.toInt() ?: return b
-        return if (first in listOf(0x01, 0x02)) b.drop(1).toByteArray() else b
-    }
-
-    private fun handlePostHandshakeFrame(ws: TunnelWebsocket?, frame: ByteArray?): ByteArray? {
-        if (!postHandshakeDone) {
-            postHandshakeDone = true
-            trySendEncrypted(ws, frame ?: error("Frame null"))
-        }
-        return null
-    }
-
-    private fun trySendEncrypted(ws: TunnelWebsocket?, frame: ByteArray) {
-        if (firstSend.compareAndSet(false, true)) {
-            ws?.send(crypter?.encrypt(frame) ?: error("Encrypt failed"))
+        return try {
+            state.awaitReady()
+            block(state)
+        } finally {
+            runCatching { state.sendShutdown() }
+            runCatching { clientTransport.stopConnecting() }
+            if (tunnelState === state) tunnelState = null
+            if (transport === clientTransport) transport = null
         }
     }
 

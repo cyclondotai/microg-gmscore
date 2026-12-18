@@ -6,7 +6,7 @@
 package com.google.android.gms.fido.fido2.api.common;
 
 import android.net.Uri;
-
+import android.os.Bundle;
 import android.os.Parcel;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -34,12 +34,20 @@ public class BrowserPublicKeyCredentialCreationOptions extends BrowserRequestOpt
     @Field(value = 4, getterName = "getClientDataHash")
     @Nullable
     private byte[] clientDataHash;
+    @Field(value = 5, getterName = "getBrowserOptions")
+    @Nullable
+    private Bundle browserOptions;
+
+    BrowserPublicKeyCredentialCreationOptions(@NonNull PublicKeyCredentialCreationOptions delegate, @NonNull Uri origin, @Nullable byte[] clientDataHash) {
+        this(delegate, origin, clientDataHash, null);
+    }
 
     @Constructor
-    BrowserPublicKeyCredentialCreationOptions(@Param(2) @NonNull PublicKeyCredentialCreationOptions delegate, @Param(3) @NonNull Uri origin, @Param(4) @Nullable byte[] clientDataHash) {
+    BrowserPublicKeyCredentialCreationOptions(@Param(2) @NonNull PublicKeyCredentialCreationOptions delegate, @Param(3) @NonNull Uri origin, @Param(4) @Nullable byte[] clientDataHash, @Param(5) @Nullable Bundle browserOptions) {
         this.delegate = delegate;
         this.origin = origin;
         this.clientDataHash = clientDataHash;
+        this.browserOptions = browserOptions;
     }
 
     @Override
@@ -87,6 +95,44 @@ public class BrowserPublicKeyCredentialCreationOptions extends BrowserRequestOpt
     @Nullable
     public TokenBinding getTokenBinding() {
         return delegate.getTokenBinding();
+    }
+
+    @Hide
+    @Override
+    @Nullable
+    public String getRequestJson() {
+        return delegate.getRequestJson();
+    }
+
+    @Hide
+    @Nullable
+    public Bundle getBrowserOptions() {
+        return browserOptions;
+    }
+
+    @Override
+    @NonNull
+    public byte[] serializeToBytes() {
+        if (delegate.getResultReceiver() != null) {
+            PublicKeyCredentialCreationOptions stripped = new PublicKeyCredentialCreationOptions(
+                    delegate.getRp(),
+                    delegate.getUser(),
+                    delegate.getChallenge(),
+                    delegate.getParameters(),
+                    delegate.getTimeoutSeconds(),
+                    delegate.getExcludeList(),
+                    delegate.getAuthenticatorSelection(),
+                    delegate.getRequestId(),
+                    delegate.getTokenBinding(),
+                    delegate.getAttestationConveyancePreference(),
+                    delegate.getAuthenticationExtensions(),
+                    delegate.getRequestJson(),
+                    null,
+                    delegate.getAttestationFormats()
+            );
+            return new BrowserPublicKeyCredentialCreationOptions(stripped, origin, clientDataHash, browserOptions).serializeToBytes();
+        }
+        return super.serializeToBytes();
     }
 
     @Override

@@ -24,6 +24,20 @@ import androidx.credentials.GetCredentialResponse
 import androidx.credentials.GetPublicKeyCredentialOption
 import androidx.credentials.exceptions.CreateCredentialCancellationException
 import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.domerrors.AbortError
+import androidx.credentials.exceptions.domerrors.ConstraintError
+import androidx.credentials.exceptions.domerrors.DataError
+import androidx.credentials.exceptions.domerrors.DomError
+import androidx.credentials.exceptions.domerrors.EncodingError
+import androidx.credentials.exceptions.domerrors.InvalidStateError
+import androidx.credentials.exceptions.domerrors.NetworkError
+import androidx.credentials.exceptions.domerrors.NotAllowedError
+import androidx.credentials.exceptions.domerrors.NotSupportedError
+import androidx.credentials.exceptions.domerrors.SecurityError
+import androidx.credentials.exceptions.domerrors.TimeoutError
+import androidx.credentials.exceptions.domerrors.UnknownError
+import androidx.credentials.exceptions.publickeycredential.CreatePublicKeyCredentialDomException
+import androidx.credentials.exceptions.publickeycredential.GetPublicKeyCredentialDomException
 import androidx.credentials.provider.ProviderCreateCredentialRequest
 import androidx.credentials.provider.ProviderGetCredentialRequest
 import com.google.android.gms.fido.Fido.FIDO2_KEY_CREDENTIAL_EXTRA
@@ -80,7 +94,7 @@ class PublicKeyProxyActivity : CredentialProviderActivity() {
 
         val isBrowserRequest = request.callingAppInfo.origin.isHttpsUrl()
 
-        val options = JSONObject(option.requestJson).parsePublicKeyCredentialRequestOptions()
+        val options = JSONObject(option.requestJson).parsePublicKeyCredentialRequestOptions(option.requestJson)
         val credentialIdString = intent.getStringExtra(KEY_CREDENTIAL_ID)
 
         val (optionsBytes, source) = buildRequestOptions(options, isBrowserRequest, request.callingAppInfo.origin, option.clientDataHash)
@@ -108,7 +122,7 @@ class PublicKeyProxyActivity : CredentialProviderActivity() {
 
         Log.d(TAG, "Creating passkey for: $callingPackage, browser=$isBrowserRequest")
 
-        val options = JSONObject(publicKeyRequest.requestJson).parsePublicKeyCredentialCreationOptions()
+        val options = JSONObject(publicKeyRequest.requestJson).parsePublicKeyCredentialCreationOptions(publicKeyRequest.requestJson)
 
 
         val (optionsBytes, source) = buildCreationOptions(options, isBrowserRequest, origin, publicKeyRequest.clientDataHash)
@@ -154,7 +168,12 @@ class PublicKeyProxyActivity : CredentialProviderActivity() {
             val publicKeyCredential = PublicKeyCredential.deserializeFromBytes(credentialBytes)
 
             (publicKeyCredential.response as? AuthenticatorErrorResponse)?.let { error ->
-                return@runCatching finishWithException()
+                val domError = error.errorCode.toDomError()
+                return@runCatching finishWithException(
+                    error.errorMessage,
+                    { CreatePublicKeyCredentialDomException(domError, it) },
+                    { GetPublicKeyCredentialDomException(domError, it) },
+                )
             }
 
             handleFidoSuccess(publicKeyCredential)
@@ -224,5 +243,19 @@ class PublicKeyProxyActivity : CredentialProviderActivity() {
         private const val REQUEST_CODE_PASSKEY_RECOVERY = 1002
         private const val REQUEST_CODE_PASSKEY_OWNER = 1003
         private const val STATE_FIDO_REQUEST_PENDING = "fidoRequestPending"
+
+        private fun ErrorCode.toDomError(): DomError = when (this) {
+            ErrorCode.NOT_SUPPORTED_ERR -> NotSupportedError()
+            ErrorCode.INVALID_STATE_ERR -> InvalidStateError()
+            ErrorCode.SECURITY_ERR -> SecurityError()
+            ErrorCode.NETWORK_ERR -> NetworkError()
+            ErrorCode.ABORT_ERR -> AbortError()
+            ErrorCode.TIMEOUT_ERR -> TimeoutError()
+            ErrorCode.ENCODING_ERR -> EncodingError()
+            ErrorCode.CONSTRAINT_ERR -> ConstraintError()
+            ErrorCode.DATA_ERR -> DataError()
+            ErrorCode.NOT_ALLOWED_ERR -> NotAllowedError()
+            ErrorCode.UNKNOWN_ERR, ErrorCode.ATTESTATION_NOT_PRIVATE_ERR -> UnknownError()
+        }
     }
 }

@@ -13,6 +13,7 @@ import androidx.annotation.Nullable;
 import com.google.android.gms.common.internal.safeparcel.SafeParcelable;
 import com.google.android.gms.common.internal.safeparcel.SafeParcelableCreatorAndWriter;
 import com.google.android.gms.common.internal.safeparcel.SafeParcelableSerializer;
+import org.microg.gms.common.Hide;
 import org.microg.gms.common.PublicApi;
 import org.microg.gms.utils.ToStringHelper;
 
@@ -86,6 +87,35 @@ public class BrowserPublicKeyCredentialRequestOptions extends BrowserRequestOpti
     @Nullable
     public TokenBinding getTokenBinding() {
         return delegate.getTokenBinding();
+    }
+
+    @Hide
+    @Override
+    @Nullable
+    public String getRequestJson() {
+        return delegate.getRequestJson();
+    }
+
+    @Override
+    @NonNull
+    public byte[] serializeToBytes() {
+        if (delegate.getResultReceiver() != null) {
+            PublicKeyCredentialRequestOptions stripped = new PublicKeyCredentialRequestOptions(
+                    delegate.getChallenge(),
+                    delegate.getTimeoutSeconds(),
+                    delegate.getRpId(),
+                    delegate.getAllowList(),
+                    delegate.getRequestId(),
+                    delegate.getTokenBinding(),
+                    delegate.getRequireUserVerification(),
+                    delegate.getAuthenticationExtensions(),
+                    delegate.getLongRequestId(),
+                    delegate.getRequestJson(),
+                    null
+            );
+            return new BrowserPublicKeyCredentialRequestOptions(stripped, origin, clientDataHash).serializeToBytes();
+        }
+        return super.serializeToBytes();
     }
 
     @Override

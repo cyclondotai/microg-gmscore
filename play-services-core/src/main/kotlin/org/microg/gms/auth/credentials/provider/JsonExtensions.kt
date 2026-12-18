@@ -18,6 +18,7 @@ import com.google.android.gms.fido.fido2.api.common.AuthenticatorAttestationResp
 import com.google.android.gms.fido.fido2.api.common.AuthenticatorErrorResponse
 import com.google.android.gms.fido.fido2.api.common.AuthenticatorSelectionCriteria
 import com.google.android.gms.fido.fido2.api.common.FidoAppIdExtension
+import com.google.android.gms.fido.fido2.api.common.PrfExtension
 import com.google.android.gms.fido.fido2.api.common.PublicKeyCredential
 import com.google.android.gms.fido.fido2.api.common.PublicKeyCredentialCreationOptions
 import com.google.android.gms.fido.fido2.api.common.PublicKeyCredentialDescriptor
@@ -36,14 +37,16 @@ import org.json.JSONObject
 import org.microg.gms.fido.core.protocol.AttestationObject
 import org.microg.gms.fido.core.protocol.AuthenticatorData
 import org.microg.gms.fido.core.protocol.CoseKey
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 
 const val BASE64_URL_FLAGS = Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
 fun String.decodeBase64Url(): ByteArray = Base64.decode(this, BASE64_URL_FLAGS)
 fun ByteArray.encodeBase64Url(): String = Base64.encodeToString(this, BASE64_URL_FLAGS)
 
-fun PublicKeyCredential.toJson() = toJsonObject().toString()
+fun PublicKeyCredential.toJson(): String = jsonString ?: toJsonObject().toString()
 
-fun PublicKeyCredential.toJsonObject() = JSONObject().apply {
+fun PublicKeyCredential.toJsonObject(): JSONObject = jsonString?.let { JSONObject(it) } ?: JSONObject().apply {
     val response = response
     val id = id
     val rawId = rawId
@@ -127,8 +130,9 @@ fun AuthenticationExtensionsPrfOutputs.toJsonObject() = JSONObject().apply {
     for (key in result.keys()) put(key, result.get(key))
 }
 
-fun JSONObject.parsePublicKeyCredentialRequestOptions(): PublicKeyCredentialRequestOptions {
+fun JSONObject.parsePublicKeyCredentialRequestOptions(rawJson: String? = null): PublicKeyCredentialRequestOptions {
     val builder = PublicKeyCredentialRequestOptions.Builder()
+    builder.setRequestJson(rawJson ?: toString())
     builder.setChallenge(getString("challenge").decodeBase64Url())
     if (has("timeout")) {
         builder.setTimeoutSeconds(getDouble("timeout") / 1000.0)
@@ -175,11 +179,57 @@ fun JSONObject.parseTokenBinding() = when (TokenBindingStatus.fromString(getStri
     TokenBindingStatus.PRESENT -> TokenBinding(getString("id"))
 }
 
+private val WEBAUTHN_PRF_DOMAIN_PREFIX = "WebAuthn PRF\u0000".toByteArray(StandardCharsets.UTF_8)
+
+private fun hashWebAuthnPrfInput(input: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").run {
+    update(WEBAUTHN_PRF_DOMAIN_PREFIX)
+    digest(input)
+}
+
+private fun JSONObject.parsePrfValues(alreadyHashed: Boolean): ByteArray {
+    val rawFirst = getString("first").decodeBase64Url()
+    val first = if (alreadyHashed) {
+        require(rawFirst.size == 32) { "Hashed PRF first input must be 32 bytes" }
+        rawFirst
+    } else {
+        hashWebAuthnPrfInput(rawFirst)
+    }
+    if (!has("second") || isNull("second")) return first
+    val rawSecond = getString("second").decodeBase64Url()
+    val second = if (alreadyHashed) {
+        require(rawSecond.size == 32) { "Hashed PRF second input must be 32 bytes" }
+        rawSecond
+    } else {
+        hashWebAuthnPrfInput(rawSecond)
+    }
+    return first + second
+}
+
+private fun JSONObject.parsePrfExtension(alreadyHashed: Boolean): PrfExtension {
+    val entries = ArrayList<ByteArray?>()
+    optJSONObject("eval")?.let { evalObj ->
+        entries.add(null)
+        entries.add(evalObj.parsePrfValues(alreadyHashed))
+    }
+    optJSONObject("evalByCredential")?.let { byCred ->
+        val keys = byCred.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            entries.add(key.decodeBase64Url())
+            entries.add(byCred.getJSONObject(key).parsePrfValues(alreadyHashed))
+        }
+    }
+    return PrfExtension(entries.toTypedArray())
+}
+
 fun JSONObject.parseAuthenticationExtensions(): AuthenticationExtensions {
     val builder = AuthenticationExtensions.Builder()
     if (has("fidoAppIdExtension")) builder.setFido2Extension(FidoAppIdExtension(getJSONObject("fidoAppIdExtension").getString("appid")))
     if (has("appid")) builder.setFido2Extension(FidoAppIdExtension(getString("appid")))
-    // TODO: Add support for other extensions
+    when {
+        has("prf") && !isNull("prf") -> runCatching { builder.setPrfExtension(getJSONObject("prf").parsePrfExtension(alreadyHashed = false)) }
+        has("prfAlreadyHashed") && !isNull("prfAlreadyHashed") -> runCatching { builder.setPrfExtension(getJSONObject("prfAlreadyHashed").parsePrfExtension(alreadyHashed = true)) }
+    }
     return builder.build()
 }
 
@@ -189,8 +239,9 @@ fun JSONObject.parsePublicKeyCredentialDescriptor() = PublicKeyCredentialDescrip
     optJSONArray("transports")?.let { Transport.parseTransports(it) }
 )
 
-fun JSONObject.parsePublicKeyCredentialCreationOptions(): PublicKeyCredentialCreationOptions {
+fun JSONObject.parsePublicKeyCredentialCreationOptions(rawJson: String? = null): PublicKeyCredentialCreationOptions {
     val builder = PublicKeyCredentialCreationOptions.Builder()
+    builder.setRequestJson(rawJson ?: toString())
     builder.setRp(getJSONObject("rp").parsePublicKeyCredentialRpEntity())
     builder.setUser(getJSONObject("user").parsePublicKeyCredentialUserEntity())
     builder.setChallenge(getString("challenge").decodeBase64Url())

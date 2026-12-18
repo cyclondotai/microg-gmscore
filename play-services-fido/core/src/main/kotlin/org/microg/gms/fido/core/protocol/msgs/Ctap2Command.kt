@@ -48,6 +48,6 @@ enum class Ctap2CommandCode(val byte: Byte) {
     AuthenticatorBioEnrollment(0x09),
     AuthenticatorCredentialManagement(0x0a),
     AuthenticatorSelection(0x0b),
-    AuthenticatorLargeBlobs(0x0b),
+    AuthenticatorLargeBlobs(0x0c),
     AuthenticatorConfig(0x0d),
 }

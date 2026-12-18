@@ -12,6 +12,7 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import com.google.android.gms.common.internal.safeparcel.AbstractSafeParcelable;
 import com.google.android.gms.common.internal.safeparcel.SafeParcelableSerializer;
+import org.microg.gms.common.Hide;
 import org.microg.gms.common.PublicApi;
 
 /**
@@ -29,6 +30,12 @@ public abstract class RequestOptions extends AbstractSafeParcelable {
     public abstract TokenBinding getTokenBinding();
     @Nullable
     public abstract AuthenticationExtensions getAuthenticationExtensions();
+
+    @Hide
+    @Nullable
+    public String getRequestJson() {
+        return null;
+    }
 
     /**
      * Serializes the {@link RequestOptions} to bytes. Use deserializeFromBytes(byte[]) to deserialize.

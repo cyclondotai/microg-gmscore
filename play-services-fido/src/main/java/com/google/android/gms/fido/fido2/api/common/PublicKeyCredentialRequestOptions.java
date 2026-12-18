@@ -9,6 +9,7 @@
 package com.google.android.gms.fido.fido2.api.common;
 
 import android.os.Parcel;
+import android.os.ResultReceiver;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import com.google.android.gms.common.internal.safeparcel.SafeParcelable;
@@ -54,9 +55,19 @@ public class PublicKeyCredentialRequestOptions extends RequestOptions {
     @Field(value = 10, getterName = "getLongRequestId")
     @Nullable
     private final Long longRequestId;
+    @Field(value = 11, getterName = "getRequestJson")
+    @Nullable
+    private final String requestJson;
+    @Field(value = 12, getterName = "getResultReceiver")
+    @Nullable
+    private final ResultReceiver resultReceiver;
+
+    public PublicKeyCredentialRequestOptions(@NonNull byte[] challenge, @Nullable Double timeoutSeconds, @NonNull String rpId, @Nullable List<PublicKeyCredentialDescriptor> allowList, @Nullable Integer requestId, @Nullable TokenBinding tokenBinding, @Nullable UserVerificationRequirement requireUserVerification, @Nullable AuthenticationExtensions authenticationExtensions, @Nullable Long longRequestId) {
+        this(challenge, timeoutSeconds, rpId, allowList, requestId, tokenBinding, requireUserVerification, authenticationExtensions, longRequestId, null, null);
+    }
 
     @Constructor
-    public PublicKeyCredentialRequestOptions(@Param(2)@NonNull byte[] challenge,@Param(3) @Nullable Double timeoutSeconds, @Param(4)@NonNull String rpId, @Param(5)@Nullable List<PublicKeyCredentialDescriptor> allowList,@Param(6) @Nullable Integer requestId,@Param(7) @Nullable TokenBinding tokenBinding,@Param(8) @Nullable UserVerificationRequirement requireUserVerification, @Param(9)@Nullable AuthenticationExtensions authenticationExtensions, @Param(10) @Nullable Long longRequestId) {
+    public PublicKeyCredentialRequestOptions(@Param(2) @NonNull byte[] challenge, @Param(3) @Nullable Double timeoutSeconds, @Param(4) @NonNull String rpId, @Param(5) @Nullable List<PublicKeyCredentialDescriptor> allowList, @Param(6) @Nullable Integer requestId, @Param(7) @Nullable TokenBinding tokenBinding, @Param(8) @Nullable UserVerificationRequirement requireUserVerification, @Param(9) @Nullable AuthenticationExtensions authenticationExtensions, @Param(10) @Nullable Long longRequestId, @Param(11) @Nullable String requestJson, @Param(12) @Nullable ResultReceiver resultReceiver) {
         this.challenge = challenge;
         this.timeoutSeconds = timeoutSeconds;
         this.rpId = rpId;
@@ -66,6 +77,8 @@ public class PublicKeyCredentialRequestOptions extends RequestOptions {
         this.requireUserVerification = requireUserVerification;
         this.authenticationExtensions = authenticationExtensions;
         this.longRequestId = longRequestId;
+        this.requestJson = requestJson;
+        this.resultReceiver = resultReceiver;
     }
 
     @Nullable
@@ -95,6 +108,28 @@ public class PublicKeyCredentialRequestOptions extends RequestOptions {
     @Nullable
     public Long getLongRequestId() {
         return longRequestId;
+    }
+
+    @Hide
+    @Override
+    @Nullable
+    public String getRequestJson() {
+        return requestJson;
+    }
+
+    @Hide
+    @Nullable
+    public ResultReceiver getResultReceiver() {
+        return resultReceiver;
+    }
+
+    @Override
+    @NonNull
+    public byte[] serializeToBytes() {
+        if (resultReceiver != null) {
+            return new PublicKeyCredentialRequestOptions(challenge, timeoutSeconds, rpId, allowList, requestId, tokenBinding, requireUserVerification, authenticationExtensions, longRequestId, requestJson, null).serializeToBytes();
+        }
+        return super.serializeToBytes();
     }
 
     @Override
@@ -180,6 +215,10 @@ public class PublicKeyCredentialRequestOptions extends RequestOptions {
         private UserVerificationRequirement requireUserVerification;
         @Nullable
         private Long longRequestId;
+        @Nullable
+        private String requestJson;
+        @Nullable
+        private ResultReceiver resultReceiver;
 
         /**
          * The constructor of {@link PublicKeyCredentialRequestOptions.Builder}.
@@ -221,6 +260,20 @@ public class PublicKeyCredentialRequestOptions extends RequestOptions {
         @NonNull
         public Builder setLongRequestId(@Nullable Long longRequestId) {
             this.longRequestId = longRequestId;
+            return this;
+        }
+
+        @Hide
+        @NonNull
+        public Builder setRequestJson(@Nullable String requestJson) {
+            this.requestJson = requestJson;
+            return this;
+        }
+
+        @Hide
+        @NonNull
+        public Builder setResultReceiver(@Nullable ResultReceiver resultReceiver) {
+            this.resultReceiver = resultReceiver;
             return this;
         }
 
@@ -277,7 +330,7 @@ public class PublicKeyCredentialRequestOptions extends RequestOptions {
          */
         @NonNull
         public PublicKeyCredentialRequestOptions build() {
-            return new PublicKeyCredentialRequestOptions(challenge, timeoutSeconds, rpId, allowList, requestId, tokenBinding, requireUserVerification, authenticationExtensions, longRequestId);
+            return new PublicKeyCredentialRequestOptions(challenge, timeoutSeconds, rpId, allowList, requestId, tokenBinding, requireUserVerification, authenticationExtensions, longRequestId, requestJson, resultReceiver);
         }
     }
 

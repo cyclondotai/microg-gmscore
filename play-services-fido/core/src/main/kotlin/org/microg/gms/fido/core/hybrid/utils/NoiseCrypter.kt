@@ -14,26 +14,32 @@ class NoiseCrypter(private val rKey: ByteArray, private val wKey: ByteArray) {
     private var rCtr = 0
     private var wCtr = 0
 
-    @Synchronized fun encrypt(plain: ByteArray): ByteArray? = try {
-        val padded = pad32(plain)
-        val c = Cipher.getInstance("AES/GCM/NoPadding")
-        c.init(
-            Cipher.ENCRYPT_MODE, SecretKeySpec(wKey, AEMK_ALGORITHM), GCMParameterSpec(128, nonce(wCtr++))
-        )
-        c.doFinal(padded)
-    } catch (_: Throwable) {
-        null
+    @Synchronized fun encrypt(plain: ByteArray): ByteArray? {
+        if (plain.size > MAX_PLAINTEXT_SIZE || wCtr > MAX_COUNTER) return null
+        return try {
+            val padded = pad32(plain)
+            val c = Cipher.getInstance("AES/GCM/NoPadding")
+            c.init(
+                Cipher.ENCRYPT_MODE, SecretKeySpec(wKey, AEMK_ALGORITHM), GCMParameterSpec(128, nonce(wCtr++))
+            )
+            c.doFinal(padded)
+        } catch (_: Throwable) {
+            null
+        }
     }
 
-    @Synchronized fun decrypt(cipher: ByteArray): ByteArray? = try {
-        val c = Cipher.getInstance("AES/GCM/NoPadding")
-        c.init(
-            Cipher.DECRYPT_MODE, SecretKeySpec(rKey, AEMK_ALGORITHM), GCMParameterSpec(128, nonce(rCtr++))
-        )
-        val padded = c.doFinal(cipher)
-        unpad32(padded)
-    } catch (_: Throwable) {
-        null
+    @Synchronized fun decrypt(cipher: ByteArray): ByteArray? {
+        if (rCtr > MAX_COUNTER) return null
+        return try {
+            val c = Cipher.getInstance("AES/GCM/NoPadding")
+            c.init(
+                Cipher.DECRYPT_MODE, SecretKeySpec(rKey, AEMK_ALGORITHM), GCMParameterSpec(128, nonce(rCtr++))
+            )
+            val padded = c.doFinal(cipher)
+            unpad(padded)
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private fun pad32(src: ByteArray): ByteArray {
@@ -50,11 +56,18 @@ class NoiseCrypter(private val rKey: ByteArray, private val wKey: ByteArray) {
         0, 0, 0, 0, 0, 0, 0, 0, ((c ushr 24) and 0xFF).toByte(), ((c ushr 16) and 0xFF).toByte(), ((c ushr 8) and 0xFF).toByte(), (c and 0xFF).toByte()
     )
 
-    private fun unpad32(padded: ByteArray): ByteArray? {
+    // caBLE v2 / GMS NoiseCrypter allows 1..256 bytes of trailing padding (last byte = padLen - 1);
+    // iOS authenticators routinely pad to larger block sizes (> 32 bytes).
+    private fun unpad(padded: ByteArray): ByteArray? {
         if (padded.isEmpty()) return null
         val padLen = (padded[padded.lastIndex].toInt() and 0xFF) + 1
-        if (padLen < 1 || padLen > 32 || padLen > padded.size) return null
+        if (padLen > padded.size) return null
         val dataLen = padded.size - padLen
         return padded.copyOfRange(0, dataLen)
+    }
+
+    companion object {
+        private const val MAX_COUNTER = 0xFFFFFF
+        private const val MAX_PLAINTEXT_SIZE = 1024 * 1024
     }
 }

@@ -6,6 +6,7 @@
 package com.google.android.gms.fido.fido2.api.common;
 
 import android.os.Parcel;
+import android.os.ResultReceiver;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import com.google.android.gms.common.internal.safeparcel.SafeParcelable;
@@ -57,9 +58,22 @@ public class PublicKeyCredentialCreationOptions extends RequestOptions {
     @Field(value = 12, getterName = "getAuthenticationExtensions")
     @Nullable
     private AuthenticationExtensions authenticationExtensions;
+    @Field(value = 13, getterName = "getRequestJson")
+    @Nullable
+    private String requestJson;
+    @Field(value = 14, getterName = "getResultReceiver")
+    @Nullable
+    private ResultReceiver resultReceiver;
+    @Field(value = 15, getterName = "getAttestationFormats")
+    @Nullable
+    private List<String> attestationFormats;
+
+    PublicKeyCredentialCreationOptions(@NonNull PublicKeyCredentialRpEntity rp, @NonNull PublicKeyCredentialUserEntity user, @NonNull byte[] challenge, @NonNull List<PublicKeyCredentialParameters> parameters, @Nullable Double timeoutSeconds, @Nullable List<PublicKeyCredentialDescriptor> excludeList, @Nullable AuthenticatorSelectionCriteria authenticatorSelection, @Nullable Integer requestId, @Nullable TokenBinding tokenBinding, @Nullable AttestationConveyancePreference attestationConveyancePreference, @Nullable AuthenticationExtensions authenticationExtensions) {
+        this(rp, user, challenge, parameters, timeoutSeconds, excludeList, authenticatorSelection, requestId, tokenBinding, attestationConveyancePreference, authenticationExtensions, null, null, null);
+    }
 
     @Constructor
-    PublicKeyCredentialCreationOptions(@Param(2) @NonNull PublicKeyCredentialRpEntity rp, @Param(3) @NonNull PublicKeyCredentialUserEntity user, @Param(4) @NonNull byte[] challenge, @Param(5) @NonNull List<PublicKeyCredentialParameters> parameters, @Param(6) @Nullable Double timeoutSeconds, @Param(7) @Nullable List<PublicKeyCredentialDescriptor> excludeList, @Param(8) @Nullable AuthenticatorSelectionCriteria authenticatorSelection, @Param(9) @Nullable Integer requestId, @Param(10) @Nullable TokenBinding tokenBinding, @Param(11) @Nullable AttestationConveyancePreference attestationConveyancePreference, @Param(12) @Nullable AuthenticationExtensions authenticationExtensions) {
+    PublicKeyCredentialCreationOptions(@Param(2) @NonNull PublicKeyCredentialRpEntity rp, @Param(3) @NonNull PublicKeyCredentialUserEntity user, @Param(4) @NonNull byte[] challenge, @Param(5) @NonNull List<PublicKeyCredentialParameters> parameters, @Param(6) @Nullable Double timeoutSeconds, @Param(7) @Nullable List<PublicKeyCredentialDescriptor> excludeList, @Param(8) @Nullable AuthenticatorSelectionCriteria authenticatorSelection, @Param(9) @Nullable Integer requestId, @Param(10) @Nullable TokenBinding tokenBinding, @Param(11) @Nullable AttestationConveyancePreference attestationConveyancePreference, @Param(12) @Nullable AuthenticationExtensions authenticationExtensions, @Param(13) @Nullable String requestJson, @Param(14) @Nullable ResultReceiver resultReceiver, @Param(15) @Nullable List<String> attestationFormats) {
         this.rp = rp;
         this.user = user;
         this.challenge = challenge;
@@ -71,6 +85,9 @@ public class PublicKeyCredentialCreationOptions extends RequestOptions {
         this.tokenBinding = tokenBinding;
         this.attestationConveyancePreference = attestationConveyancePreference;
         this.authenticationExtensions = authenticationExtensions;
+        this.requestJson = requestJson;
+        this.resultReceiver = resultReceiver;
+        this.attestationFormats = attestationFormats;
     }
 
     @Nullable
@@ -137,6 +154,34 @@ public class PublicKeyCredentialCreationOptions extends RequestOptions {
     @NonNull
     public PublicKeyCredentialUserEntity getUser() {
         return user;
+    }
+
+    @Hide
+    @Override
+    @Nullable
+    public String getRequestJson() {
+        return requestJson;
+    }
+
+    @Hide
+    @Nullable
+    public ResultReceiver getResultReceiver() {
+        return resultReceiver;
+    }
+
+    @Hide
+    @Nullable
+    public List<String> getAttestationFormats() {
+        return attestationFormats;
+    }
+
+    @Override
+    @NonNull
+    public byte[] serializeToBytes() {
+        if (resultReceiver != null) {
+            return new PublicKeyCredentialCreationOptions(rp, user, challenge, parameters, timeoutSeconds, excludeList, authenticatorSelection, requestId, tokenBinding, attestationConveyancePreference, authenticationExtensions, requestJson, null, attestationFormats).serializeToBytes();
+        }
+        return super.serializeToBytes();
     }
 
     @Override
@@ -209,6 +254,12 @@ public class PublicKeyCredentialCreationOptions extends RequestOptions {
         private AttestationConveyancePreference attestationConveyancePreference;
         @Nullable
         private AuthenticationExtensions authenticationExtensions;
+        @Nullable
+        private String requestJson;
+        @Nullable
+        private ResultReceiver resultReceiver;
+        @Nullable
+        private List<String> attestationFormats;
 
         /**
          * The constructor of {@link PublicKeyCredentialCreationOptions.Builder}.
@@ -312,11 +363,29 @@ public class PublicKeyCredentialCreationOptions extends RequestOptions {
             return this;
         }
 
+        @Hide
+        public Builder setRequestJson(@Nullable String requestJson) {
+            this.requestJson = requestJson;
+            return this;
+        }
+
+        @Hide
+        public Builder setResultReceiver(@Nullable ResultReceiver resultReceiver) {
+            this.resultReceiver = resultReceiver;
+            return this;
+        }
+
+        @Hide
+        public Builder setAttestationFormats(@Nullable List<String> attestationFormats) {
+            this.attestationFormats = attestationFormats;
+            return this;
+        }
+
         /**
          * Builds the {@link PublicKeyCredentialCreationOptions} object.
          */
         public PublicKeyCredentialCreationOptions build() {
-            return new PublicKeyCredentialCreationOptions(rp, user, challenge, parameters, timeoutSeconds, excludeList, authenticatorSelection, requestId, tokenBinding, attestationConveyancePreference, authenticationExtensions);
+            return new PublicKeyCredentialCreationOptions(rp, user, challenge, parameters, timeoutSeconds, excludeList, authenticatorSelection, requestId, tokenBinding, attestationConveyancePreference, authenticationExtensions, requestJson, resultReceiver, attestationFormats);
         }
     }
 

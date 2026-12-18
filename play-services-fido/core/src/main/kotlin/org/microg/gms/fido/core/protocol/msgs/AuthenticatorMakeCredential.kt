@@ -94,12 +94,14 @@ class AuthenticatorMakeCredentialResponse(
     val authData: ByteArray,
     val fmt: String,
     val attStmt: CBORObject,
-    val unsignedExtensionOutputs: CBORObject? = null
+    val unsignedExtensionOutputs: CBORObject? = null,
+    val largeBlobKey: ByteArray? = null
 ) : Ctap2Response() {
     override fun encodePayloadAsCbor() = CBORObject.NewMap().apply {
         set(0x01, fmt.encodeAsCbor())
         set(0x02, authData.encodeAsCbor())
         set(0x03, attStmt)
+        if (largeBlobKey != null) set(0x05, largeBlobKey.encodeAsCbor())
         if (unsignedExtensionOutputs != null) set(0x06, unsignedExtensionOutputs)
     }
 
@@ -108,7 +110,8 @@ class AuthenticatorMakeCredentialResponse(
             fmt = obj.get(0x01).AsString(),
             authData = obj.get(0x02).GetByteString(),
             attStmt = obj.get(0x03),
-            unsignedExtensionOutputs = obj.get(0x06)
+            unsignedExtensionOutputs = obj.get(0x06),
+            largeBlobKey = obj.get(0x05)?.GetByteString()
         )
     }
 }

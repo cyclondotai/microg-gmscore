@@ -39,26 +39,41 @@ class HybridClientScan(
 
     @RequiresPermission(Manifest.permission.BLUETOOTH_SCAN)
     override fun onScanResult(callbackType: Int, result: ScanResult) {
+        processScanResult(result)
+    }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_SCAN)
+    override fun onBatchScanResults(results: MutableList<ScanResult>) {
+        for (result in results) {
+            if (processScanResult(result)) return
+        }
+    }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_SCAN)
+    private fun processScanResult(result: ScanResult): Boolean {
         val scanRecord = result.scanRecord
         if (scanRecord == null) {
             Log.d(TAG, "processDevice: ScanResult is missing ScanRecord")
-            return
+            return false
         }
         var serviceData = scanRecord.getServiceData(UUID_ANDROID)
         if (serviceData == null) {
             serviceData = scanRecord.getServiceData(UUID_IOS)
         }
-        if (serviceData == null || serviceData.size != 20) {
+        // Modern caBLE v2 authenticators may append CBOR transport options after the 20-byte EID.
+        if (serviceData == null || serviceData.size < 20) {
             Log.d(TAG, "processDevice: Invalid service data, skipping")
-            return
+            return false
         }
-        Log.d(TAG, "Target device with EID: ${serviceData.joinToString("") { "%02x".format(it) }}")
-        if (CryptoHelper.decryptEid(serviceData, seed) == null) {
+        val eid = if (serviceData.size == 20) serviceData else serviceData.copyOf(20)
+        Log.d(TAG, "Target device with EID: ${eid.joinToString("") { "%02x".format(it) }}")
+        if (CryptoHelper.decryptEid(eid, seed) == null) {
             Log.d(TAG, "EID verification failed, not matching current session, continuing scan")
-            return
+            return false
         }
         stopScanning()
-        onScanSuccess(serviceData)
+        onScanSuccess(eid)
+        return true
     }
 
     override fun onScanFailed(errorCode: Int) {
@@ -82,8 +97,11 @@ class HybridClientScan(
                     ScanFilter.Builder().setServiceData(UUID_ANDROID, EMPTY_SERVICE_DATA, EMPTY_SERVICE_DATA_MASK).build(),
                     ScanFilter.Builder().setServiceData(UUID_IOS, EMPTY_SERVICE_DATA, EMPTY_SERVICE_DATA_MASK).build()
                 )
-                val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
-                scanner.startScan(filters, settings, this)
+                val settingsBuilder = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && adapter.isLeExtendedAdvertisingSupported) {
+                    settingsBuilder.setLegacy(false)
+                }
+                scanner.startScan(filters, settingsBuilder.build(), this)
                 Log.d(TAG, "BLE scanning started")
             } catch (t: RequestHandlingException) {
                 scanStatus.set(false)
