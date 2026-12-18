@@ -55,6 +55,28 @@ class ConstellationFullVerificationTest {
     )
 
     @Test
+    fun lineSpecificRcsVerificationSkipsDeviceWideNumbersAndPreservesTheCache() = runBlocking {
+        val request = VerifyPhoneNumberRequest(
+            "am_profiles", 0L, null, Bundle().apply { putString(EXTRA_REQUIRED_CONSUMER_CONSENT, "RCS") },
+            listOf(ImsiRequest("310260000000002", "")), true, VerifyPhoneNumberRequest.MODE_ONE, listOf(1)
+        )
+        serverNumbers = listOf(verified)
+        store.save(serverNumbers)
+        verifierResult = { listOf(verified.copy(phoneNumber = "+15555550101", slotIndex = 1)) }
+        val (status, response) = operations.verifyPhoneNumber(request, messages)
+        assertTrue(status.isSuccess)
+        assertEquals(1, response.verifications!!.single().simSlotIndex)
+        assertEquals("+15555550100", store.load().single().phoneNumber)
+
+        verifierResult = { emptyList() }
+        val (unavailable, empty) = operations.verifyPhoneNumber(request, messages)
+        assertEquals(ConstellationStatusCodes.API_DISABLED, unavailable.statusCode)
+        assertTrue(empty.verifications!!.isEmpty())
+        assertTrue(reads.isEmpty())
+        assertEquals(2, fullRequests.size)
+    }
+
+    @Test
     fun fullVerificationRunsSyncWhenTheServerHasNoNumberYet() = runBlocking {
         verifierResult = { listOf(verified) }
         val (status, response) = operations.verifyPhoneNumber(amProfiles(), messages)
