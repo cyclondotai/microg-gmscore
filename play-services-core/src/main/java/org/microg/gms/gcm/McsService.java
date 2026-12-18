@@ -619,6 +619,20 @@ public class McsService extends Service implements Handler.Callback {
 
     private void handleAppMessage(DataMessageStanza msg) {
         String packageName = msg.category;
+        if (org.microg.gms.serviceentitlement.RcsEntitlementService.isRcsPushSender(msg.from)
+                && getPackageName().equals(packageName)) {
+            addPowerSaveTempWhitelistApp("com.android.messaging");
+            java.util.HashMap<String, String> tickleData = new java.util.HashMap<>();
+            if (msg.app_data != null) {
+                for (AppData ad : msg.app_data) {
+                    if (ad.key != null && ad.value_ != null) {
+                        tickleData.put(ad.key, ad.value_);
+                    }
+                }
+            }
+            org.microg.gms.serviceentitlement.RcsEntitlementService.forwardTickleIfDefaultSms(
+                    this, msg.id, msg.from, tickleData);
+        }
         database.noteAppMessage(packageName, DataMessageStanza.ADAPTER.encodedSize(msg));
         GcmDatabase.App app = database.getApp(packageName);
 

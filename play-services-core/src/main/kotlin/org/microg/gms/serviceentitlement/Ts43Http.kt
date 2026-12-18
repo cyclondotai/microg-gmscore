@@ -86,7 +86,7 @@ class UrlConnectionTransport(
                 ""
             }
             val cookies = connection.headerFields.orEmpty()
-                .filterKeys { it != null && it.equals("Set-Cookie", ignoreCase = true) }
+                .filterKeys { it != null && (it.equals("Set-Cookie", ignoreCase = true) || it.equals("Set-Cookie2", ignoreCase = true)) }
                 .values.flatten()
             return Ts43HttpResponse(
                 code = code,
