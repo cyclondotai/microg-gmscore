@@ -57,6 +57,7 @@ class RcsEntitlementService : Service() {
     private val otpSessionsBySub = ConcurrentHashMap<Int, PendingOtpSession>()
     private val droidGuardLock = ReentrantLock()
     @Volatile private var bound = false
+    @Volatile internal var transportForTesting: Ts43Transport? = null
 
     private data class PendingOtpSession(
         val iccId: String,
@@ -208,7 +209,7 @@ class RcsEntitlementService : Service() {
                     PROVISION_JIBE_OTP_VERIFY -> provisionJibeOtpVerify(uid, sub, network!!, opts, reply)
                     DROIDGUARD_SNAPSHOT -> droidGuardSnapshot(uid, opts, reply)
                     GCM_TOKEN -> gcmToken(uid, opts, reply)
-                    else -> verify(uid, sub, network!!, reply)
+                    else -> verify(uid, sub, network!!, opts, reply)
                 }
             } catch (failure: RcsEntitlement.Failure) {
                 Log.w(TAG, "TS.43 failed: stage=${failure.stage} status=${failure.statusCode} http=${failure.httpStatus} method=${failure.method} retryAfter=${failure.retryAfterSeconds}")
@@ -228,7 +229,7 @@ class RcsEntitlementService : Service() {
     }.getOrNull().orEmpty()
 
     @Suppress("DEPRECATION") // The keyed overload of getConfigForSubId requires API 34.
-    private fun verify(uid: Int, sub: Int, network: Network, reply: Messenger) {
+    private fun verify(uid: Int, sub: Int, network: Network, opts: android.os.Bundle, reply: Messenger) {
         val subscriptions = getSystemService(SubscriptionManager::class.java)!!
         val connectivity = getSystemService(ConnectivityManager::class.java)!!
         fun activeInfo() = try {
@@ -248,25 +249,42 @@ class RcsEntitlementService : Service() {
         val info = activeInfo()
         if (!current() || info == null) return reply.result(INVALID_SUBSCRIPTION_ID)
         val phone = getSystemService(TelephonyManager::class.java)!!.createForSubscriptionId(sub)
+        val sim = TelephonyTs43Sim(phone)
         val config = try {
             getSystemService(CarrierConfigManager::class.java)!!.getConfigForSubId(sub)
         } catch (_: SecurityException) {
             return reply.result(SERVICE_NOT_AVAILABLE)
         }
-        if (!CarrierConfigManager.isConfigForIdentifiedCarrier(config)) return reply.result(INVALID_ES_URL)
-        val url = config?.getString(CarrierConfigManager.ImsServiceEntitlement.KEY_ENTITLEMENT_SERVER_URL_STRING)
-        val server = RcsEntitlement.server(phone.simOperator, url) ?: return reply.result(INVALID_ES_URL)
-        val transport = UrlConnectionTransport { target ->
+        val ts43UrlOverride = opts.getString(EXTRA_TS43_ECS_URL)
+        val ts43RealmOverride = opts.getString(EXTRA_TS43_EAP_AKA_REALM)
+        val ts43VersionOverride = opts.getString(EXTRA_TS43_ENTITLEMENT_VERSION)
+        val identifiedCarrier = CarrierConfigManager.isConfigForIdentifiedCarrier(config)
+        if (!identifiedCarrier && ts43UrlOverride.isNullOrBlank()) return reply.result(INVALID_ES_URL)
+        val url = if (identifiedCarrier) {
+            config?.getString(CarrierConfigManager.ImsServiceEntitlement.KEY_ENTITLEMENT_SERVER_URL_STRING)
+        } else null
+        val ts43Config = RcsEntitlement.resolveConfig(
+            operator = phone.simOperator,
+            carrierUrl = url,
+            mobileConfigUrl = ts43UrlOverride,
+            mobileConfigRealm = ts43RealmOverride,
+            mobileConfigVersion = ts43VersionOverride,
+        ) ?: return reply.result(INVALID_ES_URL)
+        val transport = transportForTesting ?: UrlConnectionTransport { target ->
             val connection = network.openConnection(target) as HttpURLConnection
             activeBySub[sub] = connection
             if (!current()) throw IOException("Line changed")
             connection
         }
+        val gid1 = opts.getString("gid1") ?: runCatching { sim.groupIdLevel1().orEmpty() }.getOrDefault("")
         val token = RcsEntitlement.acquire(
-            TelephonyTs43Sim(phone), server, transport,
+            sim, ts43Config.server, transport,
             Build.MANUFACTURER, Build.MODEL, Build.VERSION.RELEASE,
             userAgentAppVersion = ownVersionName(),
             iccid = info.iccId.orEmpty(),
+            eapAkaRealm = ts43Config.eapAkaRealm,
+            entitlementVersion = ts43Config.entitlementVersion,
+            gid1 = gid1,
         )
         if (!current()) return reply.result(INVALID_SUBSCRIPTION_ID)
         if (token == null) return reply.result(MALFORMED_HTTP_RESPONSE, stage = TemporaryTokenFlow.STAGE_TEMPORARY_TOKEN)
@@ -311,8 +329,17 @@ class RcsEntitlementService : Service() {
         val esUrl = if (CarrierConfigManager.isConfigForIdentifiedCarrier(config)) {
             config?.getString(CarrierConfigManager.ImsServiceEntitlement.KEY_ENTITLEMENT_SERVER_URL_STRING)
         } else null
-        val ts43Server = RcsEntitlement.server(operator, esUrl)
-        if (ts43Server == null) {
+        val ts43UrlOverride = opts.getString(EXTRA_TS43_ECS_URL)
+        val ts43RealmOverride = opts.getString(EXTRA_TS43_EAP_AKA_REALM)
+        val ts43VersionOverride = opts.getString(EXTRA_TS43_ENTITLEMENT_VERSION)
+        val ts43Config = RcsEntitlement.resolveConfig(
+            operator = operator,
+            carrierUrl = esUrl,
+            mobileConfigUrl = ts43UrlOverride,
+            mobileConfigRealm = ts43RealmOverride,
+            mobileConfigVersion = ts43VersionOverride,
+        )
+        if (ts43Config == null) {
             if (allowOtpFallback) {
                 Log.i(TAG, "sub=$sub has no TS.43 server; falling back to Jibe OTP provisioning")
                 provisionJibeOtpStart(uid, sub, network, opts, reply, responseWhat = PROVISION_JIBE)
@@ -321,7 +348,7 @@ class RcsEntitlementService : Service() {
             return reply.result(INVALID_ES_URL, what = PROVISION_JIBE)
         }
 
-        val transport = UrlConnectionTransport { target ->
+        val transport = transportForTesting ?: UrlConnectionTransport { target ->
             val connection = network.openConnection(target) as HttpURLConnection
             activeBySub[sub] = connection
             if (!current()) throw IOException("Line changed")
@@ -386,10 +413,13 @@ class RcsEntitlementService : Service() {
                     transport = transport,
                     acquireTempToken = {
                         RcsEntitlement.acquire(
-                            sim, ts43Server, transport,
+                            sim, ts43Config.server, transport,
                             Build.MANUFACTURER, Build.MODEL, Build.VERSION.RELEASE,
                             userAgentAppVersion = gmsVersion,
                             iccid = iccid,
+                            eapAkaRealm = ts43Config.eapAkaRealm,
+                            entitlementVersion = ts43Config.entitlementVersion,
+                            gid1 = gid1,
                         ) ?: throw IOException("Empty TS.43 temporary token")
                     },
                     runDroidGuard = { bindingMap ->
@@ -465,7 +495,7 @@ class RcsEntitlementService : Service() {
             JibeProvisioning.acsUrl(operator) ?: return reply.result(INVALID_ES_URL, what = responseWhat)
         }
 
-        val transport = UrlConnectionTransport { target ->
+        val transport = transportForTesting ?: UrlConnectionTransport { target ->
             val connection = network.openConnection(target) as HttpURLConnection
             activeBySub[sub] = connection
             if (!current()) throw IOException("Line changed")
@@ -653,7 +683,7 @@ class RcsEntitlementService : Service() {
         val session = loadOtpSession(sub, info.iccId.orEmpty())
             ?: return reply.result(SERVICE_NOT_AVAILABLE, what = PROVISION_JIBE_OTP_VERIFY, summary = "no_pending_otp_session")
 
-        val transport = UrlConnectionTransport { target ->
+        val transport = transportForTesting ?: UrlConnectionTransport { target ->
             val connection = network.openConnection(target) as HttpURLConnection
             activeBySub[sub] = connection
             if (!current()) throw IOException("Line changed")
@@ -882,6 +912,9 @@ class RcsEntitlementService : Service() {
         private const val PROVISION_JIBE_OTP_VERIFY = 6
         private const val JIBE_IID_PROJECT = 466216207879L
         private const val JIBE_GCM_SENDER = 496232013492L
+        internal const val EXTRA_TS43_ECS_URL = "ts43_ecs_url"
+        internal const val EXTRA_TS43_EAP_AKA_REALM = "ts43_eap_aka_realm"
+        internal const val EXTRA_TS43_ENTITLEMENT_VERSION = "ts43_entitlement_version"
         const val TACHYON_PUSH_SENDER = "357317899610"
         const val JIBE_PUSH_SENDER = "496232013492"
         const val ACTION_RCS_TICKLE = "org.microg.gms.serviceentitlement.RCS_TICKLE"
