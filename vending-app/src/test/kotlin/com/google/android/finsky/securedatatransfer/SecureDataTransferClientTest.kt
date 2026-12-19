@@ -2,14 +2,24 @@
  * SPDX-License-Identifier: Apache-2.0 */
 package com.google.android.finsky.securedatatransfer
 
+import com.google.android.finsky.ClientKey
+import com.google.android.finsky.ClientKeyExtend
+import com.google.android.finsky.InstallSourceMetaData
+import com.google.android.finsky.PlayCoreVersion
+import com.google.android.finsky.PlayProtectState
+import com.google.android.finsky.expressintegrityservice.DeviceIntegrity
+import com.google.android.finsky.expressintegrityservice.ExpressIntegritySession
+import okio.ByteString.Companion.encodeUtf8
 import okio.ByteString.Companion.toByteString
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.microg.vending.proto.Timestamp
 import java.security.GeneralSecurityException
 import java.security.SecureRandom
 import javax.crypto.Cipher
@@ -176,6 +186,37 @@ class SecureDataTransferClientTest {
         assertEquals("trailers", headers["te"])
         // Standard alphabet, no padding.
         assertEquals("+/8", headers[SecureDataTransferClient.REQUEST_HEADER_EXTENSION])
+    }
+
+    @Test
+    fun intermediateIntegrityRequestReportsPlayProtectNoProblems() {
+        val ts = Timestamp(seconds = 1_791_288_000L, nanos = 0)
+        val warmUpSession = ExpressIntegritySession(
+            packageName = "com.android.vending",
+            cloudProjectNumber = SecureDataTransferClient.CLOUD_PROJECT_NUMBER,
+            sessionId = 4242L,
+            requestHash = null,
+            originatingWarmUpSessionId = 0L,
+            verdictOptOut = null,
+            webViewRequestMode = 0,
+        )
+        val request = client.buildIntermediateRequest(
+            deviceIntegrity = DeviceIntegrity(
+                clientKey = ClientKey(),
+                deviceIntegrityToken = "device-token".encodeUtf8(),
+                creationTime = ts,
+                lastManualSoftRefreshTime = ts,
+            ),
+            clientKeyExtend = ClientKeyExtend(optPackageName = "com.android.vending"),
+            session = warmUpSession,
+            installSourceMetaData = InstallSourceMetaData(),
+        )
+
+        assertEquals(PlayProtectState.PLAY_PROTECT_STATE_NO_PROBLEMS, request.playProtectDetails?.state)
+        assertEquals(PlayCoreVersion(1, 4, 0), request.playCoreVersion)
+        assertEquals(SecureDataTransferClient.CLOUD_PROJECT_NUMBER, request.cloudProjectNumber)
+        assertEquals(4242L, request.sessionId)
+        assertNull(request.requestMode)
     }
 
     private fun encryptPayload(key: SecretKeySpec, plaintext: ByteArray): ByteArray {

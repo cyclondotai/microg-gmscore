@@ -28,6 +28,7 @@ import com.android.vending.buildRequestHeaders
 import com.android.vending.licensing.LICENSED
 import com.android.vending.licensing.makeLicenseV2Request
 import com.android.vending.makeTimestamp
+import com.google.android.finsky.expressintegrityservice.DeviceIntegrity
 import com.google.android.finsky.expressintegrityservice.ExpressIntegritySession
 import com.google.android.finsky.expressintegrityservice.IntermediateIntegrityResponseData
 import com.google.android.finsky.expressintegrityservice.PackageInformation
@@ -1087,6 +1088,27 @@ fun buildInstallSourceMetaData(
 
     return builder.build()
 }
+
+internal fun buildIntermediateIntegrityRequest(
+    deviceIntegrity: DeviceIntegrity,
+    clientKeyExtend: ClientKeyExtend,
+    playCoreVersion: PlayCoreVersion,
+    session: ExpressIntegritySession,
+    installSourceMetaData: InstallSourceMetaData,
+): IntermediateIntegrityRequest = IntermediateIntegrityRequest.Builder().apply {
+    deviceIntegrityToken(deviceIntegrity.deviceIntegrityToken)
+    readAes128GcmBuilderFromClientKey(deviceIntegrity.clientKey)?.let {
+        clientKeyExtendBytes(it.encrypt(clientKeyExtend.encode(), null).toByteString())
+    }
+    playCoreVersion(playCoreVersion)
+    sessionId(session.sessionId)
+    installSourceMetaData(installSourceMetaData)
+    cloudProjectNumber(session.cloudProjectNumber)
+    playProtectDetails(PlayProtectDetails(PlayProtectState.PLAY_PROTECT_STATE_NO_PROBLEMS))
+    if (session.webViewRequestMode != 0) {
+        requestMode(RequestMode.Builder().mode(normalizeWebViewRequestMode(session.webViewRequestMode)).build())
+    }
+}.build()
 
 fun validateIntermediateIntegrityResponse(intermediateIntegrityResponse: IntermediateIntegrityResponseData) {
     val intermediateIntegrity = intermediateIntegrityResponse.intermediateIntegrity

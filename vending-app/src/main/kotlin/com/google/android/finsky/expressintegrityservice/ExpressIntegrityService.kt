@@ -27,7 +27,6 @@ import com.google.android.finsky.DeviceIntegrityWrapper
 import com.google.android.finsky.ExpressIntegrityResponse
 import com.google.android.finsky.INTERMEDIATE_INTEGRITY_HARD_EXPIRATION
 import com.google.android.finsky.IntegrityAdvice
-import com.google.android.finsky.IntermediateIntegrityRequest
 import com.google.android.finsky.IntermediateIntegrityResponse
 import com.google.android.finsky.IntermediateIntegritySession
 import com.google.android.finsky.KEY_CLOUD_PROJECT
@@ -39,13 +38,11 @@ import com.google.android.finsky.KEY_REQUEST_TOKEN_SID
 import com.google.android.finsky.KEY_REQUEST_VERDICT_OPT_OUT
 import com.google.android.finsky.KEY_TOKEN
 import com.google.android.finsky.KEY_WARM_UP_SID
-import com.google.android.finsky.PlayProtectDetails
-import com.google.android.finsky.PlayProtectState
 import com.google.android.finsky.RESULT_UN_AUTH
-import com.google.android.finsky.RequestMode
 import com.google.android.finsky.TestErrorType
 import com.google.android.finsky.buildClientKeyExtend
 import com.google.android.finsky.buildInstallSourceMetaData
+import com.google.android.finsky.buildIntermediateIntegrityRequest
 import com.google.android.finsky.callerAppToIntegrityData
 import com.google.android.finsky.encodeBase64
 import com.google.android.finsky.ensureContainsLockBootloader
@@ -209,20 +206,13 @@ private class ExpressIntegrityServiceImpl(private val context: Context, override
 
                 val packageInformation = PackageInformation(certificateSha256Hashes, packageInfo.versionCode)
                 val clientKeyExtend = buildClientKeyExtend(context, expressIntegritySession, packageInformation, clientKey)
-                val intermediateIntegrityRequest = IntermediateIntegrityRequest.Builder().apply {
-                    deviceIntegrityToken(deviceIntegrityResponse.deviceIntegrity.deviceIntegrityToken)
-                    readAes128GcmBuilderFromClientKey(deviceIntegrityResponse.deviceIntegrity.clientKey)?.let {
-                        clientKeyExtendBytes(it.encrypt(clientKeyExtend.encode(), null).toByteString())
-                    }
-                    playCoreVersion(bundle.getPlayCoreVersion())
-                    sessionId(expressIntegritySession.sessionId)
-                    installSourceMetaData(buildInstallSourceMetaData(context, expressIntegritySession.packageName))
-                    cloudProjectNumber(expressIntegritySession.cloudProjectNumber)
-                    playProtectDetails(PlayProtectDetails(PlayProtectState.PLAY_PROTECT_STATE_NONE))
-                    if (expressIntegritySession.webViewRequestMode != 0) {
-                        requestMode(RequestMode.Builder().mode(expressIntegritySession.webViewRequestMode.takeIf { it in 0..2 } ?: 0).build())
-                    }
-                }.build()
+                val intermediateIntegrityRequest = buildIntermediateIntegrityRequest(
+                    deviceIntegrity = deviceIntegrityResponse.deviceIntegrity,
+                    clientKeyExtend = clientKeyExtend,
+                    playCoreVersion = bundle.getPlayCoreVersion(),
+                    session = expressIntegritySession,
+                    installSourceMetaData = buildInstallSourceMetaData(context, expressIntegritySession.packageName),
+                )
 
                 Log.d(TAG, "Sending intermediate integrity request")
 
