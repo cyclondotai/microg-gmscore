@@ -12,22 +12,23 @@ import com.android.vending.buildRequestHeaders
 import com.android.vending.makeTimestamp
 import com.google.android.finsky.AuthTokenWrapper
 import com.google.android.finsky.ClientKey
+import com.google.android.finsky.ClientKeyExtend
 import com.google.android.finsky.DefaultAuroraAnonymousAuth
 import com.google.android.finsky.DeviceIntegrityWrapper
 import com.google.android.finsky.ExpressIntegrityResponse
 import com.google.android.finsky.INTERMEDIATE_INTEGRITY_HARD_EXPIRATION
+import com.google.android.finsky.InstallSourceMetaData
 import com.google.android.finsky.IntegrityAdvice
 import com.google.android.finsky.IntermediateIntegrityRequest
 import com.google.android.finsky.IntermediateIntegrityResponse
 import com.google.android.finsky.IntermediateIntegritySession
 import com.google.android.finsky.PlayCoreVersion
 import com.google.android.finsky.PlayIntegrityAccountResolution
-import com.google.android.finsky.PlayProtectDetails
-import com.google.android.finsky.PlayProtectState
 import com.google.android.finsky.TestErrorType
 import com.google.android.finsky.anonymousIntegrityAccountName
 import com.google.android.finsky.buildClientKeyExtend
 import com.google.android.finsky.buildInstallSourceMetaData
+import com.google.android.finsky.buildIntermediateIntegrityRequest
 import com.google.android.finsky.encodeBase64
 import com.google.android.finsky.ensureContainsLockBootloader
 import com.google.android.finsky.expressintegrityservice.DeviceIntegrity
@@ -263,6 +264,19 @@ internal object SecureDataTransferClient {
         else -> "none"
     }
 
+    internal fun buildIntermediateRequest(
+        deviceIntegrity: DeviceIntegrity,
+        clientKeyExtend: ClientKeyExtend,
+        session: ExpressIntegritySession,
+        installSourceMetaData: InstallSourceMetaData,
+    ): IntermediateIntegrityRequest = buildIntermediateIntegrityRequest(
+        deviceIntegrity = deviceIntegrity,
+        clientKeyExtend = clientKeyExtend,
+        playCoreVersion = PlayCoreVersion(1, 4, 0),
+        session = session,
+        installSourceMetaData = installSourceMetaData,
+    )
+
     /**
      * Mints a standard integrity token for the Play Store itself (its cloud project, its own package), the way an app's
      * warm-up and token request would, for the account that will make the gateway call.
@@ -315,17 +329,12 @@ internal object SecureDataTransferClient {
             packageInfo.versionCode,
         )
         val clientKeyExtend = buildClientKeyExtend(context, warmUpSession, packageInformation, clientKey)
-        val intermediateRequest = IntermediateIntegrityRequest.Builder().apply {
-            deviceIntegrityToken(deviceIntegrity.deviceIntegrityToken)
-            readAes128GcmBuilderFromClientKey(deviceIntegrity.clientKey)?.let {
-                clientKeyExtendBytes(it.encrypt(clientKeyExtend.encode(), null).toByteString())
-            }
-            playCoreVersion(PlayCoreVersion(1, 4, 0))
-            sessionId(warmUpSession.sessionId)
-            installSourceMetaData(buildInstallSourceMetaData(context, packageName))
-            cloudProjectNumber(CLOUD_PROJECT_NUMBER)
-            playProtectDetails(PlayProtectDetails(PlayProtectState.PLAY_PROTECT_STATE_NONE))
-        }.build()
+        val intermediateRequest = buildIntermediateRequest(
+            deviceIntegrity = deviceIntegrity,
+            clientKeyExtend = clientKeyExtend,
+            session = warmUpSession,
+            installSourceMetaData = buildInstallSourceMetaData(context, packageName),
+        )
         val intermediateResponse = try {
             requestIntermediateIntegrity(context, auth.authToken, intermediateRequest)
                 .intermediateIntegrityResponseWrapper?.intermediateIntegrityResponse ?: IntermediateIntegrityResponse()

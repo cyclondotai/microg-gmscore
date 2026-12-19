@@ -1,12 +1,24 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package com.google.android.finsky
 
+import com.google.android.finsky.expressintegrityservice.DeviceIntegrity
+import com.google.android.finsky.expressintegrityservice.ExpressIntegritySession
 import com.google.android.finsky.model.IntegrityErrorCode
 import com.google.android.finsky.model.StandardIntegrityException
+import com.google.crypto.tink.Aead
+import com.google.crypto.tink.BinaryKeysetWriter
+import com.google.crypto.tink.CleartextKeysetHandle
+import com.google.crypto.tink.KeysetHandle
+import com.google.crypto.tink.aead.AesGcmKeyManager
+import com.google.crypto.tink.config.TinkConfig
 import kotlinx.coroutines.runBlocking
+import okio.ByteString.Companion.encodeUtf8
+import okio.ByteString.Companion.toByteString
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import org.junit.Assert.*
 import org.junit.Test
+import org.microg.vending.proto.Timestamp
 
 class IntegrityPolicyTest {
     private val now = 1_791_288_000L
@@ -404,5 +416,96 @@ class IntegrityPolicyTest {
         assertEquals(false to false, resolveLicensingFlags(licensingEnabled = false, purchaseFreeApps = false))
         assertEquals(true to false, resolveLicensingFlags(licensingEnabled = true, purchaseFreeApps = false))
         assertEquals(true to true, resolveLicensingFlags(licensingEnabled = true, purchaseFreeApps = true))
+    }
+
+    @Test fun intermediateIntegrityRequestReportsPlayProtectNoProblems() {
+        TinkConfig.register()
+        val keysetHandle = KeysetHandle.generateNew(AesGcmKeyManager.aes128GcmTemplate())
+        val keyBytes = ByteArrayOutputStream().use { output ->
+            CleartextKeysetHandle.write(keysetHandle, BinaryKeysetWriter.withOutputStream(output))
+            output.toByteArray()
+        }
+        val ts = Timestamp(seconds = now, nanos = 0)
+        val deviceIntegrity = DeviceIntegrity(
+            clientKey = ClientKey(generated = ts, keySetHandle = keyBytes.toByteString()),
+            deviceIntegrityToken = "device-token".encodeUtf8(),
+            creationTime = ts,
+            lastManualSoftRefreshTime = ts,
+        )
+        val clientKeyExtend = ClientKeyExtend(
+            optPackageName = "dev.keiji.deviceintegrity",
+            versionCode = 42,
+            cloudProjectNumber = 123456789L,
+            keySetHandle = "caller-key".encodeUtf8(),
+        )
+        val installSource = InstallSourceMetaData(
+            installingPackageName = InstallerType.PHONESKY_INSTALLER,
+            packageSourceType = PackageSourceType.PACKAGE_SOURCE_STORE,
+        )
+        val session = ExpressIntegritySession(
+            packageName = "dev.keiji.deviceintegrity",
+            cloudProjectNumber = 123456789L,
+            sessionId = 777L,
+            requestHash = null,
+            originatingWarmUpSessionId = 0L,
+            verdictOptOut = null,
+            webViewRequestMode = 0,
+        )
+        val playCoreVersion = PlayCoreVersion(1, 4, 0)
+
+        val request = buildIntermediateIntegrityRequest(
+            deviceIntegrity = deviceIntegrity,
+            clientKeyExtend = clientKeyExtend,
+            playCoreVersion = playCoreVersion,
+            session = session,
+            installSourceMetaData = installSource,
+        )
+        val decoded = IntermediateIntegrityRequest.ADAPTER.decode(request.encode())
+
+        assertEquals(PlayProtectState.PLAY_PROTECT_STATE_NO_PROBLEMS, request.playProtectDetails?.state)
+        assertEquals(PlayProtectState.PLAY_PROTECT_STATE_NO_PROBLEMS, decoded.playProtectDetails?.state)
+        assertEquals("device-token".encodeUtf8(), decoded.deviceIntegrityToken)
+        assertEquals(playCoreVersion, decoded.playCoreVersion)
+        assertEquals(777L, decoded.sessionId)
+        assertEquals(installSource, decoded.installSourceMetaData)
+        assertEquals(123456789L, decoded.cloudProjectNumber)
+        assertNull(decoded.requestMode)
+
+        val encrypted = decoded.clientKeyExtendBytes
+        assertNotNull(encrypted)
+        val decryptedExtend = ClientKeyExtend.ADAPTER.decode(
+            keysetHandle.getPrimitive(Aead::class.java).decrypt(encrypted!!.toByteArray(), null)
+        )
+        assertEquals(clientKeyExtend, decryptedExtend)
+    }
+
+    @Test fun intermediateIntegrityRequestWebViewModeNormalizesAndKeepsPlayProtectNoProblems() {
+        val ts = Timestamp(seconds = now, nanos = 0)
+        val deviceIntegrity = DeviceIntegrity(
+            clientKey = ClientKey(),
+            deviceIntegrityToken = "device-token".encodeUtf8(),
+            creationTime = ts,
+            lastManualSoftRefreshTime = ts,
+        )
+        for ((inputMode, expectedMode) in listOf(1 to 1, 2 to 2, 9 to 0)) {
+            val session = ExpressIntegritySession(
+                packageName = "com.example.webview",
+                cloudProjectNumber = 555L,
+                sessionId = 888L,
+                requestHash = null,
+                originatingWarmUpSessionId = 0L,
+                verdictOptOut = null,
+                webViewRequestMode = inputMode,
+            )
+            val request = buildIntermediateIntegrityRequest(
+                deviceIntegrity = deviceIntegrity,
+                clientKeyExtend = ClientKeyExtend(),
+                playCoreVersion = PlayCoreVersion(1, 3, 0),
+                session = session,
+                installSourceMetaData = InstallSourceMetaData(),
+            )
+            assertEquals(PlayProtectState.PLAY_PROTECT_STATE_NO_PROBLEMS, request.playProtectDetails?.state)
+            assertEquals(expectedMode, request.requestMode?.mode)
+        }
     }
 }
