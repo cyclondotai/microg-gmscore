@@ -74,6 +74,7 @@ internal suspend fun Context.installPackagesFromNetwork(
         httpClient: HttpClient = HttpClient(),
         isUpdate: Boolean = false,
         splitInstall: Boolean = false,
+        silentInstall: Boolean = false,
         emitProgress: (notifyId: Int, InstallProgress) -> Unit = { _, _ -> }
 ) {
 
@@ -86,6 +87,7 @@ internal suspend fun Context.installPackagesFromNetwork(
             notifyId = notifyId,
             isUpdate = isUpdate,
             splitInstall = splitInstall,
+            silentInstall = silentInstall,
             emitProgress = emitProgress,
     ) {downloadedBytes, notifyId, fileName, to ->
         val component = components.find { it.componentName == fileName }!!
@@ -140,6 +142,7 @@ internal suspend fun Context.installPackagesInternal(
         notifyId: Int,
         isUpdate: Boolean = false,
         splitInstall: Boolean = false,
+        silentInstall: Boolean = false,
         emitProgress: (notifyId: Int, InstallProgress) -> Unit = { _, _ -> },
         readComponentSize: suspend (PackageInstaller.Session, String) -> Long = ::readStagedComponentSize,
         writeComponent: suspend (downloadedBytes: Long, notifyId: Int, componentName: String, to: OutputStream) -> Unit
@@ -161,6 +164,8 @@ internal suspend fun Context.installPackagesInternal(
     params.setInstallLocation(PackageInfo.INSTALL_LOCATION_INTERNAL_ONLY)
     if (splitInstall) {
         configureSplitInstallSessionParams(params, packageName)
+    } else if (silentInstall && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        params.setRequireUserAction(SessionParams.USER_ACTION_NOT_REQUIRED)
     }
     try {
         @SuppressLint("PrivateApi") val method = SessionParams::class.java.getDeclaredMethod(

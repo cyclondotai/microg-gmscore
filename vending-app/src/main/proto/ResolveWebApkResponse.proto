@@ -1,0 +1,21 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Cyclon / microG Project Team
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+syntax = "proto3";
+
+option java_package = "org.microg.vending.delivery.proto";
+option java_multiple_files = true;
+
+/**
+ * Response payload (Payload field 98) from `/fdfe/resolveWebApk`.
+ *
+ * Wire status values match Play Store's `ResolveWebApkResponse`:
+ * - `0`: unknown / unspecified
+ * - `1`: OK (WebAPK resolved and `deliveryToken` is ready for `/fdfe/delivery`)
+ */
+message ResolveWebApkResponse {
+    optional string deliveryToken = 1;
+    optional int32 status = 3;
+}
