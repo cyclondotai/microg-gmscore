@@ -50,7 +50,14 @@ class TunnelWebsocket @VisibleForTesting constructor(
     private var socket: WebSocket? = null
 
     private val client: OkHttpClient by lazy {
-        OkHttpClient.Builder().connectTimeout(30, TimeUnit.SECONDS).readTimeout(10, TimeUnit.SECONDS).writeTimeout(10, TimeUnit.SECONDS).build()
+        // Bound the initial HTTP 101 WebSocket upgrade handshake; OkHttp clears socket soTimeout
+        // to 0 in RealConnection.newWebSocketStreams after upgrade so idle tunnels stay open
+        // until the ceremony timeout or peer completion.
+        OkHttpClient.Builder()
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
+            .build()
     }
 
     @Synchronized

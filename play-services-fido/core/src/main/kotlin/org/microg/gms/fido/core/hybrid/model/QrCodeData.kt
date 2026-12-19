@@ -64,8 +64,8 @@ data class QrCodeData(
             }
         }
 
-        fun generateQrCode(staticPublicKey: ECPublicKey, randomSeed: ByteArray): Bitmap {
-            val content = buildQrCborPayload(staticPublicKey, randomSeed)
+        fun generateQrCode(staticPublicKey: ECPublicKey, randomSeed: ByteArray, flowHint: String? = null): Bitmap {
+            val content = buildQrCborPayload(staticPublicKey, randomSeed, flowHint)
             val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, 512, 512)
             return createBitmap(matrix.width, matrix.height, Bitmap.Config.RGB_565).also { bmp ->
                 for (x in 0 until matrix.width) {
@@ -76,7 +76,7 @@ data class QrCodeData(
             }
         }
 
-        internal fun buildQrCborPayload(staticPublicKey: ECPublicKey, randomSeed16: ByteArray): String {
+        internal fun buildQrCborPayload(staticPublicKey: ECPublicKey, randomSeed16: ByteArray, flowHint: String? = null): String {
             require(randomSeed16.isEmpty() || randomSeed16.size == 16) {
                 "caBLE v2 QR secret must be 16 bytes, got ${randomSeed16.size}"
             }
@@ -89,6 +89,9 @@ data class QrCodeData(
                 this[2] = CBORObject.FromObject(2)
                 this[3] = CBORObject.FromObject(System.currentTimeMillis() / 1000L)
                 this[4] = CBORObject.False
+                if (!flowHint.isNullOrEmpty()) {
+                    this[5] = CBORObject.FromObject(flowHint)
+                }
             }
             val bytes = cbor.EncodeToBytes()
             val gmsBase34 = encodeGmsBase34(bytes)

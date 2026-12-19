@@ -8,10 +8,12 @@
 
 package com.google.android.gms.fido.fido2.api.common;
 
+import android.os.ResultReceiver;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import com.google.android.gms.common.internal.safeparcel.AbstractSafeParcelable;
 import com.google.android.gms.common.internal.safeparcel.SafeParcelableSerializer;
+import org.microg.gms.common.Hide;
 import org.microg.gms.common.PublicApi;
 
 /**
@@ -29,6 +31,18 @@ public abstract class RequestOptions extends AbstractSafeParcelable {
     public abstract TokenBinding getTokenBinding();
     @Nullable
     public abstract AuthenticationExtensions getAuthenticationExtensions();
+
+    @Hide
+    @Nullable
+    public String getRequestJson() {
+        return null;
+    }
+
+    @Hide
+    @Nullable
+    public ResultReceiver getResultReceiver() {
+        return null;
+    }
 
     /**
      * Serializes the {@link RequestOptions} to bytes. Use deserializeFromBytes(byte[]) to deserialize.

@@ -55,13 +55,24 @@ public class PublicKeyCredential extends AbstractSafeParcelable {
     @Field(value = 8, getterName = "getAuthenticatorAttachment")
     @Nullable
     private String authenticatorAttachment;
+    @Field(value = 9, getterName = "getJsonString")
+    @Nullable
+    private String jsonString;
 
     PublicKeyCredential(@NonNull String id, @NonNull String type, @NonNull byte[] rawId, @NonNull AuthenticatorResponse response, @Nullable AuthenticationExtensionsClientOutputs clientExtensionResults, @Nullable String authenticatorAttachment) {
-        this(id, type, rawId, response instanceof AuthenticatorAttestationResponse ? (AuthenticatorAttestationResponse) response : null, response instanceof AuthenticatorAssertionResponse ? (AuthenticatorAssertionResponse) response : null, response instanceof AuthenticatorErrorResponse ? (AuthenticatorErrorResponse) response : null, clientExtensionResults, authenticatorAttachment);
+        this(id, type, rawId, response, clientExtensionResults, authenticatorAttachment, null);
+    }
+
+    PublicKeyCredential(@NonNull String id, @NonNull String type, @NonNull byte[] rawId, @NonNull AuthenticatorResponse response, @Nullable AuthenticationExtensionsClientOutputs clientExtensionResults, @Nullable String authenticatorAttachment, @Nullable String jsonString) {
+        this(id, type, rawId, response instanceof AuthenticatorAttestationResponse ? (AuthenticatorAttestationResponse) response : null, response instanceof AuthenticatorAssertionResponse ? (AuthenticatorAssertionResponse) response : null, response instanceof AuthenticatorErrorResponse ? (AuthenticatorErrorResponse) response : null, clientExtensionResults, authenticatorAttachment, jsonString);
+    }
+
+    PublicKeyCredential(@NonNull String id, @NonNull String type, @NonNull byte[] rawId, @Nullable AuthenticatorAttestationResponse registerResponse, @Nullable AuthenticatorAssertionResponse signResponse, @Nullable AuthenticatorErrorResponse errorResponse, @Nullable AuthenticationExtensionsClientOutputs clientExtensionResults, @Nullable String authenticatorAttachment) {
+        this(id, type, rawId, registerResponse, signResponse, errorResponse, clientExtensionResults, authenticatorAttachment, null);
     }
 
     @Constructor
-    PublicKeyCredential(@Param(1) @NonNull String id, @Param(2) @NonNull String type, @Param(3) @NonNull byte[] rawId, @Param(4) @Nullable AuthenticatorAttestationResponse registerResponse, @Param(5) @Nullable AuthenticatorAssertionResponse signResponse, @Param(6) @Nullable AuthenticatorErrorResponse errorResponse, @Param(7) @Nullable AuthenticationExtensionsClientOutputs clientExtensionResults, @Param(8) @Nullable String authenticatorAttachment) {
+    PublicKeyCredential(@Param(1) @NonNull String id, @Param(2) @NonNull String type, @Param(3) @NonNull byte[] rawId, @Param(4) @Nullable AuthenticatorAttestationResponse registerResponse, @Param(5) @Nullable AuthenticatorAssertionResponse signResponse, @Param(6) @Nullable AuthenticatorErrorResponse errorResponse, @Param(7) @Nullable AuthenticationExtensionsClientOutputs clientExtensionResults, @Param(8) @Nullable String authenticatorAttachment, @Param(9) @Nullable String jsonString) {
         this.id = id;
         this.type = type;
         this.rawId = rawId;
@@ -70,6 +81,7 @@ public class PublicKeyCredential extends AbstractSafeParcelable {
         this.errorResponse = errorResponse;
         this.clientExtensionResults = clientExtensionResults;
         this.authenticatorAttachment = authenticatorAttachment;
+        this.jsonString = jsonString;
     }
 
     /**
@@ -107,6 +119,12 @@ public class PublicKeyCredential extends AbstractSafeParcelable {
         return type;
     }
 
+    @Hide
+    @Nullable
+    public String getJsonString() {
+        return jsonString;
+    }
+
     /**
      * Builder for {@link PublicKeyCredential}.
      */
@@ -120,6 +138,8 @@ public class PublicKeyCredential extends AbstractSafeParcelable {
         private AuthenticationExtensionsClientOutputs extensionsClientOutputs;
         @Nullable
         private String authenticatorAttachment;
+        @Nullable
+        private String jsonString;
 
         /**
          * The constructor of {@link PublicKeyCredential.Builder}.
@@ -173,11 +193,17 @@ public class PublicKeyCredential extends AbstractSafeParcelable {
             return this;
         }
 
+        @Hide
+        public Builder setJsonString(@Nullable String jsonString) {
+            this.jsonString = jsonString;
+            return this;
+        }
+
         /**
          * Builds the {@link PublicKeyCredential} object.
          */
         public PublicKeyCredential build() {
-            return new PublicKeyCredential(id, PublicKeyCredentialType.PUBLIC_KEY.toString(), rawId, response, extensionsClientOutputs, authenticatorAttachment);
+            return new PublicKeyCredential(id, PublicKeyCredentialType.PUBLIC_KEY.toString(), rawId, response, extensionsClientOutputs, authenticatorAttachment, jsonString);
         }
     }
 

@@ -31,7 +31,11 @@ import javax.crypto.Mac
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
-class AuthenticatorResponseWithUser<T: AuthenticatorResponse>(val response: T, val user: PublicKeyCredentialUserEntity?)
+class AuthenticatorResponseWithUser<T: AuthenticatorResponse>(
+    val response: T,
+    val user: PublicKeyCredentialUserEntity?,
+    val clientExtensionOutputs: ClientExtensionOutputs? = null,
+)
 
 abstract class TransportHandler(val transport: Transport, val callback: TransportHandlerCallback?) {
     open val isSupported: Boolean

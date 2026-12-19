@@ -77,7 +77,8 @@ class AuthenticatorGetAssertionResponse(
     val user: PublicKeyCredentialUserEntity?,
     val numberOfCredentials: Int?,
     val unsignedExtensionOutputs: CBORObject? = null,
-    val userSelected: Boolean? = null
+    val userSelected: Boolean? = null,
+    val largeBlobKey: ByteArray? = null
 ) : Ctap2Response() {
 
     override fun encodePayloadAsCbor() = CBORObject.NewMap().apply {
@@ -87,6 +88,7 @@ class AuthenticatorGetAssertionResponse(
         if (user != null) set(0x04, user.encodeAsCbor())
         if (numberOfCredentials != null) set(0x05, numberOfCredentials.encodeAsCbor())
         if (userSelected != null) set(0x06, userSelected.encodeAsCbor())
+        if (largeBlobKey != null) set(0x07, largeBlobKey.encodeAsCbor())
         if (unsignedExtensionOutputs != null) set(0x08, unsignedExtensionOutputs)
     }
 
@@ -98,7 +100,8 @@ class AuthenticatorGetAssertionResponse(
             user = obj.get(0x04)?.decodeAsPublicKeyCredentialUserEntity(),
             numberOfCredentials = obj.get(0x05)?.AsInt32Value(),
             unsignedExtensionOutputs = obj.get(0x08),
-            userSelected = obj.get(0x06)?.AsBoolean()
+            userSelected = obj.get(0x06)?.AsBoolean(),
+            largeBlobKey = obj.get(0x07)?.GetByteString()
         )
     }
 }

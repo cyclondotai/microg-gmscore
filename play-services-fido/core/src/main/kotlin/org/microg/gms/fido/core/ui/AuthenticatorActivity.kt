@@ -11,6 +11,7 @@ import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.os.Build.VERSION.SDK_INT
 import android.os.Bundle
+import android.os.ResultReceiver
 import android.util.Base64
 import android.util.Log
 import android.util.TypedValue
@@ -93,6 +94,10 @@ class AuthenticatorActivity : AppCompatActivity(), TransportHandlerCallback {
         get() = intent.getStringExtra(KEY_SOURCE)
     private val route: RequestRoute
         get() = RequestRoute(intent.getBooleanExtra(KEY_HYBRID_ONLY, false))
+    @Suppress("DEPRECATION")
+    private val resultReceiver: ResultReceiver?
+        get() = intent.getParcelableExtra(KEY_RESULT_RECEIVER)
+    private var resultDelivered = false
 
     enum class AllowedInstantLevel {
         NONE, PRESELECT, INSTANT
@@ -374,42 +379,75 @@ class AuthenticatorActivity : AppCompatActivity(), TransportHandlerCallback {
         )
     }
 
-    fun finishWithSuccessResponse(response: AuthenticatorResponse, transport: Transport, user: PublicKeyCredentialUserEntity? = null) {
+    fun finishWithSuccessResponse(
+        response: AuthenticatorResponse,
+        transport: Transport,
+        user: PublicKeyCredentialUserEntity? = null,
+        extensionOutputs: ClientExtensionOutputs? = null,
+    ) {
         Log.d(TAG, "Finish with success response")
 
-        val shouldPersist = transport != HYBRID
-        if (options is BrowserRequestOptions && shouldPersist) {
+        val shouldPersistRegistration = transport != HYBRID
+        if (options is BrowserRequestOptions) {
             database.insertPrivileged(callerPackage, callerSignature)
         }
 
         val rpId = options?.rpId
-        val rawId = when(response) {
+        val rawId = when (response) {
             is AuthenticatorAttestationResponse -> response.keyHandle
             is AuthenticatorAssertionResponse -> response.keyHandle
             else -> null
         }
         val id = rawId?.toBase64(Base64.URL_SAFE, Base64.NO_WRAP, Base64.NO_PADDING)
 
-        if (shouldPersist && rpId != null && id != null) {
+        if (shouldPersistRegistration && rpId != null && id != null) {
             database.insertKnownRegistration(rpId, id, transport, user?.toJson())
         }
 
-        val clientExtResults = AuthenticationExtensionsClientOutputs(
-            null,
-            null,
-            AuthenticationExtensionsCredPropsOutputs(true),
-            // A public credential ID cannot serve as a secret PRF. This consumer
-            // has no authenticated PRF result, so leave the extension absent.
-            null,
+        val resolvedExtensions = when (response) {
+            is AuthenticatorAttestationResponse -> {
+                val base = extensionOutputs ?: ClientExtensionOutputs(credPropsRk = true)
+                if (base.credPropsRk == null) base.copy(credPropsRk = true) else base
+            }
+            else -> extensionOutputs
+        }
+        val credPropsOutput = if (response is AuthenticatorAttestationResponse) {
+            AuthenticationExtensionsCredPropsOutputs(resolvedExtensions?.credPropsRk ?: true)
+        } else {
             null
-        )
+        }
+        val prfOutput = resolvedExtensions?.prf
+        val clientExtResults = if (credPropsOutput != null || prfOutput != null) {
+            AuthenticationExtensionsClientOutputs(
+                null,
+                null,
+                credPropsOutput,
+                prfOutput,
+                null
+            )
+        } else {
+            null
+        }
+        val attachment = if (transport == SCREEN_LOCK) "platform" else "cross-platform"
+        val resolvedRawId = rawId ?: ByteArray(0).also { Log.w(TAG, "rawId was null") }
+        val resolvedId = id ?: "".also { Log.w(TAG, "id was null") }
+        val jsonString = runCatching {
+            WebAuthnJson.encode(
+                id = resolvedId,
+                rawId = resolvedRawId,
+                response = response,
+                authenticatorAttachment = attachment,
+                extensions = resolvedExtensions,
+            )
+        }.onFailure { Log.w(TAG, "Failed to serialize PublicKeyCredential JSON", it) }.getOrNull()
 
         val pkc = PublicKeyCredential.Builder()
             .setResponse(response)
-            .setRawId(rawId ?: ByteArray(0).also { Log.w(TAG, "rawId was null") })
-            .setId(id ?: "".also { Log.w(TAG, "id was null") })
-            .setAuthenticatorAttachment(if (transport == SCREEN_LOCK) "platform" else "cross-platform")
-            .setAuthenticationExtensionsClientOutputs(if (response is AuthenticatorAttestationResponse) clientExtResults else null)
+            .setRawId(resolvedRawId)
+            .setId(resolvedId)
+            .setAuthenticatorAttachment(attachment)
+            .setAuthenticationExtensionsClientOutputs(clientExtResults)
+            .setJsonString(jsonString)
             .build()
 
         finishWithCredential(pkc, user)
@@ -419,8 +457,9 @@ class AuthenticatorActivity : AppCompatActivity(), TransportHandlerCallback {
         if (source == SOURCE_HYBRID && runCatching { HybridAccountRequests.verifyAuthenticator(this, options ?: error("Missing options")) }.isFailure) {
             finishWithError(NOT_ALLOWED_ERR, "Hybrid session expired"); return
         }
+        val credentialBytes = publicKeyCredential.serializeToBytes()
         val intent = Intent()
-        intent.putExtra(FIDO2_KEY_CREDENTIAL_EXTRA, publicKeyCredential.serializeToBytes())
+        intent.putExtra(FIDO2_KEY_CREDENTIAL_EXTRA, credentialBytes)
         if (source == SOURCE_HYBRID && user != null) {
             intent.putExtra(KEY_USER_JSON, user.toJson())
         }
@@ -430,6 +469,10 @@ class AuthenticatorActivity : AppCompatActivity(), TransportHandlerCallback {
         } else {
             intent.putExtra(FIDO2_KEY_RESPONSE_EXTRA, response.serializeToBytes())
         }
+        resultDelivered = true
+        resultReceiver?.send(RESULT_OK, Bundle().apply {
+            putByteArray(FIDO2_KEY_CREDENTIAL_EXTRA, credentialBytes)
+        })
         setResult(RESULT_OK, intent)
         finish()
     }
@@ -501,7 +544,7 @@ class AuthenticatorActivity : AppCompatActivity(), TransportHandlerCallback {
         try {
             val result = getTransportHandler(transport)!!
                 .start(options, callerPackage, pinRequested, authenticatorPin, credentialIdString)
-            finishWithSuccessResponse(result.response, transport, result.user)
+            finishWithSuccessResponse(result.response, transport, result.user, result.clientExtensionOutputs)
         } catch (e: SecurityException) {
             Log.w(TAG, "FIDO transport rejected")
             if (instant) {
@@ -561,6 +604,22 @@ class AuthenticatorActivity : AppCompatActivity(), TransportHandlerCallback {
         return super.onSupportNavigateUp()
     }
 
+    override fun finish() {
+        if (!resultDelivered) {
+            resultDelivered = true
+            resultReceiver?.send(RESULT_CANCELED, null)
+        }
+        super.finish()
+    }
+
+    override fun onDestroy() {
+        if (isFinishing && !resultDelivered) {
+            resultDelivered = true
+            resultReceiver?.send(RESULT_CANCELED, null)
+        }
+        super.onDestroy()
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putBoolean(STATE_ACCOUNT_CHOICE_OFFERED, accountChoiceOffered)
@@ -585,6 +644,8 @@ class AuthenticatorActivity : AppCompatActivity(), TransportHandlerCallback {
         const val KEY_PRESELECTED_TRANSPORT = "transport"
         /** Boolean: offer only the cross-device QR flow, as for Android's "another device" entry. */
         const val KEY_HYBRID_ONLY = "hybridOnly"
+        /** Optional [ResultReceiver] forwarded from [RequestOptions.getResultReceiver] for WebView callers. */
+        const val KEY_RESULT_RECEIVER = "resultReceiver"
         val REQUIRED_EXTRAS = setOf(KEY_SOURCE, KEY_TYPE, KEY_OPTIONS)
 
         const val SOURCE_BROWSER = "browser"

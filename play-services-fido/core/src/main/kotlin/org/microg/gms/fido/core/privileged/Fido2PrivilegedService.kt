@@ -38,7 +38,9 @@ import org.microg.gms.fido.core.AccountPasskeyBackendProvider
 import org.microg.gms.fido.core.ui.AuthenticatorActivity
 import org.microg.gms.fido.core.ui.AuthenticatorActivity.Companion.SOURCE_BROWSER
 import org.microg.gms.fido.core.ui.AuthenticatorActivity.Companion.KEY_SOURCE
+import org.microg.gms.fido.core.ui.AuthenticatorActivity.Companion.KEY_HYBRID_ONLY
 import org.microg.gms.fido.core.ui.AuthenticatorActivity.Companion.KEY_OPTIONS
+import org.microg.gms.fido.core.ui.AuthenticatorActivity.Companion.KEY_RESULT_RECEIVER
 import org.microg.gms.fido.core.ui.AuthenticatorActivity.Companion.KEY_SERVICE
 import org.microg.gms.fido.core.ui.AuthenticatorActivity.Companion.KEY_TYPE
 import org.microg.gms.fido.core.ui.AuthenticatorActivity.Companion.TYPE_REGISTER
@@ -72,6 +74,7 @@ class Fido2PrivilegedServiceImpl(private val context: Context, override val life
                 .putExtra(KEY_SOURCE, SOURCE_BROWSER)
                 .putExtra(KEY_TYPE, TYPE_REGISTER)
                 .putExtra(KEY_OPTIONS, options.serializeToBytes())
+                .apply { options.resultReceiver?.let { putExtra(KEY_RESULT_RECEIVER, it) } }
 
             val pendingIntent =
                 PendingIntentCompat.getActivity(context, options.hashCode(), intent, FLAG_UPDATE_CURRENT, false)
@@ -87,6 +90,7 @@ class Fido2PrivilegedServiceImpl(private val context: Context, override val life
                 .putExtra(KEY_SOURCE, SOURCE_BROWSER)
                 .putExtra(KEY_TYPE, TYPE_SIGN)
                 .putExtra(KEY_OPTIONS, options.serializeToBytes())
+                .apply { options.resultReceiver?.let { putExtra(KEY_RESULT_RECEIVER, it) } }
 
             val pendingIntent =
                 PendingIntentCompat.getActivity(context, options.hashCode(), intent, FLAG_UPDATE_CURRENT, false)
@@ -118,6 +122,32 @@ class Fido2PrivilegedServiceImpl(private val context: Context, override val life
         }
     }
 
+    override fun getBrowserHybridClientSignPendingIntent(callbacks: IFido2PrivilegedCallbacks, options: BrowserPublicKeyCredentialRequestOptions) {
+        checkCaller()
+        lifecycleScope.launchWhenStarted {
+            val intent = Intent(context, AuthenticatorActivity::class.java)
+                .putExtra(KEY_SERVICE, FIDO2_PRIVILEGED_API.SERVICE_ID)
+                .putExtra(KEY_SOURCE, SOURCE_BROWSER)
+                .putExtra(KEY_TYPE, TYPE_SIGN)
+                .putExtra(KEY_HYBRID_ONLY, true)
+                .putExtra(KEY_OPTIONS, options.serializeToBytes())
+                .apply { options.resultReceiver?.let { putExtra(KEY_RESULT_RECEIVER, it) } }
+
+            val pendingIntent = PendingIntentCompat.getActivity(
+                context,
+                options.hashCode() xor HYBRID_SIGN_REQUEST_CODE_SALT,
+                intent,
+                FLAG_UPDATE_CURRENT,
+                false
+            )
+            callbacks.onPendingIntent(Status.SUCCESS, pendingIntent)
+        }
+    }
+
     override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean =
         warnOnTransactionIssues(code, reply, flags, TAG) { super.onTransact(code, data, reply, flags) }
+
+    companion object {
+        private const val HYBRID_SIGN_REQUEST_CODE_SALT = 0x48594252
+    }
 }

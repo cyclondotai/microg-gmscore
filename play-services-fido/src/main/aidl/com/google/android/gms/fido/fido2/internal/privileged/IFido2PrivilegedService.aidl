@@ -11,4 +11,5 @@ interface IFido2PrivilegedService {
     void getSignPendingIntent(IFido2PrivilegedCallbacks callbacks, in BrowserPublicKeyCredentialRequestOptions options) = 1;
     void isUserVerifyingPlatformAuthenticatorAvailable(IBooleanCallback callbacks) = 2;
     void getCredentialList(ICredentialListCallback callbacks, String rpId) = 3;
+    void getBrowserHybridClientSignPendingIntent(IFido2PrivilegedCallbacks callbacks, in BrowserPublicKeyCredentialRequestOptions options) = 4;
 }
