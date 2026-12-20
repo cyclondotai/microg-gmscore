@@ -133,15 +133,27 @@ fun callerAppToIntegrityData(context: Context, callingPackage: String): PlayInte
     return loadDataSet.first { it.packageName == callingPackage && it.pkgSignSha256 == pkgSignSha256 }
 }
 
+private val playIntegrityAppListLock = Any()
+
 fun PlayIntegrityData.updateAppIntegrityContent(context: Context, time: Long, result: String, status: Boolean = false) {
-    val playIntegrityAppList = VendingPreferences.getPlayIntegrityAppList(context)
-    val loadDataSet = PlayIntegrityData.loadDataSet(playIntegrityAppList)
-    val dataSetString = PlayIntegrityData.updateDataSetString(loadDataSet, apply {
-        lastTime = time
-        lastResult = result
-        lastStatus = status
-    })
-    VendingPreferences.setPlayIntegrityAppList(context, dataSetString)
+    synchronized(playIntegrityAppListLock) {
+        val playIntegrityAppList = VendingPreferences.getPlayIntegrityAppList(context)
+        val loadDataSet = PlayIntegrityData.loadDataSet(playIntegrityAppList)
+        val updated = PlayIntegrityData(
+            allowed = allowed,
+            packageName = packageName,
+            pkgSignSha256 = pkgSignSha256,
+            lastTime = time,
+            lastResult = result.replace('|', '/'),
+            lastStatus = status,
+        )
+        val dataSetString = PlayIntegrityData.updateDataSetString(
+            loadDataSet,
+            updated,
+            preserveExistingAllowed = true,
+        )
+        VendingPreferences.setPlayIntegrityAppList(context, dataSetString)
+    }
 }
 
 fun IntegrityRequestWrapper.getExpirationTime() = runCatching {

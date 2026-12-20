@@ -54,10 +54,17 @@ class PlayIntegrityData(var allowed: Boolean,
             return content.split("|").mapNotNull { parse(it) }.toSet()
         }
 
-        fun updateDataSetString(channelList: Set<PlayIntegrityData>, channel: PlayIntegrityData): String {
+        @JvmOverloads
+        fun updateDataSetString(
+            channelList: Set<PlayIntegrityData>,
+            channel: PlayIntegrityData,
+            preserveExistingAllowed: Boolean = false,
+        ): String {
             val channelData = channelList.find { it.packageName == channel.packageName && it.pkgSignSha256 == channel.pkgSignSha256 }
             val newChannelList = if (channelData != null) {
-                channelData.allowed = channel.allowed
+                if (!preserveExistingAllowed) {
+                    channelData.allowed = channel.allowed
+                }
                 channelData.lastTime = channel.lastTime
                 channelData.lastResult = channel.lastResult
                 channelData.lastStatus = channel.lastStatus
@@ -65,7 +72,7 @@ class PlayIntegrityData(var allowed: Boolean,
             } else {
                 channelList + channel
             }
-            return newChannelList.let { it -> it.joinToString(separator = "|") { it.toString() } }
+            return newChannelList.joinToString(separator = "|") { it.toString() }
         }
     }
 }
