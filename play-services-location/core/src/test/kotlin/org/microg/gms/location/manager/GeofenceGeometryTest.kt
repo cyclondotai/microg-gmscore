@@ -109,10 +109,7 @@ class GeofenceGeometryTest {
 
     @Test
     fun confidentEntryThresholdIsSeventyFivePercentAtEveryRadius() {
-        assertEquals(0.75f, geofenceEnterOverlapThreshold(25f), 1e-6f)
-        assertEquals(0.75f, geofenceEnterOverlapThreshold(100f), 1e-6f)
-        assertEquals(0.75f, geofenceEnterOverlapThreshold(100.1f), 1e-6f)
-        assertEquals(0.75f, geofenceEnterOverlapThreshold(500f), 1e-6f)
+        assertEquals(0.75f, GEOFENCE_ENTER_OVERLAP, 0f)
 
         // Concentric overlap of ~80% enters at any radius; ~74.8% does not.
         // (r / a)^2 = 0.80 -> a = r / sqrt(0.80) ~= r * 1.11803.

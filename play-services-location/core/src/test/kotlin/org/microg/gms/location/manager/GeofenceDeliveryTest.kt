@@ -36,6 +36,10 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.microg.gms.common.IIntentMessenger
+import org.microg.gms.location.EXTRA_INTERPOLATED
+import org.microg.gms.location.interpolateCliffLocation
+import org.microg.gms.location.isInterpolated
+import org.microg.gms.location.withoutInternalExtras
 import org.microg.gms.utils.IntentCacheManager
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
@@ -275,6 +279,68 @@ class GeofenceDeliveryTest : LifecycleOwner {
         assertTrue(inside.getBoolean("inside"))
         assertFalse(inside.getBoolean("pendingConfirm"))
         assertEquals(2, inside.getInt("ambiguousCount"))
+    }
+
+    private fun networkFix(latitude: Double, uncertainty: Float, seconds: Long): Location {
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(seconds))
+        return Location("network").apply {
+            this.latitude = latitude
+            longitude = 10.0
+            accuracy = uncertainty
+            elapsedRealtimeNanos = SystemClock.elapsedRealtimeNanos()
+            time = System.currentTimeMillis()
+        }
+    }
+
+    private fun sendNetwork(location: Location) {
+        manager.updateNetworkLocation(location)
+        idleMainLooper()
+    }
+
+    /**
+     * Indoors at home (150m): one Wi-Fi fix 40m from the center with 220m accuracy, then a cell fix 45s later.
+     * Returns what the network provider sends in between: their blend, 22.5s after the Wi-Fi fix.
+     */
+    private fun wifiToCellBlend(cellLatitude: Double, cellUncertainty: Float): Location {
+        val request = GeofencingRequest.Builder().setInitialTrigger(1)
+            .addGeofence(Geofence.Builder().setRequestId("home").setCircularRegion(45.0, 10.0, 150f)
+                .setTransitionTypes(3).setExpirationDuration(Geofence.NEVER_EXPIRE).build()).build()
+        success { client.addGeofencesWithCallback(request, receiver, it) }
+        val wifi = networkFix(45.00036, 220f, seconds = 6)
+        sendNetwork(wifi)
+        assertTrue(events().isEmpty())
+        val cell = networkFix(cellLatitude, cellUncertainty, seconds = 45)
+        return requireNotNull(interpolateCliffLocation(wifi, cell, 30_000L, 60_000L)).also { assertTrue(it.isInterpolated) }
+    }
+
+    @Test fun aWifiToCellBlendFromTheProviderNeverConfirmsAnIndoorEntry() {
+        // Halfway to a cell fix 120m out: 80m from the center with 200m accuracy, like a second indoor fix.
+        val blend = wifiToCellBlend(45.00108, 180f)
+        assertEquals(45.00072, blend.latitude, 1e-9)
+        assertEquals(200f, blend.accuracy, 0f)
+        sendNetwork(blend)
+        assertTrue(events().isEmpty())
+        // The measured run is kept: the next real Wi-Fi fix confirms it.
+        sendNetwork(networkFix(45.00036, 220f, seconds = 10))
+        val event = events().single()
+        assertEquals(Geofence.GEOFENCE_TRANSITION_ENTER, event.geofenceTransition)
+        assertEquals(45.00036, requireNotNull(event.triggeringLocation).latitude, 1e-9)
+    }
+
+    @Test fun theSameBlendWithoutTheMarkWouldHaveEntered() {
+        val blend = wifiToCellBlend(45.00108, 180f).withoutInternalExtras()
+        assertFalse(blend.isInterpolated)
+        sendNetwork(blend)
+        assertEquals(listOf(Geofence.GEOFENCE_TRANSITION_ENTER), events().map { it.geofenceTransition })
+    }
+
+    @Test fun aConfidentBlendStillEntersButAppsNeverSeeTheMark() {
+        // Halfway to a precise cell-era fix at the center: 20m out with 115m accuracy, wholly inside the fence.
+        sendNetwork(wifiToCellBlend(45.0, 10f))
+        val location = requireNotNull(events().single().triggeringLocation)
+        assertEquals(45.00018, location.latitude, 1e-9)
+        assertFalse(location.isInterpolated)
+        assertTrue(location.extras?.containsKey(EXTRA_INTERPOLATED) != true)
     }
 
     @Test fun modernCallbacksRouteGroupedEventsWithoutRepeatingArrivalOnRefresh() {

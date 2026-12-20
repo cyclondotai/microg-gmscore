@@ -1,3 +1,4 @@
+// Modified by Cyclon in 2026: Network scan scheduling, and marking Wi-Fi to cell blends as interpolated.
 /*
  * SPDX-FileCopyrightText: 2023 microG Project Team
  * SPDX-License-Identifier: Apache-2.0
@@ -964,24 +965,9 @@ class NetworkLocationService : LifecycleService(), WifiDetailsCallback, CellDeta
     )
 
     private fun sendLocationUpdate(now: Boolean = false) {
-        fun cliffLocations(old: Location?, new: Location?): Location? {
-            // We move from wifi towards cell with accuracy
-            if (old == null) return new
-            if (new == null) return old
-            val diff = new.elapsedMillis - old.elapsedMillis
-            if (diff < LOCATION_TIME_CLIFF_START_MS) return old
-            if (diff > LOCATION_TIME_CLIFF_END_MS) return new
-            val pct = (diff - LOCATION_TIME_CLIFF_START_MS).toDouble() / (LOCATION_TIME_CLIFF_END_MS - LOCATION_TIME_CLIFF_START_MS).toDouble()
-            return Location(old).apply {
-                provider = "cliff"
-                latitude = old.latitude * (1.0 - pct) + new.latitude * pct
-                longitude = old.longitude * (1.0 - pct) + new.longitude * pct
-                accuracy = (old.accuracy * (1.0 - pct) + new.accuracy * pct).toFloat()
-                altitude = old.altitude * (1.0 - pct) + new.altitude * pct
-                time = (old.time.toDouble() * (1.0 - pct) + new.time.toDouble() * pct).toLong()
-                elapsedRealtimeNanos = (old.elapsedRealtimeNanos.toDouble() * (1.0 - pct) + new.elapsedRealtimeNanos.toDouble() * pct).toLong()
-            }
-        }
+        // We move from wifi towards cell with accuracy. A blend is marked interpolated, never a fix of its own.
+        fun cliffLocations(old: Location?, new: Location?): Location? =
+            interpolateCliffLocation(old, new, LOCATION_TIME_CLIFF_START_MS, LOCATION_TIME_CLIFF_END_MS)
         val location = synchronized(locationLock) {
             if (lastCellLocation == null && lastWifiLocation == null) return
             when {

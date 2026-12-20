@@ -94,7 +94,7 @@ class GeofenceTrajectoryTest {
             val ambiguous = fences.filter {
                 geofenceNeedsConfirmation(distance(it, fix), fix.accuracyM, it.radiusM, states.getValue(it.id))
             }.map { it.id }
-            if (budget.tryAcquire(now, ambiguous)) {
+            if (budget.tryAcquire(now, ambiguous) != null) {
                 val due = now + gpsTtffMs
                 val (gx, gy) = positionAt(due)
                 val response = if (due <= durationMs && gpsTtffMs <= GEOFENCE_CONFIRMATION_DURATION_MS)
@@ -420,6 +420,27 @@ class GeofenceTrajectoryTest {
         // Only the initial EXIT: no spike ever turns into an ENTER.
         assertEquals(listOf(2), result.transitionsFor("office"))
         assertEquals(false, result.finalStates.getValue("office").inside)
+    }
+
+    @Test
+    fun aBiasedAccessPointOutsideTheFenceDoesNotFlapAgainstGps() {
+        // Stationary 150m from the center of a 100m fence. Wi-Fi is biased toward the fence (40m from its center,
+        // 120m accuracy: ambiguous and well inside), while GPS, when probed, puts the phone where it really is.
+        val fence = SimFence("office", 0.0, 0.0, radiusM = 100f, transitions = 3, initial = 3, responsivenessMs = 60_000L)
+        val result = runTrajectory(
+            fences = listOf(fence),
+            durationMs = 7_200_000L,
+            positionAt = { 150.0 to 0.0 },
+            fixModel = { nowMs, priority, tx, ty ->
+                if (priority == Priority.PRIORITY_HIGH_ACCURACY) SimFix(tx, ty, accuracyM = 8f, elapsedMs = nowMs)
+                else SimFix(40.0, 0.0, accuracyM = 120f, elapsedMs = nowMs)
+            },
+        )
+        // The first GPS fix settles the side, and each probe after it renews the outside hold-off in time.
+        assertEquals(listOf(2), result.transitionsFor("office"))
+        assertEquals(false, result.finalStates.getValue("office").inside)
+        // One probe per 10 minutes for the ambiguous fence.
+        assertTrue("bursts=${result.highAccuracyBursts}", result.highAccuracyBursts in 12..13)
     }
 
     @Test

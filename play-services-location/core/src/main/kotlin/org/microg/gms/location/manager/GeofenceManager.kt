@@ -46,6 +46,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
+import org.microg.gms.location.isInterpolated
+import org.microg.gms.location.withoutInternalExtras
 import org.microg.gms.utils.IntentCacheManager
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
@@ -101,7 +103,12 @@ internal class GeofenceManager(
     @Volatile
     private var watchedPackages: Set<String> = emptySet()
 
-    private val probesInFlight = mutableMapOf<String, Job>()
+    private class ProbeJob(val highAccuracy: Boolean) {
+        lateinit var job: Job
+        /** Still waiting for its fix. Until it has one, a GPS probe may take its place. */
+        var acquiring = true
+    }
+    private val probesInFlight = mutableMapOf<String, ProbeJob>()
 
     private val deadlineAlarmListener = if (Build.VERSION.SDK_INT >= 24) {
         AlarmManager.OnAlarmListener {
@@ -148,7 +155,7 @@ internal class GeofenceManager(
     fun stop() {
         cancelDeadline()
         unregisterSystemWatchers()
-        probesInFlight.values.toList().forEach { it.cancel() }
+        probesInFlight.values.toList().forEach { it.job.cancel() }
         probesInFlight.clear()
         bindings.clear()
         bindingRequests.clear()
@@ -319,7 +326,8 @@ internal class GeofenceManager(
                         CommonStatusCodes.SUCCESS
                     } catch (_: Exception) {
                         // A failed registration must not leave newly admitted fences behind.
-                        val rolledBack = engine.rollbackAdd(owner.packageName, result.previousEntries, SystemClock.elapsedRealtime(), freshEnv)
+                        val rolledBack = engine.rollbackAdd(owner.packageName, result.previousEntries,
+                            SystemClock.elapsedRealtime(), freshEnv, result.previousDiagnostics)
                         if (previousIdentity != null && engine.hasOwner(owner.packageName)) {
                             ownerIdentities[owner.packageName] = previousIdentity
                         }
@@ -344,7 +352,9 @@ internal class GeofenceManager(
     internal suspend fun stats(owner: ClientIdentity, id: String): Bundle? {
         start()
         withTimeout(5_000) { ready.await() }
-        val fields = lock.withLock { engine.stats(GeofenceOwner(owner.packageName, owner.uid), id) } ?: return null
+        val fields = lock.withLock {
+            engine.stats(GeofenceOwner(owner.packageName, owner.uid), id, SystemClock.elapsedRealtime())
+        } ?: return null
         return Bundle().apply {
             for ((key, value) in fields) when (value) {
                 is Int -> putInt(key, value)
@@ -393,10 +403,6 @@ internal class GeofenceManager(
         return CommonStatusCodes.SUCCESS
     }
 
-    /** Delivers a location obtained from an external confirmation probe through the normal ordered path. */
-    internal suspend fun onProbeLocation(ownerPackage: String, location: Location) {
-        evaluateLocations(ownerPackage, listOf(location))
-    }
 
     fun handleCacheIntent(intent: Intent) {
         cache.processIntent(intent)
@@ -427,6 +433,7 @@ internal class GeofenceManager(
                             dwelled = row.getBoolean("dwelled"),
                             dwellArmed = row.getBoolean("armed"),
                             pendingInsideAtMs = row.getLong("pending"),
+                            lastConfidentOutsideAtMs = row.getLong("outsideAt"),
                         )
                         if (pending.creatorUid == uid && pending.creatorPackage == pkg) {
                             val record = GeofenceRecord(
@@ -457,8 +464,13 @@ internal class GeofenceManager(
         }
     }
 
-    private suspend fun evaluateLocations(ownerPackage: String, locationsBatch: List<Location>) {
-        if (locationsBatch.isEmpty()) return
+    /** Evaluates [locationsBatch] and delivers its transitions; returns its probes instead of dispatching them when not [dispatch]. */
+    private suspend fun evaluateLocations(
+        ownerPackage: String,
+        locationsBatch: List<Location>,
+        dispatch: Boolean = true,
+    ): List<GeofenceProbeRequest> {
+        if (locationsBatch.isEmpty()) return emptyList()
         val outcome = lock.withLock {
             val now = SystemClock.elapsedRealtime()
             val wallNow = System.currentTimeMillis()
@@ -470,8 +482,10 @@ internal class GeofenceManager(
                     accuracy = loc.accuracy,
                     hasAccuracy = loc.hasAccuracy(),
                     elapsedMs = elapsedMs,
-                    raw = loc,
+                    // The triggering location goes to the app: without microG's internal mark.
+                    raw = loc.withoutInternalExtras(),
                     timeMs = loc.time.takeIf { it > 0L } ?: (wallNow - (now - elapsedMs)),
+                    interpolated = loc.isInterpolated,
                 )
             }
             val result = engine.onLocationBatch(ownerPackage, fixes, now, currentEnvironment())
@@ -480,7 +494,9 @@ internal class GeofenceManager(
             result
         }
         deliverAll(outcome.deliveries)
+        if (!dispatch) return outcome.probeRequests
         dispatchProbes(outcome.probeRequests)
+        return emptyList()
     }
 
     private suspend fun handleAvailability(ownerPackage: String, available: Boolean) {
@@ -502,7 +518,7 @@ internal class GeofenceManager(
         val outcome = lock.withLock {
             // Removing a superseded sampling request also cancels its callback. Only react to the active one.
             if (bindings[ownerPackage] !== binder) return@withLock null
-            probesInFlight.remove(ownerPackage)?.cancel()
+            probesInFlight.remove(ownerPackage)?.job?.cancel()
             bindings.remove(ownerPackage)
             bindingRequests.remove(ownerPackage)
             val result = engine.onSamplerCancelled(ownerPackage, SystemClock.elapsedRealtime(), currentEnvironment())
@@ -557,6 +573,7 @@ internal class GeofenceManager(
                 putBoolean("dwelled", record.state.dwelled)
                 putBoolean("armed", record.state.dwellArmed)
                 putLong("pending", record.state.pendingInsideAtMs)
+                putLong("outsideAt", record.state.lastConfidentOutsideAtMs)
             }
         })
     }
@@ -570,7 +587,7 @@ internal class GeofenceManager(
 
         // Unbind owners that are removed, suspended, or waiting for recovery backoff.
         for (pkg in bindings.keys.filter { it !in desiredSamplers }.toList()) {
-            probesInFlight.remove(pkg)?.cancel()
+            probesInFlight.remove(pkg)?.job?.cancel()
             bindings.remove(pkg)?.let { locations.removeBinderRequest(it) }
             bindingRequests.remove(pkg)
         }
@@ -789,15 +806,24 @@ internal class GeofenceManager(
     private suspend fun dispatchProbes(probes: List<GeofenceProbeRequest>) {
         for (probe in probes) {
             val pkg = probe.ownerPackage
+            val highAccuracy = probe.reason == GeofenceProbeReason.AMBIGUOUS || probe.reason == GeofenceProbeReason.APPROACH
             lock.withLock {
-                val identity = ownerIdentities[pkg] ?: return@withLock
-                if (!started || pkg !in bindings || probesInFlight[pkg]?.isActive == true) return@withLock
-                val job = lifecycleScope.launch(start = CoroutineStart.LAZY) {
+                val identity = ownerIdentities[pkg]
+                val running = probesInFlight[pkg]?.takeIf { it.job.isActive }
+                // A GPS fix also serves a balanced probe still waiting for its fix; anything else waits for it.
+                val blocked = running != null && !(highAccuracy && !running.highAccuracy && running.acquiring)
+                if (identity == null || !started || pkg !in bindings || blocked) {
+                    // Not dispatched: it must not cost the fence its cooldown.
+                    engine.releaseProbe(probe)
+                    return@withLock
+                }
+                running?.job?.cancel()
+                val entry = ProbeJob(highAccuracy)
+                entry.job = lifecycleScope.launch(start = CoroutineStart.LAZY) {
                     val fix = try {
                         locations.confirmGeofenceLocation(
                             identity, GEOFENCE_CONFIRMATION_DURATION_MS,
-                            highAccuracy = probe.reason == GeofenceProbeReason.AMBIGUOUS ||
-                                probe.reason == GeofenceProbeReason.APPROACH,
+                            highAccuracy = highAccuracy,
                             targetElapsedMs = probe.targetElapsedMs,
                         )
                     } catch (e: CancellationException) {
@@ -805,10 +831,17 @@ internal class GeofenceManager(
                     } catch (_: Exception) {
                         null // The balanced subscription remains active after a failed confirmation.
                     }
-                    if (fix != null) onProbeLocation(pkg, fix)
+                    // Judge and deliver the fix, which nothing may preempt any more, then free this owner's probe
+                    // slot before following up: a balanced probe that comes back ambiguous can start a GPS one.
+                    val followUps = if (fix != null) {
+                        lock.withLock { entry.acquiring = false }
+                        evaluateLocations(pkg, listOf(fix), dispatch = false)
+                    } else emptyList()
+                    lock.withLock { if (probesInFlight[pkg] === entry) probesInFlight.remove(pkg) }
+                    dispatchProbes(followUps)
                 }
-                probesInFlight[pkg] = job
-                job.start()
+                probesInFlight[pkg] = entry
+                entry.job.start()
             }
         }
     }

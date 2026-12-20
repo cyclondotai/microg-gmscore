@@ -70,9 +70,7 @@ class GeofenceStateTest {
 
     @Test
     fun aLargerFenceIsNeverHarderToEnterThanASmallerOne() {
-        for (radius in listOf(25f, 50f, 100f, 100.1f, 101f, 125f, 150f, 200f, 500f)) {
-            assertEquals(0.75f, geofenceEnterOverlapThreshold(radius), 0f)
-        }
+        assertEquals(0.75f, GEOFENCE_ENTER_OVERLAP, 0f)
         // Whatever confidently enters a 100m fence also enters a 101..150m fence with the same center.
         for (d in 0..200 step 5) for (a in 5..300 step 5) {
             if (geofenceClassify(d.toFloat(), a.toFloat(), 100f) != GeofenceClassification.INSIDE) continue
@@ -129,11 +127,13 @@ class GeofenceStateTest {
         // Known outside: the second fix reports ENTER under the fence's own mask, whatever the initial mask.
         val outside = step(GeofenceState(), 400f, 1_000, initial = 0, accuracy = 20f, radius = 150f)
         assertEquals(false, outside.state.inside)
-        val armed = indoor(outside.state, 20_000, initial = 0)
-        assertEquals(20_000L, armed.state.pendingInsideAtMs)
+        assertEquals(1_000L, outside.state.lastConfidentOutsideAtMs)
+        val later = 1_000 + GEOFENCE_INDOOR_OUTSIDE_HOLDOFF_MS
+        val armed = indoor(outside.state, later, initial = 0)
+        assertEquals(later, armed.state.pendingInsideAtMs)
         assertEquals(false, armed.state.inside)
-        assertEquals(listOf(1), indoor(armed.state, 40_000, initial = 0).transitions)
-        assertTrue(indoor(armed.state, 40_000, initial = 0, transitions = 6).transitions.isEmpty())
+        assertEquals(listOf(1), indoor(armed.state, later + 20_000, initial = 0).transitions)
+        assertTrue(indoor(armed.state, later + 20_000, initial = 0, transitions = 6).transitions.isEmpty())
         // Unknown side: the initial mask decides, and dwell is still earned by the stay.
         for (initial in listOf(0, 2, 4)) {
             val first = indoor(GeofenceState(), 1_000, initial = initial)
@@ -150,36 +150,120 @@ class GeofenceStateTest {
     @Test
     fun aSingleMultipathSpikeNeverEnters() {
         val outside = step(GeofenceState(), 400f, 1_000, accuracy = 30f, radius = 150f)
-        val spike = indoor(outside.state, 10_000)
-        assertEquals(10_000L, spike.state.pendingInsideAtMs)
+        val t = 1_000 + GEOFENCE_INDOOR_OUTSIDE_HOLDOFF_MS
+        val spike = indoor(outside.state, t)
+        assertEquals(t, spike.state.pendingInsideAtMs)
         // The next fix is back outside: a disjoint fix clears it...
-        val back = step(spike.state, 400f, 30_000, accuracy = 30f, radius = 150f)
-        assertEquals(GeofenceState(inside = false), back.state)
-        // ...and so does an ambiguous one whose center is outside the fence.
-        val edge = indoor(spike.state, 30_000, distance = 160f)
-        assertEquals(0L, edge.state.pendingInsideAtMs)
-        assertTrue(edge.transitions.isEmpty())
-        // The next center-inside fix starts over instead of confirming.
-        val again = indoor(edge.state, 45_000)
+        val back = step(spike.state, 400f, t + 20_000, accuracy = 30f, radius = 150f)
+        assertEquals(GeofenceState(inside = false, lastConfidentOutsideAtMs = t + 20_000), back.state)
+        // ...and so does an ambiguous one whose center is outside the fence, or near its edge.
+        for (distance in listOf(160f, 100f)) {
+            val edge = indoor(spike.state, t + 20_000, distance = distance)
+            assertEquals(0L, edge.state.pendingInsideAtMs)
+            assertTrue(edge.transitions.isEmpty())
+        }
+        val edge = indoor(spike.state, t + 20_000, distance = 160f)
+        // The next indoor fix starts over instead of confirming.
+        val again = indoor(edge.state, t + 35_000)
         assertTrue(again.transitions.isEmpty())
-        assertEquals(45_000L, again.state.pendingInsideAtMs)
-        assertEquals(listOf(1), indoor(again.state, 60_000).transitions)
+        assertEquals(t + 35_000, again.state.pendingInsideAtMs)
+        assertEquals(listOf(1), indoor(again.state, t + 50_000).transitions)
+    }
+
+    @Test
+    fun boundaryJitterNeverEntersThroughIndoorConfirmation() {
+        // 100m fence, GPS at 5m alternating 99m and 101m from the center: ambiguous every time, and never indoor evidence.
+        assertEquals(GeofenceClassification.AMBIGUOUS, geofenceClassify(99f, 5f, 100f))
+        assertFalse(geofenceIndoorCandidate(99f, 5f, 100f))
+        var state = GeofenceState()
+        for (i in 0 until 60) {
+            val result = step(state, if (i % 2 == 0) 99f else 101f, 1_000L + i * 20_000L, accuracy = 5f)
+            assertTrue("fix $i", result.transitions.isEmpty())
+            assertEquals(0L, result.state.pendingInsideAtMs)
+            state = result.state
+        }
+        assertNull(state.inside)
+        // The same with a coarse fix whose center sits near the edge: a boundary reading, not indoor evidence.
+        state = GeofenceState()
+        for (i in 0 until 60) {
+            val result = step(state, if (i % 2 == 0) 90f else 80f, 1_000L + i * 20_000L, accuracy = 60f)
+            assertTrue("fix $i", result.transitions.isEmpty())
+            state = result.state
+        }
+        assertNull(state.inside)
+    }
+
+    @Test
+    fun aBiasedCoarseFixDoesNotFlapAgainstGpsWhileStationaryOutside() {
+        // Outside a 100m fence at 150m. GPS every 10 minutes says so; Wi-Fi in between is biased toward the center.
+        var state = GeofenceState()
+        val events = mutableListOf<Int>()
+        for (t in 1_000L until 3_601_000L step 20_000L) {
+            val result = if ((t - 1_000L) % 600_000L == 0L) step(state, 150f, t, accuracy = 10f)
+            else step(state, 40f, t, accuracy = 120f)
+            events += result.transitions
+            state = result.state
+        }
+        assertEquals(emptyList<Int>(), events)
+        assertEquals(false, state.inside)
+        // A bias that puts the center beyond 65% of the radius never counts as indoor evidence.
+        assertFalse(geofenceIndoorCandidate(80f, 120f, 100f))
+        // The hold-off ends 15 minutes after the last confident outside fix; then indoor evidence counts again.
+        val outside = step(GeofenceState(), 150f, 1_000L, accuracy = 10f).state
+        val end = 1_000L + GEOFENCE_INDOOR_OUTSIDE_HOLDOFF_MS
+        val first = step(outside, 40f, end - 1, accuracy = 120f)
+        assertEquals(0L, first.state.pendingInsideAtMs)
+        val armed = step(first.state, 40f, end, accuracy = 120f)
+        assertEquals(end, armed.state.pendingInsideAtMs)
+        assertEquals(listOf(1), step(armed.state, 40f, end + 20_000, accuracy = 120f).transitions)
+    }
+
+    @Test
+    fun anInterpolatedFixNeitherStartsNorCompletesAConfirmation() {
+        fun blend(state: GeofenceState, now: Long) = geofenceStep(state, 40f, 200f, 150f, now, 7, 5, 30_000, measured = false)
+        val unarmed = blend(GeofenceState(), 1_000)
+        assertEquals(GeofenceState(), unarmed.state)
+        assertTrue(unarmed.transitions.isEmpty())
+        val armed = indoor(GeofenceState(), 1_000)
+        val blended = blend(armed.state, 20_000)
+        assertTrue(blended.transitions.isEmpty())
+        // The measured run is kept: the next measured fix still confirms it.
+        assertEquals(armed.state, blended.state)
+        assertEquals(listOf(1), indoor(blended.state, 30_000).transitions)
+        // Interpolated or not, a confident fix still decides.
+        assertEquals(listOf(1), geofenceStep(GeofenceState(), 5f, 5f, 150f, 1_000, 7, 5, 30_000, measured = false).transitions)
+    }
+
+    @Test
+    fun anExpiredConfirmationIsNoLongerPending() {
+        val armed = indoor(GeofenceState(), 1_000).state
+        assertTrue(geofenceIndoorPending(armed, 1_000))
+        assertTrue(geofenceIndoorPending(armed, 1_000 + GEOFENCE_INDOOR_CONFIRM_MAX_MS))
+        assertFalse(geofenceIndoorPending(armed, 1_000 + GEOFENCE_INDOOR_CONFIRM_MAX_MS + 1))
+        assertFalse(geofenceIndoorPending(armed, 999))
+        assertFalse(geofenceIndoorPending(GeofenceState(), 1_000))
+        assertFalse(geofenceIndoorPending(armed.copy(inside = true), 1_000))
     }
 
     @Test
     fun tooCoarseOrStaleEvidenceDoesNotConfirm() {
-        // Accuracy limit: max(2 * radius, 250m).
-        assertTrue(geofenceCenterInside(40f, 300f, 150f))
-        assertFalse(geofenceCenterInside(40f, 301f, 150f))
-        assertTrue(geofenceCenterInside(10f, 250f, 50f))
-        assertFalse(geofenceCenterInside(10f, 251f, 50f))
-        assertFalse(geofenceCenterInside(150.1f, 200f, 150f))
-        assertTrue(geofenceCenterInside(150f, 200f, 150f))
+        // Indoor evidence: accuracy above half the radius and at most twice it, center within 65% of the radius.
+        assertTrue(geofenceIndoorCandidate(40f, 300f, 150f))
+        assertFalse(geofenceIndoorCandidate(40f, 301f, 150f))
+        assertTrue(geofenceIndoorCandidate(40f, 75.1f, 150f))
+        assertFalse(geofenceIndoorCandidate(40f, 75f, 150f))
+        // No accuracy floor: a 50m fence takes at most 100m.
+        assertTrue(geofenceIndoorCandidate(10f, 100f, 50f))
+        assertFalse(geofenceIndoorCandidate(10f, 101f, 50f))
+        assertTrue(geofenceIndoorCandidate(97f, 200f, 150f))
+        assertFalse(geofenceIndoorCandidate(98f, 200f, 150f))
+        assertFalse(geofenceIndoorCandidate(150f, 200f, 150f))
         for (bad in listOf(Float.NaN, -1f, Float.POSITIVE_INFINITY)) {
-            assertFalse(geofenceCenterInside(bad, 200f, 150f))
-            assertFalse(geofenceCenterInside(40f, bad, 150f))
-            assertFalse(geofenceCenterInside(40f, 200f, bad))
+            assertFalse(geofenceIndoorCandidate(bad, 200f, 150f))
+            assertFalse(geofenceIndoorCandidate(40f, bad, 150f))
+            assertFalse(geofenceIndoorCandidate(40f, 200f, bad))
         }
+        assertFalse(geofenceIndoorCandidate(0f, 1f, 0f))
         // A too coarse fix (cell, 400m) neither arms nor keeps a pending confirmation.
         assertEquals(0L, indoor(GeofenceState(), 1_000, accuracy = 400f).state.pendingInsideAtMs)
         val armed = indoor(GeofenceState(), 1_000)
@@ -337,28 +421,60 @@ class GeofenceStateTest {
     @Test
     fun probeBudgetIsPerFenceWithAnOwnerWideCap() {
         val budget = GeofenceProbeBudget()
-        assertTrue(budget.tryAcquire(0L, listOf("home")))
+        assertNotNull(budget.tryAcquire(0L, listOf("home")))
         // The same fence waits out its own 10 minute cooldown.
-        assertFalse(budget.tryAcquire(120_000L, listOf("home")))
+        assertNull(budget.tryAcquire(120_000L, listOf("home")))
         // Another fence is not starved by it, but probes stay at least a minute apart.
-        assertFalse(budget.tryAcquire(59_999L, listOf("work")))
-        assertTrue(budget.tryAcquire(60_000L, listOf("home", "work")))
-        // Only "work" was charged by that probe: "home" was still cooling down.
+        assertNull(budget.tryAcquire(59_999L, listOf("work")))
+        val both = budget.tryAcquire(60_000L, listOf("home", "work"))
+        // Every fence the probe is for is charged: the one fix it returns is judged against each of them.
+        assertEquals(GeofenceProbeCharge(60_000L, mapOf("home" to 0L, "work" to null)), both)
         assertFalse(budget.fenceReady(600_000L, "work"))
-        assertTrue(budget.fenceReady(600_000L, "home"))
-        assertTrue(budget.tryAcquire(120_000L, listOf("gym")))
+        assertFalse(budget.fenceReady(600_000L, "home"))
+        assertTrue(budget.fenceReady(660_000L, "home"))
+        assertNotNull(budget.tryAcquire(120_000L, listOf("gym")))
         // Three per 10 minutes, whatever the fences.
-        assertFalse(budget.tryAcquire(300_000L, listOf("store")))
+        assertNull(budget.tryAcquire(300_000L, listOf("store")))
         assertTrue(budget.fenceReady(300_000L, "store"))
-        assertTrue(budget.tryAcquire(600_000L, listOf("store")))
-        assertFalse(budget.tryAcquire(600_000L, listOf("cafe")))
-        assertTrue(budget.tryAcquire(660_000L, listOf("cafe")))
-        // Nothing to probe spends nothing.
-        assertFalse(budget.tryAcquire(2_000_000L, emptyList()))
-        assertTrue(budget.ownerReady(2_000_000L))
-        // Forgetting removed fences resets their cooldown.
+        assertNotNull(budget.tryAcquire(600_000L, listOf("store")))
+        assertNull(budget.tryAcquire(600_000L, listOf("cafe")))
+        assertNotNull(budget.tryAcquire(660_000L, listOf("cafe")))
+        // Forgetting removed fences resets their cooldown, but not the owner-wide history.
         budget.retain(setOf("home"))
         assertTrue(budget.fenceReady(661_000L, "cafe"))
+        assertFalse(budget.ownerReady(700_000L))
+        budget.retain(emptySet())
+        assertFalse(budget.ownerReady(700_000L))
+        assertFalse(budget.isIdle(700_000L))
+        // Nothing to probe spends nothing.
+        assertNull(budget.tryAcquire(1_000_000L, emptyList()))
+        // Once the last probe is out of the window nothing limits a probe any more.
+        assertFalse(budget.isIdle(1_259_999L))
+        assertTrue(budget.isIdle(1_260_000L))
+        assertTrue(budget.ownerReady(1_260_000L))
+    }
+
+    @Test
+    fun aReleasedProbeSpendsNoBudget() {
+        val budget = GeofenceProbeBudget()
+        val charge = budget.tryAcquire(0L, listOf("home", "work"))!!
+        budget.release(charge)
+        // Neither the fences' cooldowns nor the owner's spacing or cap were spent.
+        assertTrue(budget.fenceReady(1_000L, "home"))
+        assertTrue(budget.fenceReady(1_000L, "work"))
+        assertTrue(budget.ownerReady(1_000L))
+        assertTrue(budget.isIdle(1_000L))
+        // A fence's earlier charge comes back when a later one is released.
+        budget.tryAcquire(1_000L, listOf("home"))!!
+        val later = budget.tryAcquire(61_000L, listOf("home", "work"))!!
+        budget.release(later)
+        assertFalse(budget.fenceReady(600_000L, "home"))
+        assertTrue(budget.fenceReady(601_000L, "home"))
+        assertTrue(budget.fenceReady(61_000L, "work"))
+        assertFalse(budget.ownerReady(60_999L))
+        assertTrue(budget.ownerReady(61_000L))
+        for (t in listOf(61_000L, 121_000L)) assertNotNull(budget.tryAcquire(t, listOf("t$t")))
+        assertNull(budget.tryAcquire(181_000L, listOf("other")))
     }
 
     @Test
