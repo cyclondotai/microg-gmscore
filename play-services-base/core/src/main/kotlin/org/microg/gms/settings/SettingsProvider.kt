@@ -30,6 +30,7 @@ import org.microg.gms.settings.SettingsContract.SafetyNet
 import org.microg.gms.settings.SettingsContract.Vending
 import org.microg.gms.settings.SettingsContract.WorkProfile
 import org.microg.gms.settings.SettingsContract.getAuthority
+import org.microg.gms.vending.PlayIntegrityData
 import java.io.File
 
 
@@ -92,6 +93,8 @@ class SettingsProvider : ContentProvider() {
     }
     /** Cyclon: held across each read and commit of [checkInPrefs], so no reader sees a commit that then fails. */
     private val checkInFile = Any()
+    /** Serializes reads and atomic visit/toggle merges on [Vending.PLAY_INTEGRITY_APP_LIST]. */
+    private val playIntegrityLock = Any()
     private val unifiedNlpPreferences by lazy {
         context!!.getSharedPreferences("unified_nlp", MODE_PRIVATE)
     }
@@ -442,29 +445,62 @@ class SettingsProvider : ContentProvider() {
             Vending.SPLIT_INSTALL -> getSettingsBoolean(key, true)
             Vending.APPS_INSTALL -> getSettingsBoolean(key, false)
             Vending.APPS_INSTALLER_LIST -> getSettingsString(key, "")
-            Vending.PLAY_INTEGRITY_APP_LIST -> getSettingsString(key, "")
+            Vending.PLAY_INTEGRITY_APP_LIST -> synchronized(playIntegrityLock) { getSettingsString(key, "") }
             else -> throw IllegalArgumentException("Unknown key: $key")
         }
     }
 
     private fun updateVending(values: ContentValues) {
         if (values.size() == 0) return
-        val editor = preferences.edit()
-        values.valueSet().forEach { (key, value) ->
-            when (key) {
-                Vending.LICENSING -> editor.putBoolean(key, value as Boolean)
-                Vending.LICENSING_PURCHASE_FREE_APPS -> editor.putBoolean(key, value as Boolean)
-                Vending.BILLING -> editor.putBoolean(key, value as Boolean)
-                Vending.SPLIT_INSTALL -> editor.putBoolean(key, value as Boolean)
-                Vending.ASSET_DELIVERY -> editor.putBoolean(key, value as Boolean)
-                Vending.ASSET_DEVICE_SYNC -> editor.putBoolean(key, value as Boolean)
-                Vending.APPS_INSTALL -> editor.putBoolean(key, value as Boolean)
-                Vending.APPS_INSTALLER_LIST -> editor.putString(key, value as String)
-                Vending.PLAY_INTEGRITY_APP_LIST -> editor.putString(key, value as String)
-                else -> throw IllegalArgumentException("Unknown key: $key")
+        synchronized(playIntegrityLock) {
+            val editor = preferences.edit()
+            var playIntegrityRaw: String? = null
+            fun currentPlayIntegrityList(): String =
+                playIntegrityRaw ?: getSettingsString(Vending.PLAY_INTEGRITY_APP_LIST, "").orEmpty()
+
+            values.valueSet().forEach { (key, value) ->
+                when (key) {
+                    Vending.LICENSING -> editor.putBoolean(key, value as Boolean)
+                    Vending.LICENSING_PURCHASE_FREE_APPS -> editor.putBoolean(key, value as Boolean)
+                    Vending.BILLING -> editor.putBoolean(key, value as Boolean)
+                    Vending.SPLIT_INSTALL -> editor.putBoolean(key, value as Boolean)
+                    Vending.ASSET_DELIVERY -> editor.putBoolean(key, value as Boolean)
+                    Vending.ASSET_DEVICE_SYNC -> editor.putBoolean(key, value as Boolean)
+                    Vending.APPS_INSTALL -> editor.putBoolean(key, value as Boolean)
+                    Vending.APPS_INSTALLER_LIST -> editor.putString(key, value as String)
+                    Vending.PLAY_INTEGRITY_APP_LIST -> {
+                        val next = value as String
+                        playIntegrityRaw = next
+                        editor.putString(key, next)
+                    }
+                    Vending.PLAY_INTEGRITY_APP_VISIT -> {
+                        val entry = (value as? String)?.let(PlayIntegrityData::parse)
+                            ?.takeIf { it.packageName.isNotEmpty() && it.pkgSignSha256.isNotEmpty() }
+                            ?: throw IllegalArgumentException("Invalid $key entry")
+                        val next = PlayIntegrityData.updateDataSetString(
+                            PlayIntegrityData.loadDataSet(currentPlayIntegrityList()),
+                            entry,
+                            preserveExistingAllowed = true,
+                        )
+                        playIntegrityRaw = next
+                        editor.putString(Vending.PLAY_INTEGRITY_APP_LIST, next)
+                    }
+                    Vending.PLAY_INTEGRITY_APP_ALLOWED -> {
+                        val entry = (value as? String)?.let(PlayIntegrityData::parse)
+                            ?.takeIf { it.packageName.isNotEmpty() && it.pkgSignSha256.isNotEmpty() }
+                            ?: throw IllegalArgumentException("Invalid $key entry")
+                        val next = PlayIntegrityData.updateAllowedString(
+                            PlayIntegrityData.loadDataSet(currentPlayIntegrityList()),
+                            entry,
+                        )
+                        playIntegrityRaw = next
+                        editor.putString(Vending.PLAY_INTEGRITY_APP_LIST, next)
+                    }
+                    else -> throw IllegalArgumentException("Unknown key: $key")
+                }
             }
+            editor.apply()
         }
-        editor.apply()
     }
 
     private fun queryWorkProfile(p: Array<out String>): Cursor = MatrixCursor(p).addRow(p) { key ->

@@ -292,6 +292,10 @@ object SettingsContract {
         const val APPS_INSTALL = "vending_apps_install"
         const val APPS_INSTALLER_LIST = "vending_apps_installer_list"
         const val PLAY_INTEGRITY_APP_LIST = "vending_play_integrity_apps"
+        /** Write-only single-entry visit update merged atomically in [SettingsProvider] without altering stored `allowed`. */
+        const val PLAY_INTEGRITY_APP_VISIT = "vending_play_integrity_app_visit"
+        /** Write-only single-entry permission toggle merged atomically in [SettingsProvider] without altering visit metadata. */
+        const val PLAY_INTEGRITY_APP_ALLOWED = "vending_play_integrity_app_allowed"
 
         val PROJECTION = arrayOf(
             LICENSING,
