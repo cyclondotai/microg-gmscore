@@ -10,11 +10,32 @@ import android.accounts.AccountManager
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import com.google.android.finsky.getAuthTokenForAccount
 import org.microg.vending.billing.core.AuthData
 import java.util.concurrent.TimeUnit
 
 object AuthManager {
     private const val TOKEN_TYPE = "oauth2:https://www.googleapis.com/auth/googleplay https://www.googleapis.com/auth/accounts.reauth"
+
+    suspend fun getAuthDataSuspend(
+        context: Context,
+        account: Account?,
+        timeoutMs: Long = 15_000L,
+    ): AuthData? {
+        if (account == null) return null
+        val deviceCheckInConsistencyToken = CheckinServiceClient.getConsistencyTokenSuspend(context, timeoutMs = 10_000L)
+        val gsfId = runCatching {
+            GServices.getString(context.contentResolver, "android_id", "0")?.toBigInteger()?.toString(16)
+        }.getOrNull().orEmpty()
+        val authToken = getAuthTokenForAccount(
+            accountManager = AccountManager.get(context),
+            account = account,
+            authTokenType = TOKEN_TYPE,
+            timeoutMs = timeoutMs,
+        ) ?: return null
+        return AuthData(account.name, authToken, gsfId, deviceCheckInConsistencyToken)
+    }
+
     fun getAuthData(context: Context, account: Account? = AccountManager.get(context).getAccountsByType(DEFAULT_ACCOUNT_TYPE).firstOrNull()): AuthData? {
 
         if (account == null) return null

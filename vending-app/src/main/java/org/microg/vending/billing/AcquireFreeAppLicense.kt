@@ -4,6 +4,7 @@ import android.accounts.Account
 import android.content.Context
 import android.util.Log
 import io.ktor.client.plugins.ClientRequestException
+import io.ktor.client.statement.readBytes
 import kotlinx.coroutines.CancellationException
 import org.microg.gms.checkin.DeviceConfig
 import org.microg.gms.checkin.DeviceFeature
@@ -54,8 +55,20 @@ internal fun extractFreeAppPurchaseParameters(
     )
 }
 
-private fun safeErrorSummary(error: Exception): String = when (error) {
-    is ClientRequestException -> "HTTP ${error.response.status.value}"
+private suspend fun safeErrorSummary(error: Exception): String = when (error) {
+    is ClientRequestException -> {
+        val status = error.response.status.value
+        val detail = try {
+            val body = error.response.readBytes()
+            val message = GoogleApiResponse.ADAPTER.decode(body).commands?.displayErrorMessage
+            message?.replace(Regex("\\s+"), " ")?.trim()?.take(160)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }?.takeIf { it.isNotBlank() }
+        if (detail != null) "HTTP $status: $detail" else "HTTP $status"
+    }
     else -> error.javaClass.simpleName
 }
 
@@ -96,7 +109,8 @@ internal suspend fun acquireFreeAppLicenseWithTransport(
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        Log.w(TAG, "acquireFreeAppLicense: purchase failed (${safeErrorSummary(e)})")
+        val errorSummary = safeErrorSummary(e)
+        Log.w(TAG, "acquireFreeAppLicense: purchase failed ($errorSummary)")
         if (isDeviceConfigRetryable(e)) {
             val deviceConfigResultToken = try {
                 uploadConfig(headers)
@@ -129,7 +143,7 @@ internal suspend fun acquireFreeAppLicenseWithTransport(
                 return false
             }
         } else {
-            Log.e(TAG, "Unable to auto-purchase $packageName: purchase request failed (${safeErrorSummary(e)})")
+            Log.e(TAG, "Unable to auto-purchase $packageName: purchase request failed ($errorSummary)")
             return false
         }
     }
@@ -146,7 +160,7 @@ internal suspend fun acquireFreeAppLicenseWithTransport(
 
 suspend fun HttpClient.acquireFreeAppLicense(context: Context, account: Account, packageName: String): Boolean {
     val authData = try {
-        AuthManager.getAuthData(context, account)
+        AuthManager.getAuthDataSuspend(context, account)
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
@@ -196,9 +210,13 @@ suspend fun HttpClient.acquireFreeAppLicenseWithAuthData(
                 ?.toString(16)
                 .orEmpty()
         }.getOrDefault("")
-        val fallbackConsistencyToken = runCatching {
-            CheckinServiceClient.getConsistencyToken(context)
-        }.getOrDefault("")
+        val fallbackConsistencyToken = try {
+            CheckinServiceClient.getConsistencyTokenSuspend(context)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            ""
+        }
         fillMissingDeviceIdentity(authData, fallbackGsfId, fallbackConsistencyToken)
     } else {
         authData
