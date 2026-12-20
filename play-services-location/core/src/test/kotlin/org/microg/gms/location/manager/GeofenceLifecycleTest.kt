@@ -1094,7 +1094,7 @@ class GeofenceLifecycleTest {
         sendFix(latitude = BOUNDARY_90M_LAT, longitude = HOME_LON, accuracy = 30f)
 
     @Test
-    fun indoorEntryNeedsTwoCenterInsideFixesAndSurvivesARestore() {
+    fun indoorEntryNeedsTwoFreshFixesAfterARestore() {
         val h = Harness()
         h.addFence(spec = fenceSpec("home", radius = 150f, transitionTypes = ENTER or EXIT), initialTrigger = ENTER or EXIT)
         // Wi-Fi 200m at 40m from the center of a 150m fence: too coarse to enter on its own.
@@ -1106,18 +1106,20 @@ class GeofenceLifecycleTest {
         assertEquals(10_000L, pending.state.pendingInsideAtMs)
         assertNull(pending.state.inside)
 
-        // ...but when a record is written with it, a restart carries the pending confirmation over.
+        // The manager excludes pending evidence even if another fence caused a cache write.
         val restarted = Harness().apply { nowMs = 20_000L }
-        assertTrue(restarted.engine.restoreEntry(pending, restarted.nowMs, restarted.env))
+        assertTrue(restarted.engine.restoreEntry(pending.copy(state = pending.state.durable()), restarted.nowMs, restarted.env))
         restarted.apply(restarted.engine.reconcile(restarted.nowMs, restarted.env))
         restarted.nowMs = 26_000L
+        assertTrue(restarted.indoorFix().deliveries.isEmpty())
+        restarted.nowMs = 41_000L
         val confirmed = restarted.indoorFix()
         val delivery = confirmed.deliveries.single()
         assertEquals(ENTER, delivery.transitionType)
         assertEquals(listOf("home"), delivery.fences)
         // The confirming fix is the triggering location.
-        assertEquals(TestLocation("fix-26000", INDOOR_40M_LAT, HOME_LON, 200f, 26_000L), delivery.triggeringLocation)
-        assertEquals(GeofenceState(inside = true, enteredAt = 26_000L, enteredViaIndoor = true),
+        assertEquals(TestLocation("fix-41000", INDOOR_40M_LAT, HOME_LON, 200f, 41_000L), delivery.triggeringLocation)
+        assertEquals(GeofenceState(inside = true, enteredAt = 41_000L, enteredViaIndoor = true),
             restarted.engine.getRecord(OWNER_A.packageName, "home")!!.state)
         assertEquals(listOf(true), confirmed.saved.map { it.state.inside })
 
@@ -1243,13 +1245,13 @@ class GeofenceLifecycleTest {
         assertEquals(20_000L, record().state.pendingInsideAtMs)
         h.nowMs = 25_000L
         assertTrue(h.sendFix(latitude = FAR_LAT, longitude = HOME_LON, accuracy = 10f).saved.isEmpty())
-        assertEquals(25_000L + GEOFENCE_INDOOR_OUTSIDE_HOLDOFF_MS, record().state.indoorSuppressedUntilMs)
+        assertEquals(25_000L + GEOFENCE_INDOOR_RECHECK_MS, record().state.indoorSuppressedUntilMs)
         // Indoor fixes noted while suppressed are not written either.
         h.nowMs = 45_000L
         assertTrue(h.indoorFix().saved.isEmpty())
-        assertTrue(record().state.indoorCandidateSeen)
+        assertEquals(45_000L, record().state.lastIndoorCandidateAtMs)
         // The entry indoor evidence confirms once the hold-off is over is written, with how it was entered.
-        h.nowMs = 25_000L + GEOFENCE_INDOOR_OUTSIDE_HOLDOFF_MS
+        h.nowMs = 25_000L + GEOFENCE_INDOOR_RECHECK_MS
         assertTrue(h.indoorFix().saved.isEmpty())
         h.nowMs += 20_000L
         val entered = h.indoorFix()
@@ -1305,6 +1307,40 @@ class GeofenceLifecycleTest {
         val (indoors, indoorsInterval) = indoorHours(enterIndoors = true)
         assertEquals(listOf(40_000L, 640_000L, 2_440_000L, 4_240_000L, 6_040_000L), indoors)
         assertEquals(60_000L, indoorsInterval)
+    }
+
+    @Test
+    fun aRecheckIsChargedOnceAndDoesNotBypassTheOwnerCap() {
+        val budget = GeofenceProbeBudget()
+        val state = GeofenceState(inside = false, indoorSuppressedUntilMs = 130_000L)
+        assertNotNull(budget.tryAcquire(1_000L, listOf("shop")))
+        assertNotNull(budget.tryAcquire(61_000L, listOf("other")))
+        assertFalse(budget.canRecheck("shop", state, 129_999L))
+        assertTrue(budget.canRecheck("shop", state, 130_000L))
+        val charge = requireNotNull(budget.tryAcquire(130_000L, listOf("shop")) { 0L })
+        assertFalse(budget.canRecheck("shop", state, 131_000L))
+        assertFalse(budget.ownerReady(200_000L))
+        budget.release(charge)
+        assertTrue(budget.canRecheck("shop", state, 131_000L))
+        assertTrue(budget.ownerReady(200_000L))
+    }
+
+    @Test
+    fun aDriftingBlendDoesNotSpendTheRecheckOrPolluteDiagnostics() {
+        val h = Harness()
+        h.addFence(spec = fenceSpec("home", radius = 150f))
+        h.indoorFix()
+        h.nowMs += 3_000L
+        h.sendFix(latitude = FAR_LAT, longitude = HOME_LON, accuracy = 10f)
+        h.nowMs += GEOFENCE_INDOOR_RECHECK_MS
+        assertTrue(h.indoorFix().probeRequests.isNotEmpty())
+        h.nowMs += 3_000L
+        h.sendFix(latitude = FAR_LAT, longitude = HOME_LON, accuracy = 10f)
+        h.nowMs += GEOFENCE_CONFIRMATION_COOLDOWN_MS
+        val before = h.engine.diagnostics(OWNER_A.packageName, "home", h.nowMs)
+        assertTrue(h.indoorFix(latitude = 37.00135, accuracy = 350f, interpolated = true).probeRequests.isEmpty())
+        assertEquals(before, h.engine.diagnostics(OWNER_A.packageName, "home", h.nowMs))
+        assertTrue(h.indoorFix().probeRequests.isEmpty())
     }
 
     @Test
@@ -1389,13 +1425,13 @@ class GeofenceLifecycleTest {
     }
 
     @Test
-    fun indoorDwellRetriesStopOnceTheScheduleIsSpent() {
+    fun indoorDwellRetriesStartAtTrialEndAndStopOnceTheScheduleIsSpent() {
         val h = Harness()
         h.addFence(spec = fenceSpec("home", radius = 150f, loiteringDelay = 30_000))
         h.indoorFix()
         h.nowMs = 25_000L
         assertEquals(listOf(ENTER), h.indoorFix().deliveries.map { it.transitionType })
-        assertEquals(55_000L, h.scheduledDeadlineMs)
+        assertEquals(925_000L, h.scheduledDeadlineMs)
         val dwellProbes = mutableListOf<Long>()
         var wakes = 0
         while (h.scheduledDeadlineMs != null && wakes++ < 20) {
@@ -1404,12 +1440,12 @@ class GeofenceLifecycleTest {
             if (wake.probeRequests.any { it.reason == GeofenceProbeReason.DWELL_CONFIRMATION }) dwellProbes += h.nowMs
             // Indoors every fix stays ambiguous: none of them confirms the dwell or restarts the schedule.
             h.nowMs += 1_000L
-            assertTrue(h.indoorFix().deliveries.isEmpty())
+            assertTrue(h.indoorFix(latitude = 37.00135, accuracy = 30f).deliveries.isEmpty())
         }
-        assertEquals(listOf(55_000L, 70_000L, 100_000L, 160_000L, 280_000L), dwellProbes)
+        assertEquals(listOf(925_000L, 940_000L, 970_000L, 1_030_000L, 1_150_000L), dwellProbes)
         assertNull(h.scheduledDeadlineMs)
         // A clearer fix later still confirms the stay.
-        h.nowMs = 900_000L
+        h.nowMs = 1_200_000L
         h.sendFix(latitude = HOME_LAT, longitude = HOME_LON, accuracy = 10f)
         assertEquals(listOf(ENTER, DWELL), h.deliveries.map { it.transitionType })
     }

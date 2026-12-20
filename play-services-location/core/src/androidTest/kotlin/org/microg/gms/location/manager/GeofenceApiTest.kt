@@ -109,8 +109,8 @@ class GeofenceApiTest {
             assertEquals(0,results.poll(10,TimeUnit.SECONDS))
             InstrumentationRegistry.getInstrumentation().waitForIdleSync()
             context.unbindService(connection); bound = false
-            fun position(latitude: Double) { system.setTestProviderLocation("gps",Location("gps").apply {
-                this.latitude=latitude; longitude=-122.0; accuracy=2f; time=System.currentTimeMillis(); elapsedRealtimeNanos=SystemClock.elapsedRealtimeNanos()
+            fun position(latitude: Double, uncertainty: Float = 2f) { system.setTestProviderLocation("gps",Location("gps").apply {
+                this.latitude=latitude; longitude=-122.0; accuracy=uncertainty; time=System.currentTimeMillis(); elapsedRealtimeNanos=SystemClock.elapsedRealtimeNanos()
             }) }
             position(37.0)
             val first = GeofencingEvent.fromIntent(GeofenceFixtureReceiver.events.poll(15,TimeUnit.SECONDS))
@@ -120,6 +120,19 @@ class GeofenceApiTest {
             SystemClock.sleep(5_100); position(37.01)
             val exit = GeofencingEvent.fromIntent(GeofenceFixtureReceiver.events.poll(15,TimeUnit.SECONDS))
             assertNotNull(exit); assertEquals(2,exit.geofenceTransition)
+            // Exercise temporal entry over the system provider and the real PendingIntent path.
+            // Neither observation alone has enough overlap to enter this 100 m fence.
+            SystemClock.sleep(5_100)
+            position(37.00036, 120f)
+            assertNull(GeofenceFixtureReceiver.events.poll(16, TimeUnit.SECONDS))
+            position(37.00037, 120f)
+            val indoor = GeofencingEvent.fromIntent(GeofenceFixtureReceiver.events.poll(15, TimeUnit.SECONDS))
+            assertNotNull(indoor)
+            assertEquals(Geofence.GEOFENCE_TRANSITION_ENTER, indoor.geofenceTransition)
+            assertEquals(37.00037, requireNotNull(indoor.triggeringLocation).latitude, 1e-8)
+            assertEquals(120f, requireNotNull(indoor.triggeringLocation).accuracy, 0f)
+            val indoorDwell = GeofencingEvent.fromIntent(GeofenceFixtureReceiver.events.poll(5, TimeUnit.SECONDS))
+            assertEquals(Geofence.GEOFENCE_TRANSITION_DWELL, indoorDwell.geofenceTransition)
             api!!.removeGeofencesByIntent(pending,callbacks,context.packageName)
             assertEquals(0,results.poll(5,TimeUnit.SECONDS))
             assertNull(results.poll(100,TimeUnit.MILLISECONDS))

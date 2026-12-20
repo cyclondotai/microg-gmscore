@@ -36,7 +36,6 @@ import org.microg.gms.location.GranularityUtil
 import org.microg.gms.location.PriorityUtil
 import org.microg.gms.location.elapsedMillis
 import org.microg.gms.location.formatDuration
-import org.microg.gms.location.withoutInternalExtras
 import org.microg.gms.utils.IntentCacheManager
 import org.microg.gms.utils.WorkSourceUtil
 import java.io.PrintWriter
@@ -138,7 +137,8 @@ class LocationRequestManager(private val context: Context, override val lifecycl
                     var effectiveGranularity = it.effectiveGranularity
                     if (effectiveGranularity == GRANULARITY_FINE && database.getForceCoarse(it.clientIdentity.packageName) && !clientIdentity.isSelfUser()) effectiveGranularity = GRANULARITY_COARSE
                     val lastLocation = lastLocationCapsule.getLocation(effectiveGranularity, request.maxUpdateAgeMillis)
-                    if (lastLocation != null) it.processNewLocation(if (isInternalSampler) lastLocation else lastLocation.withoutInternalExtras())
+                    postProcessor.process(lastLocation, effectiveGranularity, clientIdentity.isGoogle(context), isInternalSampler)
+                        ?.let(it::processNewLocation)
                 }
                 binderRequests[binder] = startedHolder
                 binder.linkToDeath(this, 0)
@@ -172,7 +172,8 @@ class LocationRequestManager(private val context: Context, override val lifecycl
                     var effectiveGranularity = it.effectiveGranularity
                     if (effectiveGranularity == GRANULARITY_FINE && database.getForceCoarse(it.clientIdentity.packageName) && !clientIdentity.isSelfUser()) effectiveGranularity = GRANULARITY_COARSE
                     val lastLocation = lastLocationCapsule.getLocation(effectiveGranularity, request.maxUpdateAgeMillis)
-                    if (lastLocation != null) it.processNewLocation(lastLocation.withoutInternalExtras())
+                    postProcessor.process(lastLocation, effectiveGranularity, clientIdentity.isGoogle(context))
+                        ?.let(it::processNewLocation)
                     cacheManager.add(it.asParcelable()) { it.pendingIntent == pendingIntent }
                 }
             } catch (e: Exception) {

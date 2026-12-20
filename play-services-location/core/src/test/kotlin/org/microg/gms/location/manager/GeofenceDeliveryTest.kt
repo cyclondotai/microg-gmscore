@@ -334,18 +334,137 @@ class GeofenceDeliveryTest : LifecycleOwner {
         assertEquals(listOf(Geofence.GEOFENCE_TRANSITION_ENTER), events().map { it.geofenceTransition })
     }
 
-    @Test fun aConfidentBlendStillEntersButAppsNeverSeeTheMark() {
-        // Halfway to a precise cell-era fix at the center: 20m out with 115m accuracy, wholly inside the fence.
+    @Test fun aConfidentBlendCannotCreateAnEnter() {
         sendNetwork(wifiToCellBlend(45.0, 10f))
-        val location = requireNotNull(events().single().triggeringLocation)
-        assertEquals(45.00018, location.latitude, 1e-9)
-        assertFalse(location.isInterpolated)
-        assertTrue(location.extras?.containsKey(EXTRA_INTERPOLATED) != true)
+        assertTrue(events().isEmpty())
+        fix(45.0)
+        assertEquals(listOf(1), events().map { it.geofenceTransition })
+        assertFalse(requireNotNull(events().single().triggeringLocation).isInterpolated)
     }
 
-    @Test fun theFirstLocationOfANewRequestNeverCarriesTheMark() {
+    private fun registerShop(radius: Float = 100f, dwell: Boolean = false) {
+        val fence = Geofence.Builder().setRequestId("shop").setCircularRegion(45.0, 10.0, radius)
+            .setTransitionTypes(if (dwell) 7 else 3).setLoiteringDelay(15_000)
+            .setExpirationDuration(Geofence.NEVER_EXPIRE).build()
+        success { client.addGeofencesWithCallback(GeofencingRequest.Builder().setInitialTrigger(1)
+            .addGeofence(fence).build(), receiver, it) }
+    }
+
+    private fun shopWifi(seconds: Long) = networkFix(45.00036, 120f, seconds).also { sendNetwork(it) }
+    private fun gpsRequests() = shadowOf(app.getSystemService(SystemLocationManager::class.java)).getLocationRequests("gps")
+
+    @Test fun ambiguousNetworkAndWarmingGpsDoNotConsumeTheConfirmation() {
+        registerShop()
+        shopWifi(6)
+        assertEquals(1, gpsRequests().size)
+        shopWifi(5)
+        assertEquals(1, gpsRequests().size)
+        // The first GPS result breaks the entry run but must not erase the evidence it contradicts.
+        fix(45.001125, seconds = 1, uncertainty = 35f)
+        assertEquals(1, gpsRequests().size)
+        fix(45.00135, seconds = 2, uncertainty = 8f)
+        assertTrue(gpsRequests().isEmpty())
+        shopWifi(31)
+        shopWifi(20)
+        assertTrue(events().isEmpty())
+        shopWifi(70)
+        assertEquals(1, gpsRequests().size)
+        // GPS fails indoors. The recheck expires, and another Wi-Fi fix can confirm.
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(11))
+        assertTrue(gpsRequests().isEmpty())
+        shopWifi(9)
+        assertEquals(listOf(1), events().map { it.geofenceTransition })
+    }
+
+    @Test fun blendedExitCannotHideTheGpsContradiction() {
+        registerShop()
+        shopWifi(6)
+        val wifi = shopWifi(20)
+        val cell = networkFix(45.01440, 600f, 45)
+        sendNetwork(requireNotNull(interpolateCliffLocation(wifi, cell, 30_000L, 60_000L)))
+        assertEquals(listOf(1), events().map { it.geofenceTransition })
+        fix(45.00135, seconds = 5, uncertainty = 8f)
+        shopWifi(31)
+        shopWifi(20)
+        assertEquals(listOf(1, 2), events().map { it.geofenceTransition })
+    }
+
+    @Test fun aBlendCenteredOnTheFenceCannotAwardDwell() {
+        registerShop(dwell = true)
+        shopWifi(6)
+        val wifi = shopWifi(20)
+        val cell = networkFix(44.99964, 100f, 45)
+        sendNetwork(requireNotNull(interpolateCliffLocation(wifi, cell, 30_000L, 60_000L)))
+        assertEquals(listOf(1), events().map { it.geofenceTransition })
+        fix(45.0)
+        assertEquals(listOf(1, 4), events().map { it.geofenceTransition })
+    }
+
+    @Test fun aProbeThatFindsTheExitCannotLeaveTheNextArrivalUnchecked() {
+        registerShop()
+        fix(45.0)
+        shopWifi(3_600)
+        assertEquals(1, gpsRequests().size)
+        fix(45.00135, seconds = 3, uncertainty = 8f)
+        shopWifi(31)
+        shopWifi(20)
+        assertEquals(listOf(1, 2), events().map { it.geofenceTransition })
+        shopWifi(70)
+        assertEquals(1, gpsRequests().size)
+        fix(45.00135, seconds = 3, uncertainty = 8f)
+        shopWifi(180)
+        shopWifi(20)
+        assertEquals(listOf(1, 2), events().map { it.geofenceTransition })
+    }
+
+    @Test fun restartingAfterGpsSettlesAnIndoorStayAllowsAnOrdinaryReturn() {
+        registerShop()
+        shopWifi(6)
+        shopWifi(20)
+        fix(45.0, seconds = 10, uncertainty = 8f)
+        manager.geofenceManager.stop()
+        createService()
+        fix(45.00135, seconds = 30, uncertainty = 8f)
+        shopWifi(31)
+        shopWifi(20)
+        assertEquals(listOf(1, 2, 1), events().map { it.geofenceTransition })
+    }
+
+    @Test fun repeatedCellFallbackCannotLockOutIndoorWifi() {
+        registerShop(radius = 150f)
+        fix(45.003)
+        sendNetwork(networkFix(45.00036, 200f, 31))
+        repeat(15) {
+            sendNetwork(networkFix(45.0108, 800f, 65))
+            sendNetwork(networkFix(45.00036, 200f, 31))
+            sendNetwork(networkFix(45.00036, 200f, 31))
+        }
+        assertEquals(listOf(1), events().map { it.geofenceTransition })
+    }
+
+    @Test fun aDriftingBlendCannotShortenTheSettledProbeCooldown() {
+        registerShop(radius = 150f)
+        fix(45.0)
+        sendNetwork(networkFix(45.00036, 200f, 31))
+        assertEquals(1, gpsRequests().size)
+        val wifi = networkFix(45.00036, 200f, 590)
+        sendNetwork(wifi)
+        assertTrue(gpsRequests().isEmpty())
+        val cell = networkFix(45.00324, 600f, 55)
+        sendNetwork(requireNotNull(interpolateCliffLocation(wifi, cell, 30_000L, 60_000L)))
+        assertTrue(gpsRequests().isEmpty())
+    }
+
+    @Test fun firstFineDeliveryStripsProviderMetadata() = firstDelivery(Granularity.GRANULARITY_FINE)
+    @Test fun firstCoarseDeliveryAlsoCoarsensCoordinates() = firstDelivery(Granularity.GRANULARITY_COARSE)
+
+    private fun firstDelivery(granularity: Int) {
         sendNetwork(networkFix(45.0, 30f, seconds = 6).apply {
-            extras = android.os.Bundle().apply { putBoolean(EXTRA_INTERPOLATED, true) }
+            extras = android.os.Bundle().apply {
+                putBoolean(EXTRA_INTERPOLATED, true)
+                putDouble("precision", 0.987)
+                putString("fallback", "lacf")
+            }
         })
         val seen = mutableListOf<Location>()
         val callback = object : ILocationCallback.Stub() {
@@ -355,16 +474,18 @@ class GeofenceDeliveryTest : LifecycleOwner {
         }
         success { client.registerLocationUpdates(null, Binder(), callback,
             LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY, 60_000L)
-                .setGranularity(Granularity.GRANULARITY_FINE).build(), it) }
+                .setGranularity(granularity).build(), it) }
         val first = seen.first()
-        assertEquals(45.0, first.latitude, 1e-9)
-        assertTrue(first.extras?.containsKey(EXTRA_INTERPOLATED) != true)
+
         // Nor does a pending intent request's first location.
         success { client.registerLocationUpdates(receiver, LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY, 60_000L)
-            .setGranularity(Granularity.GRANULARITY_FINE).build(), it) }
+            .setGranularity(granularity).build(), it) }
         val delivered = LocationResult.extractResult(shadowOf(app).broadcastIntents.last { it.action == action })!!.lastLocation!!
-        assertEquals(45.0, delivered.latitude, 1e-9)
-        assertTrue(delivered.extras?.containsKey(EXTRA_INTERPOLATED) != true)
+        for (location in listOf(first, delivered)) {
+            assertTrue(location.extras?.isEmpty != false)
+            if (granularity == Granularity.GRANULARITY_COARSE) assertTrue(location.accuracy >= 2_000f)
+            else assertEquals(45.0, location.latitude, 1e-9)
+        }
     }
 
     @Test fun aRestartNeverRevivesAnIndoorFixThatGpsContradicted() {

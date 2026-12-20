@@ -95,7 +95,14 @@ class GeofenceTrajectoryTest {
             val ambiguous = fences.filter {
                 geofenceNeedsConfirmation(distance(it, fix), fix.accuracyM, it.radiusM, states.getValue(it.id), fix.elapsedMs)
             }.map { it.id }
-            if (budget.tryAcquire(now, ambiguous) != null) {
+            val charge = budget.tryAcquire(now, ambiguous) { id ->
+                val fence = fences.first { it.id == id }
+                val state = states.getValue(id)
+                val d = distance(fence, fix)
+                if (budget.canRecheck(id, state, now) && geofenceIndoorCandidate(d, fix.accuracyM, fence.radiusM)) 0L
+                else geofenceProbeCooldownMs(d, fix.accuracyM, fence.radiusM, state, now)
+            }
+            if (charge != null) {
                 val due = now + gpsTtffMs
                 val (gx, gy) = positionAt(due)
                 val response = if (due <= durationMs && gpsTtffMs <= GEOFENCE_CONFIRMATION_DURATION_MS)
@@ -446,11 +453,10 @@ class GeofenceTrajectoryTest {
         // anything. Only the initial EXIT, in two hours.
         assertEquals(listOf(2), result.transitionsFor("office"))
         assertEquals(false, result.finalStates.getValue("office").inside)
-        // While the hold-off lasts the access point does not ask for GPS: one probe each time it ends, not one
-        // per 10 minute cooldown.
-        assertTrue("bursts=${result.highAccuracyBursts}", result.highAccuracyBursts in 7..9)
+        // One short recheck, then the full hold-off for repeated contradictions.
+        assertTrue("bursts=${result.highAccuracyBursts}", result.highAccuracyBursts in 8..10)
         val starts = result.highAccuracyIntervals.map { it.first }
-        assertTrue("starts=$starts", starts.zipWithNext().all { (a, b) -> b - a >= GEOFENCE_INDOOR_OUTSIDE_HOLDOFF_MS })
+        assertTrue("starts=$starts", starts.drop(1).zipWithNext().all { (a, b) -> b - a >= GEOFENCE_INDOOR_OUTSIDE_HOLDOFF_MS })
     }
 
     @Test

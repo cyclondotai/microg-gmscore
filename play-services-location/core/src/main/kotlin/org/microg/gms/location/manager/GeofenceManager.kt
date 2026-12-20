@@ -39,6 +39,8 @@ import com.google.android.gms.location.internal.ParcelableGeofence
 import com.google.android.gms.location.internal.RemoveGeofencingRequest
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CoroutineStart
@@ -59,11 +61,7 @@ internal class GeofenceManager(
     private val locations: LocationManager,
     override val lifecycle: Lifecycle,
 ) : LifecycleOwner {
-    private val engine = GeofenceLifecycleEngine<PendingIntent, Location, ParcelableGeofence> { lat1, lon1, lat2, lon2 ->
-        val distances = FloatArray(1)
-        Location.distanceBetween(lat1, lon1, lat2, lon2, distances)
-        distances[0]
-    }
+    private val engine = GeofenceLifecycleEngine<PendingIntent, Location, ParcelableGeofence>(::geofenceDistanceMeters)
     private val ownerIdentities = mutableMapOf<String, ClientIdentity>()
     private val bindings = mutableMapOf<String, IBinder>()
     private val bindingRequests = mutableMapOf<String, GeofenceSamplerRequest>()
@@ -434,7 +432,6 @@ internal class GeofenceManager(
                             dwellArmed = row.getBoolean("armed"),
                             // No pending indoor fix: the outside fix that ended it may never have been written.
                             enteredViaIndoor = row.getBoolean("viaIndoor"),
-                            indoorCandidateSeen = row.getBoolean("candidateSeen"),
                             indoorSuppressedUntilMs = row.getLong("suppressedUntil"),
                         )
                         if (pending.creatorUid == uid && pending.creatorPackage == pkg) {
@@ -575,7 +572,6 @@ internal class GeofenceManager(
                 putBoolean("dwelled", record.state.dwelled)
                 putBoolean("armed", record.state.dwellArmed)
                 putBoolean("viaIndoor", record.state.enteredViaIndoor)
-                putBoolean("candidateSeen", record.state.indoorCandidateSeen)
                 putLong("suppressedUntil", record.state.indoorSuppressedUntilMs)
             }
         })
@@ -821,6 +817,9 @@ internal class GeofenceManager(
                     return@withLock
                 }
                 running?.job?.cancel()
+                val ambiguousFences = if (probe.reason == GeofenceProbeReason.AMBIGUOUS) {
+                    probe.charge?.previous?.keys.orEmpty().mapNotNull { engine.getRecord(pkg, it)?.spec }
+                } else emptyList()
                 val entry = ProbeJob(highAccuracy)
                 entry.job = lifecycleScope.launch(start = CoroutineStart.LAZY) {
                     val fix = try {
@@ -828,6 +827,10 @@ internal class GeofenceManager(
                             identity, GEOFENCE_CONFIRMATION_DURATION_MS,
                             highAccuracy = highAccuracy,
                             targetElapsedMs = probe.targetElapsedMs,
+                            ambiguousFences = ambiguousFences,
+                            // The regular sampler can miss fixes closer than its five-second floor.
+                            // The engine deduplicates simultaneous deliveries by elapsed time.
+                            onIntermediate = { location -> launchWithWake { evaluateLocations(pkg, listOf(location)) } },
                         )
                     } catch (e: CancellationException) {
                         throw e
@@ -836,12 +839,14 @@ internal class GeofenceManager(
                     }
                     // Judge and deliver the fix, which nothing may preempt any more, then free this owner's probe
                     // slot before following up: a balanced probe that comes back ambiguous can start a GPS one.
-                    val followUps = if (fix != null) {
-                        lock.withLock { entry.acquiring = false }
-                        evaluateLocations(pkg, listOf(fix), dispatch = false)
-                    } else emptyList()
-                    lock.withLock { if (probesInFlight[pkg] === entry) probesInFlight.remove(pkg) }
-                    dispatchProbes(followUps)
+                    lock.withLock { entry.acquiring = false }
+                    // Once evaluated, a charged follow-up must either run or be released, even if
+                    // delivery removes this binding and cancels the original probe.
+                    withContext(NonCancellable) {
+                        val followUps = if (fix != null) evaluateLocations(pkg, listOf(fix), dispatch = false) else emptyList()
+                        lock.withLock { if (probesInFlight[pkg] === entry) probesInFlight.remove(pkg) }
+                        dispatchProbes(followUps)
+                    }
                 }
                 probesInFlight[pkg] = entry
                 entry.job.start()
