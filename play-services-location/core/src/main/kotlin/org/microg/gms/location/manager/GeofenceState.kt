@@ -16,17 +16,34 @@ private const val GEOFENCE_DEFAULT_RESPONSIVENESS_MS = 60_000L
 private const val GEOFENCE_MIN_INTERVAL_MS = 5_000L
 private const val GEOFENCE_MAX_RESPONSIVENESS_MS = 300_000L
 
-internal const val GEOFENCE_SMALL_RADIUS_MAX_M = 100f
-internal const val GEOFENCE_ENTER_OVERLAP_SMALL = 0.75f
-internal const val GEOFENCE_ENTER_OVERLAP_LARGE = 0.85f
+internal const val GEOFENCE_ENTER_OVERLAP = 0.75f
 internal const val GEOFENCE_VERY_COARSE_ACCURACY_M = 500f
 internal const val GEOFENCE_COARSE_EXIT_ACCURACY_MULTIPLIER = 3f
 internal const val GEOFENCE_INSIDE_SETTLE_MS = 60_000L
 internal const val GEOFENCE_CONFIRMATION_DURATION_MS = 10_000L
+/** Per fence: one ambiguous or approaching fence cannot spend the GPS budget of the owner's other fences. */
 internal const val GEOFENCE_CONFIRMATION_COOLDOWN_MS = 600_000L
 
-/** Transition state uses monotonic time; an ambiguous or very coarse reading never invents an enter/exit. */
-internal data class GeofenceState(val inside: Boolean? = null, val enteredAt: Long = 0, val dwelled: Boolean = false, val dwellArmed: Boolean = false)
+/** A second center-inside fix confirms an indoor entry no sooner than this after the first... */
+internal const val GEOFENCE_INDOOR_CONFIRM_MIN_MS = 15_000L
+/** ...and no later than this: an older first fix is stale evidence and the new fix starts over. */
+internal const val GEOFENCE_INDOOR_CONFIRM_MAX_MS = 300_000L
+/** Indoor Wi-Fi and cell fixes up to twice the radius (at least this) still say something about the center. */
+internal const val GEOFENCE_INDOOR_ACCURACY_FLOOR_M = 250f
+
+/**
+ * Transition state uses monotonic time; an ambiguous or very coarse reading never invents an enter/exit.
+ * [pendingInsideAtMs] is when an ambiguous fix whose center lies in the fence was first seen while not
+ * inside, 0 when there is none (a real fix never has elapsed time 0): a second such fix in the confirmation
+ * window enters (see [geofenceStep]).
+ */
+internal data class GeofenceState(
+    val inside: Boolean? = null,
+    val enteredAt: Long = 0,
+    val dwelled: Boolean = false,
+    val dwellArmed: Boolean = false,
+    val pendingInsideAtMs: Long = 0L,
+)
 internal data class GeofenceStep(val state: GeofenceState, val transitions: List<Int>)
 internal data class GeofenceSamplingPlan(val priority: Int, val intervalMs: Long)
 
@@ -39,9 +56,12 @@ internal enum class GeofenceClassification {
     AMBIGUOUS,
 }
 
-/** Confident entry overlap threshold: 75% for radii <= 100m, 85% above 100m. */
-internal fun geofenceEnterOverlapThreshold(radius: Float): Float =
-    if (radius <= GEOFENCE_SMALL_RADIUS_MAX_M) GEOFENCE_ENTER_OVERLAP_SMALL else GEOFENCE_ENTER_OVERLAP_LARGE
+/**
+ * Confident entry overlap threshold: 75% at every radius, so a larger fence is never harder to enter
+ * than a smaller one at the same fix. Exits still need a disjoint uncertainty disk.
+ */
+@Suppress("UNUSED_PARAMETER")
+internal fun geofenceEnterOverlapThreshold(radius: Float): Float = GEOFENCE_ENTER_OVERLAP
 
 /**
  * Fraction of the location uncertainty disk (radius [accuracy]) that lies inside the geofence
@@ -119,8 +139,17 @@ internal fun geofenceNeedsConfirmation(distance: Float, accuracy: Float, radius:
     accuracy > (radius * 0.15f).coerceIn(5f, 10f) &&
         geofenceClassify(distance, accuracy, radius, state.inside) == GeofenceClassification.AMBIGUOUS
 
+/** Per-fence cooldown for high-accuracy probes; the owner's overall cap is [GeofenceProbeBudget]. */
 internal fun geofenceCanProbe(nowMs: Long, lastProbeMs: Long?): Boolean =
     lastProbeMs == null || nowMs - lastProbeMs >= GEOFENCE_CONFIRMATION_COOLDOWN_MS
+
+/**
+ * An ambiguous fix whose own center lies in the fence, with an accuracy that still says something about it.
+ * Indoors, Wi-Fi and cell fixes are often too coarse for the overlap test even at the fence's center.
+ */
+internal fun geofenceCenterInside(distance: Float, accuracy: Float, radius: Float): Boolean =
+    distance.isFinite() && distance >= 0f && accuracy.isFinite() && accuracy >= 0f && radius.isFinite() && radius > 0f &&
+        distance <= radius && accuracy <= max(radius * 2f, GEOFENCE_INDOOR_ACCURACY_FLOOR_M)
 
 internal fun geofenceStep(
     state: GeofenceState,
@@ -135,7 +164,24 @@ internal fun geofenceStep(
     val inside = when (geofenceClassify(distance, accuracy, radius, state.inside)) {
         GeofenceClassification.INSIDE -> true
         GeofenceClassification.OUTSIDE -> false
-        GeofenceClassification.AMBIGUOUS -> return GeofenceStep(state, emptyList())
+        GeofenceClassification.AMBIGUOUS -> {
+            // Inside already: only a disjoint fix exits, so the exit hysteresis is unchanged.
+            if (state.inside == true) return GeofenceStep(state, emptyList())
+            // A center-outside or too coarse fix breaks the run: one multipath spike never enters.
+            if (!geofenceCenterInside(distance, accuracy, radius)) {
+                return GeofenceStep(state.copy(pendingInsideAtMs = 0L), emptyList())
+            }
+            val pending = state.pendingInsideAtMs
+            val waited = now - pending
+            when {
+                // The first one, or the previous one is stale: start the confirmation window here.
+                pending == 0L || waited !in 0L..GEOFENCE_INDOOR_CONFIRM_MAX_MS ->
+                    return GeofenceStep(state.copy(pendingInsideAtMs = now), emptyList())
+                waited < GEOFENCE_INDOOR_CONFIRM_MIN_MS -> return GeofenceStep(state, emptyList())
+                // A second, later center-inside fix: enter like a confident fix, with the same masks.
+                else -> true
+            }
+        }
     }
     val changed = state.inside != inside
     val entered = if (inside && changed) now else state.enteredAt

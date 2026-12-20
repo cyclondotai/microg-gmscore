@@ -108,19 +108,20 @@ class GeofenceGeometryTest {
     }
 
     @Test
-    fun confidentEntryThresholdDistinguishesAtAndAbove100m() {
+    fun confidentEntryThresholdIsSeventyFivePercentAtEveryRadius() {
         assertEquals(0.75f, geofenceEnterOverlapThreshold(25f), 1e-6f)
         assertEquals(0.75f, geofenceEnterOverlapThreshold(100f), 1e-6f)
-        assertEquals(0.85f, geofenceEnterOverlapThreshold(100.1f), 1e-6f)
-        assertEquals(0.85f, geofenceEnterOverlapThreshold(500f), 1e-6f)
+        assertEquals(0.75f, geofenceEnterOverlapThreshold(100.1f), 1e-6f)
+        assertEquals(0.75f, geofenceEnterOverlapThreshold(500f), 1e-6f)
 
-        // Concentric overlap of ~80%: INSIDE for radius <= 100m, AMBIGUOUS for radius > 100m.
+        // Concentric overlap of ~80% enters at any radius; ~74.8% does not.
         // (r / a)^2 = 0.80 -> a = r / sqrt(0.80) ~= r * 1.11803.
         assertEquals(GeofenceClassification.INSIDE, geofenceClassify(0f, 111.8f, 100f))
         assertEquals(GeofenceClassification.AMBIGUOUS, geofenceClassify(0f, 115.6f, 100f)) // ~74.8% < 75%
 
-        assertEquals(GeofenceClassification.AMBIGUOUS, geofenceClassify(0f, 223.6f, 200f)) // ~80.0% < 85%
-        assertEquals(GeofenceClassification.INSIDE, geofenceClassify(0f, 216.0f, 200f))    // ~85.7% >= 85%
+        assertEquals(GeofenceClassification.INSIDE, geofenceClassify(0f, 223.6f, 200f))    // ~80.0% >= 75% (was 85%)
+        assertEquals(GeofenceClassification.INSIDE, geofenceClassify(0f, 167.7f, 150f))    // ~80.0%
+        assertEquals(GeofenceClassification.AMBIGUOUS, geofenceClassify(0f, 231.3f, 200f)) // ~74.8% < 75%
 
         // Small requested radius 40m uses 75% against 40m (not inflated to 100m).
         assertEquals(GeofenceClassification.INSIDE, geofenceClassify(0f, 45f, 40f))        // 79.0% >= 75%

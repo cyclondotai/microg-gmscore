@@ -22,6 +22,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
 import androidx.lifecycle.lifecycleScope
+import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Status
 import com.google.android.gms.common.api.internal.IStatusCallback
 import com.google.android.gms.location.*
@@ -140,7 +141,12 @@ class GeofenceDeliveryTest : LifecycleOwner {
             val endpoint = Messenger(requireNotNull(service.get().onBind(Intent(CoreGeofences.ACTION))))
             val cache = IIntentMessenger.Stub.asInterface(service.get().onBind(Intent(GoogleLocationManagerService.ACTION_BIND_INTERNAL)))
             val replies = mutableListOf<Int>()
-            val callback = Messenger(Handler(Looper.getMainLooper()) { replies.add(it.what); true })
+            val payloads = mutableListOf<android.os.Bundle>()
+            val callback = Messenger(Handler(Looper.getMainLooper()) {
+                replies.add(it.what)
+                payloads.add(android.os.Bundle(it.data))
+                true
+            })
             fun send(method: String, vararg packages: String) {
                 pm.setPackagesForUid(Binder.getCallingUid(), *packages)
                 endpoint.send(Message.obtain().apply {
@@ -171,9 +177,16 @@ class GeofenceDeliveryTest : LifecycleOwner {
             assertEquals(listOf(13), replies)
             send("add", core)
             send("has", core)
+            send("stats", core)
             send("remove", core)
             send("has", core)
-            assertEquals(listOf(13, 0, 0, 0, 13), replies)
+            send("stats", core)
+            assertEquals(listOf(13, 0, 0, 0, 0, 13, 13), replies)
+            // The stats reply carries its fields as data; before any fix only the counters are known.
+            assertEquals(setOf("ambiguousCount", "pendingConfirm"), payloads[3].keySet())
+            assertEquals(0, payloads[3].getInt("ambiguousCount", -1))
+            assertFalse(payloads[3].getBoolean("pendingConfirm", true))
+            assertTrue(payloads[6].isEmpty)
         } finally {
             service.destroy()
         }
@@ -210,6 +223,58 @@ class GeofenceDeliveryTest : LifecycleOwner {
         fix(45.0)
         assertEquals(1, events().last().geofenceTransition)
         assertEquals(ids.drop(1).toSet(), events().last().triggeringGeofences!!.map { it.requestId }.toSet())
+    }
+
+    @Test fun coreStatsFollowAnIndoorEntryAndTheEnterKeepsItsTriggeringLocation() {
+        val (_, destination) = installSecondClient(CoreGeofences.PACKAGE)
+        val owner = ClientIdentity(CoreGeofences.PACKAGE).apply { uid = Binder.getCallingUid() }
+        fun respond(method: String, id: String = "g-0000000000aa", who: ClientIdentity = owner): Message {
+            val args = android.os.Bundle().apply {
+                putString("id", id)
+                putString("method", method)
+                putParcelable("destination", destination)
+                putDouble("lat", 45.0)
+                putDouble("lon", 10.0)
+                putFloat("radiusM", 150f)
+            }
+            var result: Message? = null
+            lifecycleScope.launch { result = CoreGeofences.respond(manager.geofenceManager, who, args) }
+            idleMainLooper()
+            return requireNotNull(result)
+        }
+        assertEquals(CommonStatusCodes.SUCCESS, respond("add").what)
+        val fresh = respond("stats")
+        assertEquals(CommonStatusCodes.SUCCESS, fresh.what)
+        assertEquals(setOf("ambiguousCount", "pendingConfirm"), fresh.data.keySet())
+        // A watch this owner does not hold, another uid, or an unknown method.
+        assertEquals(CommonStatusCodes.ERROR, respond("stats", id = "g-0000000000bb").what)
+        assertTrue(respond("stats", id = "g-0000000000bb").data.isEmpty)
+        assertEquals(CommonStatusCodes.ERROR, respond("stats", who = ClientIdentity(CoreGeofences.PACKAGE).apply { uid = owner.uid + 1 }).what)
+        assertEquals(CommonStatusCodes.DEVELOPER_ERROR, respond("describe").what)
+
+        // Indoors: Wi-Fi with 200m accuracy, 40m from the center of the 150m watch. Not enough on its own.
+        fix(45.00036, uncertainty = 200f)
+        assertTrue(events().isEmpty())
+        val pending = respond("stats").data
+        assertEquals(1, pending.getInt("ambiguousCount"))
+        assertTrue(pending.getBoolean("pendingConfirm"))
+        assertEquals(200f, pending.getFloat("lastAccuracyM"), 0f)
+        assertEquals(40f, pending.getFloat("lastDistanceM"), 1f)
+        assertTrue(pending.getLong("lastFixAt") in System.currentTimeMillis() - 1_000L..System.currentTimeMillis())
+        assertFalse(pending.containsKey("inside"))
+
+        // The next such fix 20s later confirms the entry, reported with the confirming fix.
+        fix(45.00036, seconds = 20, uncertainty = 200f)
+        val event = events().single()
+        assertEquals(Geofence.GEOFENCE_TRANSITION_ENTER, event.geofenceTransition)
+        assertEquals(45.00036, requireNotNull(event.triggeringLocation).latitude, 1e-9)
+        assertEquals(200f, requireNotNull(event.triggeringLocation).accuracy, 0f)
+        val broadcast = shadowOf(app).broadcastIntents.single { it.action == action }
+        assertEquals(listOf("g-0000000000aa"), broadcast.getStringArrayListExtra(CoreGeofences.IDS))
+        val inside = respond("stats").data
+        assertTrue(inside.getBoolean("inside"))
+        assertFalse(inside.getBoolean("pendingConfirm"))
+        assertEquals(2, inside.getInt("ambiguousCount"))
     }
 
     @Test fun modernCallbacksRouteGroupedEventsWithoutRepeatingArrivalOnRefresh() {

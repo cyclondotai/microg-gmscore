@@ -340,6 +340,21 @@ internal class GeofenceManager(
         return lock.withLock { engine.getRecord(owner.packageName, id)?.owner?.uid == owner.uid }
     }
 
+    /** The live state of [owner]'s fence [id] for `GEOFENCES_V1` `stats`, or null when [owner] holds no such fence. */
+    internal suspend fun stats(owner: ClientIdentity, id: String): Bundle? {
+        start()
+        withTimeout(5_000) { ready.await() }
+        val fields = lock.withLock { engine.stats(GeofenceOwner(owner.packageName, owner.uid), id) } ?: return null
+        return Bundle().apply {
+            for ((key, value) in fields) when (value) {
+                is Int -> putInt(key, value)
+                is Long -> putLong(key, value)
+                is Float -> putFloat(key, value)
+                is Boolean -> putBoolean(key, value)
+            }
+        }
+    }
+
     suspend fun remove(owner: ClientIdentity, request: RemoveGeofencingRequest?): Int {
         start()
         withTimeout(5_000) { ready.await() }
@@ -411,6 +426,7 @@ internal class GeofenceManager(
                             enteredAt = row.getLong("entered"),
                             dwelled = row.getBoolean("dwelled"),
                             dwellArmed = row.getBoolean("armed"),
+                            pendingInsideAtMs = row.getLong("pending"),
                         )
                         if (pending.creatorUid == uid && pending.creatorPackage == pkg) {
                             val record = GeofenceRecord(
@@ -445,14 +461,17 @@ internal class GeofenceManager(
         if (locationsBatch.isEmpty()) return
         val outcome = lock.withLock {
             val now = SystemClock.elapsedRealtime()
+            val wallNow = System.currentTimeMillis()
             val fixes = locationsBatch.map { loc ->
+                val elapsedMs = loc.elapsedRealtimeNanos / 1_000_000L
                 GeofenceFix(
                     latitude = loc.latitude,
                     longitude = loc.longitude,
                     accuracy = loc.accuracy,
                     hasAccuracy = loc.hasAccuracy(),
-                    elapsedMs = loc.elapsedRealtimeNanos / 1_000_000L,
+                    elapsedMs = elapsedMs,
                     raw = loc,
+                    timeMs = loc.time.takeIf { it > 0L } ?: (wallNow - (now - elapsedMs)),
                 )
             }
             val result = engine.onLocationBatch(ownerPackage, fixes, now, currentEnvironment())
@@ -537,6 +556,7 @@ internal class GeofenceManager(
                 putLong("entered", record.state.enteredAt)
                 putBoolean("dwelled", record.state.dwelled)
                 putBoolean("armed", record.state.dwellArmed)
+                putLong("pending", record.state.pendingInsideAtMs)
             }
         })
     }
