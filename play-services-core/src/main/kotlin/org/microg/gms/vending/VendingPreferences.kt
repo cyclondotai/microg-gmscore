@@ -144,4 +144,11 @@ object VendingPreferences {
             put(SettingsContract.Vending.PLAY_INTEGRITY_APP_LIST, content)
         }
     }
+
+    @JvmStatic
+    fun setPlayIntegrityAppAllowed(context: Context, entry: String) {
+        SettingsContract.setSettings(context, SettingsContract.Vending.getContentUri(context)) {
+            put(SettingsContract.Vending.PLAY_INTEGRITY_APP_ALLOWED, entry)
+        }
+    }
 }

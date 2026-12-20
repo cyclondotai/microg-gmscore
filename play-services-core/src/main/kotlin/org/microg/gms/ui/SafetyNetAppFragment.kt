@@ -45,8 +45,15 @@ class SafetyNetAppFragment : PreferenceFragmentCompat() {
             val playIntegrityDataSet = loadPlayIntegrityData()
             val integrityData = packageName?.let { packageName -> playIntegrityDataSet.find { packageName == it.packageName } }
             if (newValue is Boolean && integrityData != null) {
-                val content = PlayIntegrityData.updateDataSetString(playIntegrityDataSet, integrityData.apply { this.allowed = newValue })
-                VendingPreferences.setPlayIntegrityAppList(requireContext(), content)
+                val updated = PlayIntegrityData(
+                    allowed = newValue,
+                    packageName = integrityData.packageName,
+                    pkgSignSha256 = integrityData.pkgSignSha256,
+                    lastTime = integrityData.lastTime,
+                    lastResult = integrityData.lastResult ?: "",
+                    lastStatus = integrityData.lastStatus,
+                )
+                VendingPreferences.setPlayIntegrityAppAllowed(requireContext(), updated.toString())
             }
             true
         }

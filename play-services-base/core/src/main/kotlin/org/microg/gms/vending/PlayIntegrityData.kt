@@ -21,7 +21,7 @@ class PlayIntegrityData(var allowed: Boolean,
             .put(PACKAGE_NAME, packageName)
             .put(SIGNATURE, pkgSignSha256)
             .put(LAST_VISIT_TIME, lastTime)
-            .put(LAST_VISIT_RESULT, lastResult)
+            .put(LAST_VISIT_RESULT, (lastResult ?: "").replace('|', '/'))
             .put(LAST_VISIT_STATUS, lastStatus)
             .toString()
     }
@@ -34,7 +34,7 @@ class PlayIntegrityData(var allowed: Boolean,
         private const val LAST_VISIT_RESULT = "lastVisitResult"
         private const val LAST_VISIT_STATUS = "lastVisitStatus"
 
-        private fun parse(jsonString: String): PlayIntegrityData? {
+        fun parse(jsonString: String): PlayIntegrityData? {
             try {
                 val json = JSONObject(jsonString)
                 return PlayIntegrityData(
@@ -54,10 +54,17 @@ class PlayIntegrityData(var allowed: Boolean,
             return content.split("|").mapNotNull { parse(it) }.toSet()
         }
 
-        fun updateDataSetString(channelList: Set<PlayIntegrityData>, channel: PlayIntegrityData): String {
+        @JvmOverloads
+        fun updateDataSetString(
+            channelList: Set<PlayIntegrityData>,
+            channel: PlayIntegrityData,
+            preserveExistingAllowed: Boolean = false,
+        ): String {
             val channelData = channelList.find { it.packageName == channel.packageName && it.pkgSignSha256 == channel.pkgSignSha256 }
             val newChannelList = if (channelData != null) {
-                channelData.allowed = channel.allowed
+                if (!preserveExistingAllowed) {
+                    channelData.allowed = channel.allowed
+                }
                 channelData.lastTime = channel.lastTime
                 channelData.lastResult = channel.lastResult
                 channelData.lastStatus = channel.lastStatus
@@ -65,7 +72,17 @@ class PlayIntegrityData(var allowed: Boolean,
             } else {
                 channelList + channel
             }
-            return newChannelList.let { it -> it.joinToString(separator = "|") { it.toString() } }
+            return newChannelList.joinToString(separator = "|") { it.toString() }
+        }
+        fun updateAllowedString(channelList: Set<PlayIntegrityData>, channel: PlayIntegrityData): String {
+            val channelData = channelList.find { it.packageName == channel.packageName && it.pkgSignSha256 == channel.pkgSignSha256 }
+            val newChannelList = if (channelData != null) {
+                channelData.allowed = channel.allowed
+                channelList
+            } else {
+                channelList + channel
+            }
+            return newChannelList.joinToString(separator = "|") { it.toString() }
         }
     }
 }

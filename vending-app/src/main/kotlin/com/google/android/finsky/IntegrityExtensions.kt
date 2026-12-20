@@ -134,14 +134,29 @@ fun callerAppToIntegrityData(context: Context, callingPackage: String): PlayInte
 }
 
 fun PlayIntegrityData.updateAppIntegrityContent(context: Context, time: Long, result: String, status: Boolean = false) {
-    val playIntegrityAppList = VendingPreferences.getPlayIntegrityAppList(context)
-    val loadDataSet = PlayIntegrityData.loadDataSet(playIntegrityAppList)
-    val dataSetString = PlayIntegrityData.updateDataSetString(loadDataSet, apply {
-        lastTime = time
-        lastResult = result
-        lastStatus = status
-    })
-    VendingPreferences.setPlayIntegrityAppList(context, dataSetString)
+    // `allowed` is only used when inserting a new entry; existing entries preserve their stored `allowed` flag.
+    val updated = PlayIntegrityData(
+        allowed = allowed,
+        packageName = packageName,
+        pkgSignSha256 = pkgSignSha256,
+        lastTime = time,
+        lastResult = result.replace('|', '/'),
+        lastStatus = status,
+    )
+    try {
+        VendingPreferences.recordPlayIntegrityAppVisit(context, updated.toString())
+    } catch (_: IllegalArgumentException) {
+        // Fallback when a newer Vending APK talks to an older GmsCore SettingsProvider that rejects
+        // PLAY_INTEGRITY_APP_VISIT as an unknown key.
+        val playIntegrityAppList = VendingPreferences.getPlayIntegrityAppList(context)
+        val loadDataSet = PlayIntegrityData.loadDataSet(playIntegrityAppList)
+        val dataSetString = PlayIntegrityData.updateDataSetString(
+            loadDataSet,
+            updated,
+            preserveExistingAllowed = true,
+        )
+        VendingPreferences.setPlayIntegrityAppList(context, dataSetString)
+    }
 }
 
 fun IntegrityRequestWrapper.getExpirationTime() = runCatching {
