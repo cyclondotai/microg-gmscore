@@ -1,4 +1,5 @@
-// Modified by Cyclon in 2026: Fast-binder classification and deadline-driven high-accuracy checks.
+// Modified by Cyclon in 2026: Fast-binder classification and deadline-driven high-accuracy checks; the first
+// location a new request gets loses microG's internal extras like every later one.
 /*
  * SPDX-FileCopyrightText: 2023 microG Project Team
  * SPDX-License-Identifier: Apache-2.0
@@ -136,7 +137,8 @@ class LocationRequestManager(private val context: Context, override val lifecycl
                     var effectiveGranularity = it.effectiveGranularity
                     if (effectiveGranularity == GRANULARITY_FINE && database.getForceCoarse(it.clientIdentity.packageName) && !clientIdentity.isSelfUser()) effectiveGranularity = GRANULARITY_COARSE
                     val lastLocation = lastLocationCapsule.getLocation(effectiveGranularity, request.maxUpdateAgeMillis)
-                    if (lastLocation != null) it.processNewLocation(lastLocation)
+                    postProcessor.process(lastLocation, effectiveGranularity, clientIdentity.isGoogle(context), isInternalSampler)
+                        ?.let(it::processNewLocation)
                 }
                 binderRequests[binder] = startedHolder
                 binder.linkToDeath(this, 0)
@@ -170,7 +172,8 @@ class LocationRequestManager(private val context: Context, override val lifecycl
                     var effectiveGranularity = it.effectiveGranularity
                     if (effectiveGranularity == GRANULARITY_FINE && database.getForceCoarse(it.clientIdentity.packageName) && !clientIdentity.isSelfUser()) effectiveGranularity = GRANULARITY_COARSE
                     val lastLocation = lastLocationCapsule.getLocation(effectiveGranularity, request.maxUpdateAgeMillis)
-                    if (lastLocation != null) it.processNewLocation(lastLocation)
+                    postProcessor.process(lastLocation, effectiveGranularity, clientIdentity.isGoogle(context))
+                        ?.let(it::processNewLocation)
                     cacheManager.add(it.asParcelable()) { it.pendingIntent == pendingIntent }
                 }
             } catch (e: Exception) {
@@ -197,7 +200,7 @@ class LocationRequestManager(private val context: Context, override val lifecycl
                 var effectiveGranularity = holder.effectiveGranularity
                 if (effectiveGranularity == GRANULARITY_FINE && database.getForceCoarse(holder.clientIdentity.packageName) && !holder.clientIdentity.isSelfUser()) effectiveGranularity = GRANULARITY_COARSE
                 val location = lastLocationCapsule.getLocation(effectiveGranularity)
-                postProcessor.process(location, effectiveGranularity, holder.clientIdentity.isGoogle(context))?.let {
+                postProcessor.process(location, effectiveGranularity, holder.clientIdentity.isGoogle(context), holder.isInternalSampler)?.let {
                     if (holder.processNewLocation(it)) {
                         if (!holder.clientIdentity.isSelfUser()) database.noteAppLocation(holder.clientIdentity.packageName, it)
                         updated.add(key)

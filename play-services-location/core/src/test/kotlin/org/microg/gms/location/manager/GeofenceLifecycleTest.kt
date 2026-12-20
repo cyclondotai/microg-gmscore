@@ -1076,6 +1076,488 @@ class GeofenceLifecycleTest {
 
     // endregion
 
+    // region cyclon#4444: Indoor confirmation, per-fence probe budget, and stats diagnostics
+
+    private fun Harness.indoorFix(
+        latitude: Double = INDOOR_40M_LAT,
+        longitude: Double = HOME_LON,
+        accuracy: Float = 200f,
+        timeMs: Long = 0L,
+        interpolated: Boolean = false,
+    ): GeofenceStepOutcome<String, TestLocation, String> {
+        val loc = TestLocation("fix-$nowMs", latitude, longitude, accuracy, nowMs)
+        return apply(engine.onLocationBatch(OWNER_A.packageName,
+            listOf(GeofenceFix(latitude, longitude, accuracy, true, nowMs, loc, timeMs, interpolated)), nowMs, env))
+    }
+
+    private fun Harness.ambiguousFix(): GeofenceStepOutcome<String, TestLocation, String> =
+        sendFix(latitude = BOUNDARY_90M_LAT, longitude = HOME_LON, accuracy = 30f)
+
+    @Test
+    fun indoorEntryNeedsTwoFreshFixesAfterARestore() {
+        val h = Harness()
+        h.addFence(spec = fenceSpec("home", radius = 150f, transitionTypes = ENTER or EXIT), initialTrigger = ENTER or EXIT)
+        // Wi-Fi 200m at 40m from the center of a 150m fence: too coarse to enter on its own.
+        val first = h.indoorFix()
+        assertTrue(first.deliveries.isEmpty())
+        // Evidence alone is not written to the cache...
+        assertTrue(first.saved.isEmpty())
+        val pending = h.engine.getRecord(OWNER_A.packageName, "home")!!
+        assertEquals(10_000L, pending.state.pendingInsideAtMs)
+        assertNull(pending.state.inside)
+
+        // The manager excludes pending evidence even if another fence caused a cache write.
+        val restarted = Harness().apply { nowMs = 20_000L }
+        assertTrue(restarted.engine.restoreEntry(pending.copy(state = pending.state.durable()), restarted.nowMs, restarted.env))
+        restarted.apply(restarted.engine.reconcile(restarted.nowMs, restarted.env))
+        restarted.nowMs = 26_000L
+        assertTrue(restarted.indoorFix().deliveries.isEmpty())
+        restarted.nowMs = 41_000L
+        val confirmed = restarted.indoorFix()
+        val delivery = confirmed.deliveries.single()
+        assertEquals(ENTER, delivery.transitionType)
+        assertEquals(listOf("home"), delivery.fences)
+        // The confirming fix is the triggering location.
+        assertEquals(TestLocation("fix-41000", INDOOR_40M_LAT, HOME_LON, 200f, 41_000L), delivery.triggeringLocation)
+        assertEquals(GeofenceState(inside = true, enteredAt = 41_000L, enteredViaIndoor = true),
+            restarted.engine.getRecord(OWNER_A.packageName, "home")!!.state)
+        assertEquals(listOf(true), confirmed.saved.map { it.state.inside })
+
+        // Without the restart the same second fix confirms too, and nothing repeats afterwards.
+        h.nowMs = 25_000L
+        assertEquals(listOf(ENTER), h.indoorFix().deliveries.map { it.transitionType })
+        h.nowMs = 85_000L
+        assertTrue(h.indoorFix().deliveries.isEmpty())
+        // An unchanged re-registration keeps the confirmed side.
+        h.addFence(spec = fenceSpec("home", radius = 150f, transitionTypes = ENTER or EXIT), initialTrigger = ENTER or EXIT)
+        h.nowMs = 95_000L
+        assertTrue(h.indoorFix().deliveries.isEmpty())
+        assertEquals(true, h.engine.getRecord(OWNER_A.packageName, "home")!!.state.inside)
+    }
+
+    @Test
+    fun oneAmbiguousFenceDoesNotStarveTheOwnersOtherFences() {
+        val h = Harness()
+        val places = mapOf("home" to (HOME_LAT to HOME_LON), "work" to (FAR_LAT to HOME_LON),
+            "gym" to (37.06 to HOME_LON), "store" to (HOME_LAT to -121.9))
+        h.addFences(specs = places.map { (id, at) -> fenceSpec(id, lat = at.first, lon = at.second) })
+        // 90m from a 100m fence's center with 30m accuracy: ambiguous for that fence, clearly outside the others.
+        fun nearEdgeOf(id: String) = places.getValue(id).let { (lat, lon) ->
+            h.sendFix(latitude = lat - 0.00081, longitude = lon, accuracy = 30f)
+        }
+        fun probeAt(atMs: Long, id: String): List<GeofenceProbeReason> {
+            h.nowMs = atMs
+            return nearEdgeOf(id).probeRequests.map { it.reason }
+        }
+
+        assertEquals(listOf(GeofenceProbeReason.AMBIGUOUS), probeAt(10_000L, "home"))
+        // Home keeps its own 10 minute cooldown.
+        assertTrue(probeAt(20_000L, "home").isEmpty())
+        // Work is not blocked by it, but waits out the owner's 60s spacing.
+        assertTrue(probeAt(30_000L, "work").isEmpty())
+        assertEquals(listOf(GeofenceProbeReason.AMBIGUOUS), probeAt(75_000L, "work"))
+        assertTrue(probeAt(140_000L, "work").isEmpty())
+        assertEquals(listOf(GeofenceProbeReason.AMBIGUOUS), probeAt(145_000L, "gym"))
+        // At most three probes per 10 minutes for the owner, whatever the fences.
+        assertTrue(probeAt(210_000L, "store").isEmpty())
+        assertTrue(probeAt(500_000L, "store").isEmpty())
+        assertEquals(listOf(GeofenceProbeReason.AMBIGUOUS), probeAt(610_000L, "store"))
+        // Home's cooldown has run out, but the owner spacing still applies; then it can probe again.
+        assertTrue(probeAt(620_000L, "home").isEmpty())
+        assertEquals(listOf(GeofenceProbeReason.AMBIGUOUS), probeAt(680_000L, "home"))
+    }
+
+    @Test
+    fun anotherOwnerHasItsOwnProbeBudget() {
+        val h = Harness()
+        h.addFence(spec = fenceSpec("home"))
+        h.addFence(owner = OWNER_B, destination = "pi-b", spec = fenceSpec("home"))
+        val a = h.sendFix(latitude = BOUNDARY_90M_LAT, longitude = HOME_LON, accuracy = 30f)
+        assertEquals(listOf(OWNER_A.packageName), a.probeRequests.map { it.ownerPackage })
+        h.nowMs = 11_000L
+        val b = h.sendFix(ownerPackage = OWNER_B.packageName, latitude = BOUNDARY_90M_LAT, longitude = HOME_LON, accuracy = 30f)
+        assertEquals(listOf(OWNER_B.packageName), b.probeRequests.map { it.ownerPackage })
+    }
+
+    @Test
+    fun statsDescribeWhatThisProcessHasSeenOfAFence() {
+        val h = Harness()
+        val spec = fenceSpec("home", radius = 150f, transitionTypes = ENTER or EXIT)
+        h.addFence(spec = spec, initialTrigger = ENTER or EXIT)
+        assertEquals(mapOf("ambiguousCount" to 0, "pendingConfirm" to false), h.engine.stats(OWNER_A, "home", h.nowMs))
+        // Only the registering owner, and only a fence it holds.
+        assertNull(h.engine.stats(OWNER_A.copy(uid = 1), "home", h.nowMs))
+        assertNull(h.engine.stats(OWNER_B, "home", h.nowMs))
+        assertNull(h.engine.stats(OWNER_A, "work", h.nowMs))
+        assertNull(h.engine.diagnostics(OWNER_A.packageName, "work", h.nowMs))
+
+        h.indoorFix(timeMs = 1_800_000_000_000L)
+        val pending = requireNotNull(h.engine.stats(OWNER_A, "home", h.nowMs))
+        assertEquals(1, pending["ambiguousCount"])
+        assertEquals(true, pending["pendingConfirm"])
+        assertEquals(200f, pending["lastAccuracyM"])
+        assertEquals(40f, pending["lastDistanceM"] as Float, 1f)
+        assertEquals(1_800_000_000_000L, pending["lastFixAt"])
+        assertFalse("inside" in pending)
+        // Pending only while a second fix could still confirm it: not once the window has run out.
+        assertEquals(true, h.engine.stats(OWNER_A, "home", 10_000L + GEOFENCE_INDOOR_CONFIRM_MAX_MS)!!["pendingConfirm"])
+        assertEquals(false, h.engine.stats(OWNER_A, "home", 10_000L + GEOFENCE_INDOOR_CONFIRM_MAX_MS + 1)!!["pendingConfirm"])
+
+        h.nowMs = 30_000L
+        h.indoorFix(timeMs = 1_800_000_020_000L)
+        val entered = requireNotNull(h.engine.stats(OWNER_A, "home", h.nowMs))
+        assertEquals(2, entered["ambiguousCount"])
+        assertEquals(false, entered["pendingConfirm"])
+        assertEquals(true, entered["inside"])
+        assertEquals(1_800_000_020_000L, entered["lastFixAt"])
+
+        // A confident fix updates the last fix but is not ambiguous; a fix without a wall-clock time leaves it out.
+        h.nowMs = 40_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON, accuracy = 8f)
+        val confident = requireNotNull(h.engine.diagnostics(OWNER_A.packageName, "home", h.nowMs))
+        assertEquals(GeofenceDiagnostics(ambiguousCount = 2, lastAccuracyM = 8f, lastDistanceM = 0f), confident)
+        assertFalse("lastFixAt" in h.engine.stats(OWNER_A, "home", h.nowMs)!!)
+
+        // An unchanged re-registration keeps them, a changed one starts over, and removal forgets them.
+        h.addFence(spec = spec, initialTrigger = ENTER or EXIT)
+        assertEquals(confident, h.engine.diagnostics(OWNER_A.packageName, "home", h.nowMs))
+        h.addFence(spec = spec.copy(radius = 200f), initialTrigger = ENTER or EXIT)
+        assertEquals(GeofenceDiagnostics(), h.engine.diagnostics(OWNER_A.packageName, "home", h.nowMs))
+        h.nowMs = 50_000L
+        h.indoorFix()
+        h.removeByIds(OWNER_A, "home")
+        assertNull(h.engine.diagnostics(OWNER_A.packageName, "home", h.nowMs))
+        h.addFence(spec = spec, initialTrigger = ENTER or EXIT)
+        assertEquals(GeofenceDiagnostics(), h.engine.diagnostics(OWNER_A.packageName, "home", h.nowMs))
+    }
+
+    @Test
+    fun evidenceAloneDoesNotRewriteTheCache() {
+        val h = Harness()
+        h.addFence(spec = fenceSpec("home", radius = 150f, transitionTypes = ENTER or EXIT), initialTrigger = ENTER or EXIT)
+        fun record() = h.engine.getRecord(OWNER_A.packageName, "home")!!
+        // The first confident outside fix settles the side: that is written.
+        val outside = h.sendFix(latitude = FAR_LAT, longitude = HOME_LON, accuracy = 10f)
+        assertEquals(listOf(false), outside.saved.map { it.state.inside })
+        // An indoor fix only arms a confirmation, and the GPS fix that contradicts it only starts a hold-off.
+        h.nowMs = 20_000L
+        assertTrue(h.indoorFix().saved.isEmpty())
+        assertEquals(20_000L, record().state.pendingInsideAtMs)
+        h.nowMs = 25_000L
+        assertTrue(h.sendFix(latitude = FAR_LAT, longitude = HOME_LON, accuracy = 10f).saved.isEmpty())
+        assertEquals(25_000L + GEOFENCE_INDOOR_RECHECK_MS, record().state.indoorSuppressedUntilMs)
+        // Indoor fixes noted while suppressed are not written either.
+        h.nowMs = 45_000L
+        assertTrue(h.indoorFix().saved.isEmpty())
+        assertEquals(45_000L, record().state.lastIndoorCandidateAtMs)
+        // The entry indoor evidence confirms once the hold-off is over is written, with how it was entered.
+        h.nowMs = 25_000L + GEOFENCE_INDOOR_RECHECK_MS
+        assertTrue(h.indoorFix().saved.isEmpty())
+        h.nowMs += 20_000L
+        val entered = h.indoorFix()
+        assertEquals(listOf(ENTER), entered.deliveries.map { it.transitionType })
+        assertEquals(listOf(true), entered.saved.map { it.state.inside })
+        assertTrue(entered.saved.single().state.enteredViaIndoor)
+    }
+
+    @Test
+    fun anArrivalFromOutdoorsIsConfirmedIndoorsWithoutGps() {
+        val h = Harness()
+        h.addFence(spec = fenceSpec("cafe", radius = 150f, transitionTypes = ENTER or EXIT), initialTrigger = ENTER or EXIT)
+        // Outdoors, GPS puts the phone 1.1km away.
+        assertEquals(listOf(EXIT), h.sendFix(latitude = FAR_LAT, longitude = HOME_LON, accuracy = 8f).deliveries.map { it.transitionType })
+        // 30s later it is in the cafe. The first Wi-Fi fix asks for GPS, which finds no lock indoors.
+        h.nowMs = 40_000L
+        val first = h.indoorFix()
+        assertTrue(first.deliveries.isEmpty())
+        assertEquals(listOf(GeofenceProbeReason.AMBIGUOUS), first.probeRequests.map { it.reason })
+        // The second one, 20s later, confirms the arrival.
+        h.nowMs = 60_000L
+        val second = h.indoorFix()
+        assertEquals(listOf(ENTER), second.deliveries.map { it.transitionType })
+        assertEquals("fix-60000", second.deliveries.single().triggeringLocation.id)
+    }
+
+    @Test
+    fun aStayKeptOnIndoorEvidenceProbesGpsHalfHourlyOnceOffTrial() {
+        fun indoorHours(enterIndoors: Boolean): Pair<List<Long>, Long?> {
+            val h = Harness()
+            h.addFence(spec = fenceSpec("home", radius = 150f, transitionTypes = ENTER or EXIT, responsiveness = 60_000),
+                initialTrigger = ENTER or EXIT)
+            if (!enterIndoors) {
+                // Arrives on a confident GPS fix at the door.
+                assertEquals(listOf(ENTER), h.sendFix(latitude = HOME_LAT, longitude = HOME_LON, accuracy = 8f).deliveries.map { it.transitionType })
+            }
+            // Then two hours indoors: Wi-Fi 40m from the center with 200m accuracy every 30s, GPS never better.
+            val probes = mutableListOf<Long>()
+            for (t in 40_000L..7_240_000L step 30_000L) {
+                h.nowMs = t
+                val outcome = h.indoorFix()
+                if (outcome.probeRequests.any { it.reason == GeofenceProbeReason.AMBIGUOUS }) probes += t
+            }
+            assertEquals(true, h.engine.getRecord(OWNER_A.packageName, "home")!!.state.inside)
+            return probes to h.activeSamplers[OWNER_A.packageName]?.plan?.intervalMs
+        }
+        // Entered on GPS: indoor evidence confirms the stay, so GPS is asked every 30 minutes, not every 10, and
+        // the sampler runs at the fence's responsiveness instead of the boundary rate.
+        val (confident, confidentInterval) = indoorHours(enterIndoors = false)
+        assertEquals(listOf(40_000L, 1_840_000L, 3_640_000L, 5_440_000L, 7_240_000L), confident)
+        assertEquals(60_000L, confidentInterval)
+        // Entered on Wi-Fi at 70s: on trial for 15 minutes, with the ordinary cooldown, then the same.
+        val (indoors, indoorsInterval) = indoorHours(enterIndoors = true)
+        assertEquals(listOf(40_000L, 640_000L, 2_440_000L, 4_240_000L, 6_040_000L), indoors)
+        assertEquals(60_000L, indoorsInterval)
+    }
+
+    @Test
+    fun anOutsideReadingDuringTheFirstPauseCannotPostponeARealArrival() {
+        val h = Harness()
+        h.addFence(spec = fenceSpec("home", radius = 150f, transitionTypes = ENTER or EXIT))
+        fun outside(at: Long) {
+            h.nowMs = at
+            h.sendFix(latitude = 37.00167, longitude = HOME_LON, accuracy = 8f)
+        }
+        h.indoorFix()
+        outside(13_000)
+        h.nowMs = 33_000
+        h.indoorFix()
+        outside(48_000)
+        for (t in 70_000L..130_000L step 20_000L) {
+            h.nowMs = t
+            assertTrue(h.indoorFix().deliveries.isEmpty())
+        }
+        h.nowMs = 150_000
+        assertEquals(GeofenceProbeReason.AMBIGUOUS, h.indoorFix().probeRequests.single().reason)
+        h.nowMs = 170_000
+        assertEquals(listOf(ENTER), h.indoorFix().deliveries.map { it.transitionType })
+    }
+
+    @Test
+    fun aRecheckDelayedByOwnerSpacingCanContradictWifiBeforeEnter() {
+        val h = Harness()
+        h.addFences(specs = listOf(fenceSpec("home", radius = 150f), fenceSpec("other", lat = FAR_LAT)))
+        h.indoorFix()
+        h.nowMs = 13_000
+        h.sendFix(latitude = 37.00167, longitude = HOME_LON, accuracy = 8f)
+        h.nowMs = 80_000
+        assertEquals(setOf("other"), h.indoorFix(latitude = FAR_LAT + 0.00081, accuracy = 30f)
+            .probeRequests.single().charge!!.previous.keys)
+        h.nowMs = 133_000
+        assertTrue(h.indoorFix().probeRequests.isEmpty())
+        h.nowMs = 149_000
+        val recheck = h.indoorFix()
+        assertEquals(setOf("home"), recheck.probeRequests.single().charge!!.previous.keys)
+        assertTrue(recheck.deliveries.isEmpty())
+        h.nowMs = 153_000
+        assertTrue(h.sendFix(latitude = 37.00167, longitude = HOME_LON, accuracy = 8f).deliveries.isEmpty())
+        assertTrue(h.deliveries.isEmpty())
+    }
+
+    @Test
+    fun aFullOwnerBudgetDefersTheRecheckWithoutLockingOutAnArrival() {
+        val h = Harness()
+        h.addFences(specs = listOf(fenceSpec("home", radius = 150f), fenceSpec("a", lat = FAR_LAT),
+            fenceSpec("b", lat = VERY_FAR_LAT)))
+        h.indoorFix()
+        h.nowMs = 13_000
+        h.sendFix(latitude = 37.00167, longitude = HOME_LON, accuracy = 8f)
+        h.nowMs = 70_000
+        h.indoorFix(latitude = FAR_LAT + 0.00081, accuracy = 30f)
+        h.nowMs = 130_000
+        h.indoorFix(latitude = VERY_FAR_LAT + 0.00081, accuracy = 30f)
+        assertEquals(3, h.probes.size)
+        for (t in listOf(133_000L, 149_000L, 193_000L)) {
+            h.nowMs = t
+            assertTrue(h.indoorFix().deliveries.isEmpty())
+        }
+        h.nowMs = 213_000
+        assertEquals(listOf(ENTER), h.indoorFix().deliveries.map { it.transitionType })
+        assertEquals(3, h.probes.size)
+    }
+
+    @Test
+    fun lateStayProbeExitGetsARecheckButAnUnrelatedExitDoesNot() {
+        fun exitAfter(delayMs: Long): Long {
+            val h = Harness()
+            h.addFence(spec = fenceSpec("home", radius = 150f, transitionTypes = ENTER or EXIT))
+            h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+            h.nowMs = 3_600_000
+            assertEquals(GeofenceProbeReason.AMBIGUOUS, h.indoorFix().probeRequests.single().reason)
+            h.nowMs += delayMs
+            val exit = h.sendFix(latitude = 37.00167, longitude = HOME_LON, accuracy = 8f)
+            assertEquals(listOf(EXIT), exit.deliveries.map { it.transitionType })
+            return h.engine.getRecord(OWNER_A.packageName, "home")!!.state.indoorSuppressedUntilMs
+        }
+        // 50 ms dispatch time plus 9.97 seconds to acquire the fix.
+        assertEquals(3_610_020L + GEOFENCE_INDOOR_RECHECK_MS, exitAfter(10_020))
+        assertEquals(0L, exitAfter(15_001))
+    }
+
+    @Test
+    fun aRecheckIsChargedOnceAndDoesNotBypassTheOwnerCap() {
+        val budget = GeofenceProbeBudget()
+        val state = GeofenceState(inside = false, indoorSuppressedUntilMs = 130_000L)
+        assertNotNull(budget.tryAcquire(1_000L, listOf("shop")))
+        assertNotNull(budget.tryAcquire(61_000L, listOf("other")))
+        assertFalse(budget.canRecheck("shop", state, 129_999L))
+        assertTrue(budget.canRecheck("shop", state, 130_000L))
+        val charge = requireNotNull(budget.tryAcquire(130_000L, listOf("shop")) { 0L })
+        assertFalse(budget.canRecheck("shop", state, 131_000L))
+        assertFalse(budget.ownerReady(200_000L))
+        budget.release(charge)
+        assertTrue(budget.canRecheck("shop", state, 131_000L))
+        assertTrue(budget.ownerReady(200_000L))
+    }
+
+    @Test
+    fun aDriftingBlendDoesNotSpendTheRecheckOrPolluteDiagnostics() {
+        val h = Harness()
+        h.addFence(spec = fenceSpec("home", radius = 150f))
+        h.indoorFix()
+        h.nowMs += 3_000L
+        h.sendFix(latitude = FAR_LAT, longitude = HOME_LON, accuracy = 10f)
+        h.nowMs += GEOFENCE_INDOOR_RECHECK_MS
+        assertTrue(h.indoorFix().probeRequests.isNotEmpty())
+        h.nowMs += 3_000L
+        h.sendFix(latitude = FAR_LAT, longitude = HOME_LON, accuracy = 10f)
+        h.nowMs += GEOFENCE_CONFIRMATION_COOLDOWN_MS
+        val before = h.engine.diagnostics(OWNER_A.packageName, "home", h.nowMs)
+        assertTrue(h.indoorFix(latitude = 37.00135, accuracy = 350f, interpolated = true).probeRequests.isEmpty())
+        assertEquals(before, h.engine.diagnostics(OWNER_A.packageName, "home", h.nowMs))
+        assertTrue(h.indoorFix().probeRequests.isEmpty())
+    }
+
+    @Test
+    fun anInterpolatedFixNeitherStartsNorCompletesAnIndoorEntry() {
+        val h = Harness()
+        h.addFence(spec = fenceSpec("home", radius = 150f, transitionTypes = ENTER or EXIT), initialTrigger = ENTER or EXIT)
+        fun pendingAt() = h.engine.getRecord(OWNER_A.packageName, "home")!!.state.pendingInsideAtMs
+        assertTrue(h.indoorFix(interpolated = true).deliveries.isEmpty())
+        assertEquals(0L, pendingAt())
+        h.nowMs = 25_000L
+        assertTrue(h.indoorFix().deliveries.isEmpty())
+        assertEquals(25_000L, pendingAt())
+        h.nowMs = 40_000L
+        assertTrue(h.indoorFix(interpolated = true).deliveries.isEmpty())
+        assertNull(h.engine.getRecord(OWNER_A.packageName, "home")!!.state.inside)
+        h.nowMs = 45_000L
+        assertEquals(listOf(ENTER), h.indoorFix().deliveries.map { it.transitionType })
+    }
+
+    @Test
+    fun staggeredFencesAtOnePlaceSettleToOneProbePerTenMinutes() {
+        val h = Harness()
+        val probes = mutableListOf<Long>()
+        // Three 100m fences around one place, added 70s apart; the phone sits 90m out with 30m accuracy.
+        for (t in 10_000L..3_810_000L step 10_000L) {
+            h.nowMs = t
+            when (t) {
+                10_000L -> h.addFence(spec = fenceSpec("a"))
+                80_000L -> h.addFence(spec = fenceSpec("b"))
+                150_000L -> h.addFence(spec = fenceSpec("c"))
+            }
+            val reasons = h.ambiguousFix().probeRequests.map { it.reason }
+            if (GeofenceProbeReason.AMBIGUOUS in reasons) probes += t
+        }
+        // Each new fence gets its first probe, which also charges the others it is judged against...
+        assertEquals(listOf(10_000L, 80_000L, 150_000L), probes.take(3))
+        // ...so they share one probe per 10 minutes from then on instead of taking turns at three.
+        assertEquals(listOf(750_000L, 1_350_000L, 1_950_000L, 2_550_000L, 3_150_000L, 3_750_000L), probes.drop(3))
+    }
+
+    @Test
+    fun removingTheLastFenceKeepsTheOwnersProbeCap() {
+        val h = Harness()
+        fun probesWithOnlyFence(at: Long, id: String): Boolean {
+            h.nowMs = at
+            h.addFence(spec = fenceSpec(id))
+            val probed = h.ambiguousFix().probeRequests.isNotEmpty()
+            h.removeByIds(OWNER_A, id)
+            assertFalse(h.engine.hasOwner(OWNER_A.packageName))
+            return probed
+        }
+        assertTrue(probesWithOnlyFence(10_000L, "one"))
+        // A new fence right after the owner's last one went away still waits out the owner's spacing...
+        assertFalse(probesWithOnlyFence(20_000L, "two"))
+        assertTrue(probesWithOnlyFence(70_000L, "two"))
+        assertTrue(probesWithOnlyFence(130_000L, "three"))
+        // ...and its cap of three per 10 minutes.
+        assertFalse(probesWithOnlyFence(190_000L, "four"))
+        assertFalse(probesWithOnlyFence(609_999L, "four"))
+        assertTrue(probesWithOnlyFence(610_000L, "four"))
+        // A removed fence's own cooldown is forgotten with it.
+        assertTrue(probesWithOnlyFence(670_000L, "one"))
+    }
+
+    @Test
+    fun aProbeThatIsNeverDispatchedSpendsNoBudget() {
+        val h = Harness()
+        h.addFence(spec = fenceSpec("home"))
+        val first = h.ambiguousFix().probeRequests.single()
+        assertEquals(setOf("home"), first.charge!!.previous.keys)
+        // The manager could not run it (a probe was already in flight) and gives the budget back.
+        h.engine.releaseProbe(first)
+        h.nowMs = 15_000L
+        val retry = h.ambiguousFix().probeRequests.single()
+        assertEquals(GeofenceProbeReason.AMBIGUOUS, retry.reason)
+        // A dispatched one keeps its cost, and a probe without a charge gives nothing back.
+        h.engine.releaseProbe(GeofenceProbeRequest(OWNER_A.packageName, GeofenceProbeReason.DWELL_CONFIRMATION))
+        h.nowMs = 80_000L
+        assertTrue(h.ambiguousFix().probeRequests.isEmpty())
+        h.nowMs = 615_000L
+        assertEquals(1, h.ambiguousFix().probeRequests.size)
+    }
+
+    @Test
+    fun indoorDwellRetriesStartAtTrialEndAndStopOnceTheScheduleIsSpent() {
+        val h = Harness()
+        h.addFence(spec = fenceSpec("home", radius = 150f, loiteringDelay = 30_000))
+        h.indoorFix()
+        h.nowMs = 25_000L
+        assertEquals(listOf(ENTER), h.indoorFix().deliveries.map { it.transitionType })
+        assertEquals(925_000L, h.scheduledDeadlineMs)
+        val dwellProbes = mutableListOf<Long>()
+        var wakes = 0
+        while (h.scheduledDeadlineMs != null && wakes++ < 20) {
+            val wake = h.fireDeadline()
+            assertTrue(wake.deliveries.isEmpty())
+            if (wake.probeRequests.any { it.reason == GeofenceProbeReason.DWELL_CONFIRMATION }) dwellProbes += h.nowMs
+            // Indoors every fix stays ambiguous: none of them confirms the dwell or restarts the schedule.
+            h.nowMs += 1_000L
+            assertTrue(h.indoorFix(latitude = 37.00135, accuracy = 30f).deliveries.isEmpty())
+        }
+        assertEquals(listOf(925_000L, 940_000L, 970_000L, 1_030_000L, 1_150_000L), dwellProbes)
+        assertNull(h.scheduledDeadlineMs)
+        // A clearer fix later still confirms the stay.
+        h.nowMs = 1_200_000L
+        h.sendFix(latitude = HOME_LAT, longitude = HOME_LON, accuracy = 10f)
+        assertEquals(listOf(ENTER, DWELL), h.deliveries.map { it.transitionType })
+    }
+
+    @Test
+    fun rollbackRestoresTheReplacedFencesDiagnostics() {
+        val h = Harness()
+        val spec = fenceSpec("home", radius = 150f, transitionTypes = ENTER or EXIT)
+        h.addFence(spec = spec, initialTrigger = ENTER or EXIT)
+        h.indoorFix(timeMs = 1_800_000_000_000L)
+        val before = requireNotNull(h.engine.diagnostics(OWNER_A.packageName, "home", h.nowMs))
+        assertEquals(1, before.ambiguousCount)
+        // A changed re-registration starts over; then the binding fails and the add is rolled back.
+        val replaced = h.addFence(spec = spec.copy(latitude = FAR_LAT), initialTrigger = ENTER or EXIT) as GeofenceAddResult.Accepted
+        assertEquals(GeofenceDiagnostics(), h.engine.diagnostics(OWNER_A.packageName, "home", h.nowMs))
+        h.apply(h.engine.rollbackAdd(OWNER_A.packageName, replaced.previousEntries, h.nowMs, h.env, replaced.previousDiagnostics))
+        assertEquals(before, h.engine.diagnostics(OWNER_A.packageName, "home", h.nowMs))
+        assertEquals(true, h.engine.stats(OWNER_A, "home", h.nowMs)!!["pendingConfirm"])
+        // A fence that was new is dropped with whatever it had seen.
+        val added = h.addFence(spec = fenceSpec("work")) as GeofenceAddResult.Accepted
+        assertTrue(added.previousDiagnostics.isEmpty())
+        h.apply(h.engine.rollbackAdd(OWNER_A.packageName, added.previousEntries, h.nowMs, h.env, added.previousDiagnostics))
+        assertNull(h.engine.diagnostics(OWNER_A.packageName, "work", h.nowMs))
+        assertEquals(before, h.engine.diagnostics(OWNER_A.packageName, "home", h.nowMs))
+    }
+
+    // endregion
+
     companion object {
         private const val ENTER = Geofence.GEOFENCE_TRANSITION_ENTER
         private const val EXIT = Geofence.GEOFENCE_TRANSITION_EXIT
@@ -1087,6 +1569,8 @@ class GeofenceLifecycleTest {
         private const val HOME_LON = -122.0
         // ~90m north of HOME_LAT (1 degree lat ≈ 111.195 km).
         private const val BOUNDARY_90M_LAT = 37.00081
+        // ~40m north of HOME_LAT.
+        private const val INDOOR_40M_LAT = 37.00036
         // ~1.1 km north of HOME_LAT.
         private const val FAR_LAT = 37.01
         // ~5.5 km north of HOME_LAT.

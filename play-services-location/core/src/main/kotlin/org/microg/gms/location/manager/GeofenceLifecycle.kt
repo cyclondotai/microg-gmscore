@@ -27,6 +27,15 @@ private val TRANSIENT_CANCEL_BACKOFF_MS = longArrayOf(5_000L, 15_000L, 60_000L, 
 private val BLOCKED_RECOVERY_BACKOFF_MS = longArrayOf(15_000L, 60_000L, 300_000L, 900_000L)
 private val DWELL_PROBE_BACKOFF_MS = longArrayOf(15_000L, 30_000L, 60_000L, 120_000L)
 
+// Charging precedes dispatch and the final fix may arrive as GPS is being stopped.
+// This allowance only associates an exit with the probe, never extends GPS acquisition.
+private const val PROBE_DELIVERY_SLACK_MS = 5_000L
+
+/** Owner-wide safety cap on high-accuracy probes, on top of each fence's own cooldown. */
+internal const val GEOFENCE_PROBE_WINDOW_MS = 600_000L
+internal const val GEOFENCE_PROBE_MAX_PER_WINDOW = 3
+internal const val GEOFENCE_PROBE_MIN_SPACING_MS = 60_000L
+
 internal data class GeofenceOwner(
     val packageName: String,
     val uid: Int,
@@ -51,7 +60,115 @@ internal data class GeofenceFix<L>(
     val hasAccuracy: Boolean,
     val elapsedMs: Long,
     val raw: L,
+    /** Wall-clock time of the fix, 0 when unknown. Only reported in diagnostics. */
+    val timeMs: Long = 0L,
+    /** Blended from two real fixes by the network provider: never indoor evidence of its own. */
+    val interpolated: Boolean = false,
 )
+
+/**
+ * In-memory evidence about one fence since it was registered in this process. Never persisted:
+ * it describes what this service has seen, not the fence's state.
+ */
+internal data class GeofenceDiagnostics(
+    val ambiguousCount: Int = 0,
+    val lastAccuracyM: Float? = null,
+    val lastDistanceM: Float? = null,
+    /** Wall clock, 0 when unknown. */
+    val lastFixAtMs: Long = 0L,
+    val pendingConfirm: Boolean = false,
+) {
+    /**
+     * The fields of the `ai.cyclon.core.GEOFENCES_V1` `stats` reply, in Bundle types (Int, Float, Long, Boolean).
+     * A value that is unknown is left out rather than sent as 0 or NaN.
+     */
+    fun statsFields(inside: Boolean?): Map<String, Any> = buildMap {
+        put("ambiguousCount", ambiguousCount)
+        lastAccuracyM?.takeIf { it.isFinite() }?.let { put("lastAccuracyM", it) }
+        lastDistanceM?.takeIf { it.isFinite() }?.let { put("lastDistanceM", it) }
+        if (lastFixAtMs > 0L) put("lastFixAt", lastFixAtMs)
+        put("pendingConfirm", pendingConfirm)
+        inside?.let { put("inside", it) }
+    }
+}
+
+/** What one high-accuracy probe spent: its time and each charged fence's previous cooldown stamp. */
+internal data class GeofenceProbeCharge(val atMs: Long, val previous: Map<String, Long?>)
+
+/**
+ * High-accuracy probe budget of one owner: each fence has its own cooldown ([geofenceProbeCooldownMs]), so a
+ * fence that stays ambiguous (indoors at home) cannot starve the owner's other fences,
+ * while the owner as a whole gets at most [GEOFENCE_PROBE_MAX_PER_WINDOW] probes per
+ * [GEOFENCE_PROBE_WINDOW_MS], [GEOFENCE_PROBE_MIN_SPACING_MS] apart. The owner-wide history outlives the
+ * owner's fences, so removing and adding fences cannot reset it.
+ */
+internal class GeofenceProbeBudget {
+    private val lastProbeByFence = HashMap<String, Long>()
+    private val recent = ArrayDeque<Long>()
+
+    fun fenceReady(nowMs: Long, fenceId: String, cooldownMs: Long = GEOFENCE_CONFIRMATION_COOLDOWN_MS): Boolean =
+        geofenceCanProbe(nowMs, lastProbeByFence[fenceId], cooldownMs)
+
+    // Compare receipt times on both sides. A fresh GPS measurement can predate the
+    // charge when it follows a delayed network scan.
+    fun recentlyProbedStay(fenceId: String, enteredAt: Long, nowMs: Long): Boolean {
+        val chargedAt = lastProbeByFence[fenceId] ?: return false
+        return chargedAt > enteredAt && nowMs - chargedAt in 0L..(GEOFENCE_CONFIRMATION_DURATION_MS + PROBE_DELIVERY_SLACK_MS)
+    }
+
+    // A probe that found the device outside cannot also check the next arrival. Permit one
+    // recheck after the pause, still subject to owner spacing and cap. A new charge consumes it.
+    fun canRecheck(fenceId: String, state: GeofenceState, elapsedMs: Long): Boolean {
+        val until = state.indoorSuppressedUntilMs
+        return until > 0L && elapsedMs >= until && (lastProbeByFence[fenceId] ?: return false) < until
+    }
+
+    fun spacingLimited(nowMs: Long): Boolean =
+        recent.lastOrNull()?.let { nowMs - it < GEOFENCE_PROBE_MIN_SPACING_MS } == true
+
+    fun ownerReady(nowMs: Long): Boolean {
+        while (recent.isNotEmpty() && nowMs - recent.first() >= GEOFENCE_PROBE_WINDOW_MS) recent.removeFirst()
+        return recent.size < GEOFENCE_PROBE_MAX_PER_WINDOW && !spacingLimited(nowMs)
+    }
+
+    /**
+     * Spends one probe when one of [fenceIds] is out of its cooldown ([cooldownMs] of each) and the owner is
+     * under its cap, and charges all of [fenceIds]: the one fix the probe returns is judged against each of
+     * them. Returns null, and spends nothing, otherwise.
+     */
+    fun tryAcquire(
+        nowMs: Long,
+        fenceIds: Collection<String>,
+        cooldownMs: (String) -> Long = { GEOFENCE_CONFIRMATION_COOLDOWN_MS },
+    ): GeofenceProbeCharge? {
+        if (fenceIds.none { fenceReady(nowMs, it, cooldownMs(it)) } || !ownerReady(nowMs)) return null
+        val previous = fenceIds.associateWith { lastProbeByFence[it] }
+        for (id in fenceIds) lastProbeByFence[id] = nowMs
+        recent.addLast(nowMs)
+        return GeofenceProbeCharge(nowMs, previous)
+    }
+
+    /** Gives back a [charge] whose probe never ran. Later charges of the same fences are kept. */
+    fun release(charge: GeofenceProbeCharge) {
+        for ((id, previous) in charge.previous) {
+            if (lastProbeByFence[id] != charge.atMs) continue
+            if (previous == null) lastProbeByFence.remove(id) else lastProbeByFence[id] = previous
+        }
+        val index = recent.lastIndexOf(charge.atMs)
+        if (index >= 0) recent.removeAt(index)
+    }
+
+    /** Forgets the cooldowns of fences that are gone; the owner-wide history stays. */
+    fun retain(fenceIds: Set<String>) {
+        lastProbeByFence.keys.retainAll(fenceIds)
+    }
+
+    /** True when nothing in this budget still limits a probe at [nowMs]: it can be dropped. */
+    fun isIdle(nowMs: Long): Boolean {
+        lastProbeByFence.values.removeAll { geofenceCanProbe(nowMs, it, GEOFENCE_INDOOR_STAY_PROBE_COOLDOWN_MS) }
+        return lastProbeByFence.isEmpty() && ownerReady(nowMs) && recent.isEmpty()
+    }
+}
 
 internal data class GeofenceRecord<P, F>(
     val owner: GeofenceOwner,
@@ -94,6 +211,8 @@ internal data class GeofenceProbeRequest(
     val ownerPackage: String,
     val reason: GeofenceProbeReason,
     val targetElapsedMs: Long? = null,
+    /** The budget this probe spent; give it back with [GeofenceLifecycleEngine.releaseProbe] if it never runs. */
+    val charge: GeofenceProbeCharge? = null,
 )
 
 internal data class GeofenceSamplerRequest(
@@ -129,6 +248,8 @@ internal sealed class GeofenceAddResult<P, L, F> {
     data class Accepted<P, L, F>(
         val outcome: GeofenceStepOutcome<P, L, F>,
         val previousEntries: Map<String, GeofenceRecord<P, F>?>,
+        /** Diagnostics of replaced fences, for [GeofenceLifecycleEngine.rollbackAdd]. */
+        val previousDiagnostics: Map<String, GeofenceDiagnostics> = emptyMap(),
     ) : GeofenceAddResult<P, L, F>()
 }
 
@@ -222,7 +343,6 @@ internal class GeofenceLifecycleEngine<P, L, F>(
     private val distanceMeters: (Double, Double, Double, Double) -> Float = ::haversineDistanceMeters,
 ) {
     private data class OwnerRuntime<L>(
-        var lastProbeMs: Long? = null,
         var lastFix: GeofenceFix<L>? = null,
         var motion: GeofenceMotion? = null,
         var firstFix: Boolean = false,
@@ -249,6 +369,9 @@ internal class GeofenceLifecycleEngine<P, L, F>(
 
     private val entries = LinkedHashMap<Pair<String, String>, GeofenceRecord<P, F>>()
     private val runtimes = mutableMapOf<String, OwnerRuntime<L>>()
+    private val diagnostics = HashMap<Pair<String, String>, GeofenceDiagnostics>()
+    // By owner package. Kept apart from the runtimes, which go with the owner's last fence.
+    private val probeBudgets = HashMap<String, GeofenceProbeBudget>()
     private var globalBlocked: Boolean = false
     private var globalRecoveryAttempts: Int = 0
     private var globalRecoveryRetryAtMs: Long? = null
@@ -260,6 +383,24 @@ internal class GeofenceLifecycleEngine<P, L, F>(
     fun getRecord(ownerPackage: String, requestId: String): GeofenceRecord<P, F>? = entries[ownerPackage to requestId]
 
     fun allRecords(): List<GeofenceRecord<P, F>> = entries.values.toList()
+
+    /** What this process has seen of [requestId] as of [nowMs]; null when [ownerPackage] holds no such fence. */
+    fun diagnostics(ownerPackage: String, requestId: String, nowMs: Long): GeofenceDiagnostics? {
+        val record = entries[ownerPackage to requestId] ?: return null
+        return (diagnostics[record.key] ?: GeofenceDiagnostics()).copy(pendingConfirm = geofenceIndoorPending(record.state, nowMs))
+    }
+
+    /** The `stats` reply fields for [owner]'s fence [requestId], or null when that owner (package and uid) holds none. */
+    fun stats(owner: GeofenceOwner, requestId: String, nowMs: Long): Map<String, Any>? {
+        val record = entries[owner.packageName to requestId]?.takeIf { it.owner.uid == owner.uid } ?: return null
+        return diagnostics(owner.packageName, requestId, nowMs)?.statsFields(record.state.inside)
+    }
+
+    /** Gives back the budget of a [probe] that was not dispatched, so it does not cost a 10 minute cooldown. */
+    fun releaseProbe(probe: GeofenceProbeRequest) {
+        val charge = probe.charge ?: return
+        probeBudgets[probe.ownerPackage]?.release(charge)
+    }
 
     fun restoreEntry(record: GeofenceRecord<P, F>, nowMs: Long, env: GeofenceEnvironment): Boolean {
         if (isExpired(record.spec, nowMs)) return false
@@ -318,6 +459,7 @@ internal class GeofenceLifecycleEngine<P, L, F>(
         }
 
         val before = replacementIds.associateWith { entries[owner.packageName to it] }
+        val replacedDiagnostics = HashMap<String, GeofenceDiagnostics>()
         val savedByKey = LinkedHashMap<Pair<String, String>, GeofenceRecord<P, F>>()
         var anyChangedReplacement = false
         for ((spec, payload) in fences) {
@@ -328,6 +470,7 @@ internal class GeofenceLifecycleEngine<P, L, F>(
                 anyChangedReplacement = true
             }
             val nextState = if (preserve) previous!!.state else GeofenceState()
+            if (!preserve) diagnostics.remove(key)?.let { replacedDiagnostics[spec.requestId] = it }
             val record = GeofenceRecord(owner, destination, spec, initialTrigger, payload, nextState)
             entries[key] = record
             savedByKey[key] = record
@@ -352,7 +495,7 @@ internal class GeofenceLifecycleEngine<P, L, F>(
             removedKeys = removedKeys,
             allowImmediateRecovery = true,
         )
-        return GeofenceAddResult.Accepted(outcome, before)
+        return GeofenceAddResult.Accepted(outcome, before, replacedDiagnostics)
     }
 
     fun rollbackAdd(
@@ -360,6 +503,7 @@ internal class GeofenceLifecycleEngine<P, L, F>(
         previousEntries: Map<String, GeofenceRecord<P, F>?>,
         nowMs: Long,
         env: GeofenceEnvironment,
+        previousDiagnostics: Map<String, GeofenceDiagnostics> = emptyMap(),
     ): GeofenceStepOutcome<P, L, F> {
         val saved = mutableListOf<GeofenceRecord<P, F>>()
         val removed = mutableListOf<Pair<String, String>>()
@@ -368,6 +512,7 @@ internal class GeofenceLifecycleEngine<P, L, F>(
             entries.remove(key)
             if (previous != null && !isExpired(previous.spec, nowMs)) {
                 entries[key] = previous
+                previousDiagnostics[id]?.let { diagnostics[key] = it }
                 saved += previous
             } else {
                 removed += key
@@ -508,16 +653,17 @@ internal class GeofenceLifecycleEngine<P, L, F>(
         val deliveries = mutableListOf<GeofenceDelivery<P, L, F>>()
         val savedByKey = LinkedHashMap<Pair<String, String>, GeofenceRecord<P, F>>()
 
-        var needsProbe = false
-        var approachTarget: Long? = null
+        val budget = probeBudgets.getOrPut(ownerPackage) { GeofenceProbeBudget() }
+        val ambiguousFences = LinkedHashMap<String, Long>()
+        val approachTargets = LinkedHashMap<String, Long>()
         val orderedFixes = fixes.sortedBy { it.elapsedMs }
         for (fix in orderedFixes) {
-            if (!isValidAndFreshFix(fix, nowMs)) continue
+            if (fix.interpolated || !isValidAndFreshFix(fix, nowMs)) continue
             if (fix.elapsedMs <= rt.lastAcceptedFixElapsedMs) continue
             if (fix.elapsedMs < rt.minFixElapsedMs) continue
 
-            needsProbe = false
-            approachTarget = null
+            ambiguousFences.clear()
+            approachTargets.clear()
             rt.firstFix = rt.lastFix == null
             rt.motion = GeofenceMotion.between(rt.lastFix, fix)
             rt.lastAcceptedFixElapsedMs = fix.elapsedMs
@@ -537,10 +683,23 @@ internal class GeofenceLifecycleEngine<P, L, F>(
                     continue
                 }
                 val distance = distanceMeters(fix.latitude, fix.longitude, entry.spec.latitude, entry.spec.longitude)
-                needsProbe = needsProbe || geofenceNeedsConfirmation(distance, fix.accuracy, entry.spec.radius, entry.state)
+                recordDiagnostics(entry, fix, distance)
+                var deferForRecheck = false
+                if (geofenceNeedsConfirmation(distance, fix.accuracy, entry.spec.radius, entry.state, fix.elapsedMs)) {
+                    val recheck = budget.canRecheck(entry.spec.requestId, entry.state, fix.elapsedMs) &&
+                        geofenceIndoorCandidate(distance, fix.accuracy, entry.spec.radius)
+                    // Start the pair on the fix that can actually request GPS. Wait out
+                    // owner spacing, but never block arrivals for the whole ten-minute cap.
+                    deferForRecheck = recheck && !budget.ownerReady(nowMs) &&
+                        (budget.spacingLimited(nowMs) ||
+                            fix.elapsedMs - entry.state.indoorSuppressedUntilMs < GEOFENCE_PROBE_MIN_SPACING_MS)
+                    ambiguousFences[entry.spec.requestId] = if (recheck) 0L else {
+                        geofenceProbeCooldownMs(distance, fix.accuracy, entry.spec.radius, entry.state, fix.elapsedMs)
+                    }
+                }
                 if (entry.state.inside != true) {
                     val approach = rt.motion?.approach(fix, entry.spec, nowMs)
-                    approach?.probeTargetMs?.let { approachTarget = minOf(approachTarget ?: Long.MAX_VALUE, it) }
+                    approach?.probeTargetMs?.let { approachTargets[entry.spec.requestId] = it }
                     // The owner may have spent its GPS budget on another, larger fence.
                     // Keep accepting passive fixes even if the next pair is too close to infer speed.
                     if (approach?.imminent == true && entry.spec.loiteringDelay > 0 &&
@@ -557,6 +716,9 @@ internal class GeofenceLifecycleEngine<P, L, F>(
                     entry.spec.transitionTypes,
                     entry.initialTrigger,
                     entry.spec.loiteringDelay,
+                    deferForRecheck = deferForRecheck,
+                    recentStayProbe = entry.state.inside == true &&
+                        budget.recentlyProbedStay(entry.spec.requestId, entry.state.enteredAt, nowMs),
                 )
                 if (step.state != entry.state) {
                     if (step.state.dwellArmed && entry.state.inside != true && fix.elapsedMs < rt.fastUntilMs) {
@@ -564,7 +726,10 @@ internal class GeofenceLifecycleEngine<P, L, F>(
                     }
                     val updated = entry.copy(state = step.state)
                     entries[entry.key] = updated
-                    savedByKey[entry.key] = updated
+                    // Evidence alone (a pending indoor fix, the last outside fix) is not worth rewriting the cache.
+                    if (step.state.durable() != entry.state.durable() || entry.key in savedByKey) {
+                        savedByKey[entry.key] = updated
+                    }
                 }
                 for (transition in step.transitions) {
                     grouped.getOrPut(entry.destination to transition) { mutableListOf() }.add(entry.payload)
@@ -576,15 +741,17 @@ internal class GeofenceLifecycleEngine<P, L, F>(
         }
 
         // Only the newest accepted fix can start a probe. Older fixes still contribute transitions.
-        val probe = when {
-            needsProbe -> GeofenceProbeRequest(ownerPackage, GeofenceProbeReason.AMBIGUOUS)
-            approachTarget != null -> GeofenceProbeRequest(ownerPackage, GeofenceProbeReason.APPROACH, approachTarget)
-            else -> null
+        // Each fence pays for its own probes, so a fence in cooldown does not block another's.
+        val ambiguous = budget.tryAcquire(nowMs, ambiguousFences.keys) { ambiguousFences.getValue(it) }
+        val probes = if (ambiguous != null) {
+            listOf(GeofenceProbeRequest(ownerPackage, GeofenceProbeReason.AMBIGUOUS, charge = ambiguous))
+        } else {
+            // Only the fences aiming at the chosen target are charged for it.
+            val ready = approachTargets.filterKeys { budget.fenceReady(nowMs, it) }
+            val target = ready.values.minOrNull()
+            val charge = target?.let { t -> budget.tryAcquire(nowMs, ready.filterValues { it == t }.keys) }
+            if (charge != null) listOf(GeofenceProbeRequest(ownerPackage, GeofenceProbeReason.APPROACH, target, charge)) else emptyList()
         }
-        val probes = if (probe != null && geofenceCanProbe(nowMs, rt.lastProbeMs)) {
-            rt.lastProbeMs = nowMs
-            listOf(probe)
-        } else emptyList()
 
         // Clear dwell probe backoff once all overdue dwells for this owner have resolved.
         val remainingOverdue = entries.values.any { it.owner.packageName == ownerPackage && isOverduePositiveDwell(it, nowMs) }
@@ -820,8 +987,10 @@ internal class GeofenceLifecycleEngine<P, L, F>(
                         probeRequests += GeofenceProbeRequest(pkg, GeofenceProbeReason.DWELL_CONFIRMATION)
                         rt.lastDwellProbeAtMs = nowMs
                         val attemptIndex = if (newlyDue && !retryDue) 0 else rt.dwellProbeAttempts
-                        rt.dwellProbeAttempts = (attemptIndex + 1).coerceAtMost(DWELL_PROBE_BACKOFF_MS.size)
-                        rt.nextDwellProbeAtMs = safeAdd(nowMs, backoffDelay(DWELL_PROBE_BACKOFF_MS, attemptIndex))
+                        rt.dwellProbeAttempts = attemptIndex + 1
+                        // Once the schedule is spent (an indoor stay whose fixes stay ambiguous), stop waking and
+                        // wait for the sampler: a clearer fix, or indoor evidence, confirms the dwell on its own.
+                        rt.nextDwellProbeAtMs = DWELL_PROBE_BACKOFF_MS.getOrNull(attemptIndex)?.let { safeAdd(nowMs, it) }
                     }
                 }
             } else {
@@ -975,6 +1144,7 @@ internal class GeofenceLifecycleEngine<P, L, F>(
             if (entries.remove(key) != null) removedKeys += key
         }
         cleanupEmptyRuntimes()
+        probeBudgets.values.removeAll { it.isIdle(nowMs) }
     }
 
     private fun removeOwnerEntries(ownerPackage: String, removedKeys: MutableList<Pair<String, String>>) {
@@ -987,6 +1157,22 @@ internal class GeofenceLifecycleEngine<P, L, F>(
     private fun cleanupEmptyRuntimes() {
         val activePackages = entries.values.map { it.owner.packageName }.toSet()
         runtimes.keys.retainAll(activePackages)
+        diagnostics.keys.retainAll(entries.keys)
+        for ((pkg, budget) in probeBudgets) {
+            budget.retain(entries.keys.filter { it.first == pkg }.mapTo(HashSet()) { it.second })
+        }
+    }
+
+    private fun recordDiagnostics(entry: GeofenceRecord<P, F>, fix: GeofenceFix<L>, distance: Float) {
+        val previous = diagnostics[entry.key] ?: GeofenceDiagnostics()
+        val ambiguous = geofenceClassify(distance, fix.accuracy, entry.spec.radius, entry.state.inside) ==
+            GeofenceClassification.AMBIGUOUS
+        diagnostics[entry.key] = previous.copy(
+            ambiguousCount = if (ambiguous && previous.ambiguousCount < Int.MAX_VALUE) previous.ambiguousCount + 1 else previous.ambiguousCount,
+            lastAccuracyM = fix.accuracy,
+            lastDistanceM = distance.takeIf { it.isFinite() },
+            lastFixAtMs = fix.timeMs.coerceAtLeast(0L),
+        )
     }
 
     private fun shouldPreserveState(
@@ -1012,7 +1198,12 @@ internal class GeofenceLifecycleEngine<P, L, F>(
         if (entry.state.inside != true || entry.state.dwelled || !entry.state.dwellArmed) return null
         if (entry.spec.transitionTypes and Geofence.GEOFENCE_TRANSITION_DWELL == 0) return null
         if (entry.spec.loiteringDelay <= 0) return null
-        return safeAdd(entry.state.enteredAt, entry.spec.loiteringDelay.toLong())
+        // Continued indoor evidence cannot confirm a positive dwell before trial end. A
+        // measured, confident fix can still settle the stay (and earn dwell) at any time.
+        val delay = if (entry.state.enteredViaIndoor) {
+            maxOf(entry.spec.loiteringDelay.toLong(), GEOFENCE_INDOOR_ENTRY_TRIAL_MS)
+        } else entry.spec.loiteringDelay.toLong()
+        return safeAdd(entry.state.enteredAt, delay)
     }
 
     private fun isOverduePositiveDwell(entry: GeofenceRecord<P, F>, nowMs: Long): Boolean {

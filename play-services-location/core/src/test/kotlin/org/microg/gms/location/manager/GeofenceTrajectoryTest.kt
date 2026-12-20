@@ -65,13 +65,14 @@ class GeofenceTrajectoryTest {
         positionAt: (Long) -> Pair<Double, Double>,
         fixModel: (nowMs: Long, priority: Int, trueX: Double, trueY: Double) -> SimFix?,
         gpsTtffMs: Long = 3_000L,
+        startMs: Long = 0L,
     ): SimResult {
         val states = fences.associate { it.id to GeofenceState() }.toMutableMap()
         val events = mutableListOf<TransitionEvent>()
         val high = mutableListOf<LongRange>()
         val balanced = mutableListOf<Pair<Long, Long>>()
-        var lastProbe: Long? = null
-        var now = 0L
+        val budget = GeofenceProbeBudget()
+        var now = startMs
         var alwaysBalanced = true
         while (now <= durationMs) {
             val (x, y) = positionAt(now)
@@ -91,10 +92,17 @@ class GeofenceTrajectoryTest {
             }
             accept(fix)
             var current = fix
-            if (geofenceCanProbe(now, lastProbe) && fences.any {
-                geofenceNeedsConfirmation(distance(it, fix), fix.accuracyM, it.radiusM, states.getValue(it.id))
-            }) {
-                lastProbe = now
+            val ambiguous = fences.filter {
+                geofenceNeedsConfirmation(distance(it, fix), fix.accuracyM, it.radiusM, states.getValue(it.id), fix.elapsedMs)
+            }.map { it.id }
+            val charge = budget.tryAcquire(now, ambiguous) { id ->
+                val fence = fences.first { it.id == id }
+                val state = states.getValue(id)
+                val d = distance(fence, fix)
+                if (budget.canRecheck(id, state, now) && geofenceIndoorCandidate(d, fix.accuracyM, fence.radiusM)) 0L
+                else geofenceProbeCooldownMs(d, fix.accuracyM, fence.radiusM, state, now)
+            }
+            if (charge != null) {
                 val due = now + gpsTtffMs
                 val (gx, gy) = positionAt(due)
                 val response = if (due <= durationMs && gpsTtffMs <= GEOFENCE_CONFIRMATION_DURATION_MS)
@@ -354,7 +362,7 @@ class GeofenceTrajectoryTest {
     }
 
     @Test
-    fun requestedSmallRadiusAndLargeRadiusThresholdsBehaveDistinctly() {
+    fun requestedSmallAndLargeRadiiShareOneEntryThreshold() {
         // Small 40m radius: enters at center with 25m Wi-Fi, exits promptly at 75m (75 - 25 = 50 > 40).
         val smallResult = runTrajectory(
             fences = listOf(SimFence("cafe", 0.0, 0.0, radiusM = 40f, dwellMs = 20_000, responsivenessMs = 10_000L)),
@@ -365,14 +373,130 @@ class GeofenceTrajectoryTest {
         assertEquals(listOf(1, 4, 2), smallResult.transitionsFor("cafe"))
         assertEquals(0L, smallResult.totalHighAccuracyMs)
 
-        // Side-by-side concentric 80% overlap check:
+        // Side-by-side concentric 80% overlap check: the same 75% threshold enters both at once.
         // At d = 0, accuracy = 111.8m on 100m fence -> overlap 80% (>= 75% -> ENTER).
-        // At d = 0, accuracy = 223.6m on 200m fence -> overlap 80% (< 85% -> AMBIGUOUS, no ENTER until refined).
+        // At d = 0, accuracy = 223.6m on 200m fence -> overlap 80% (>= 75% -> ENTER; the old 85% kept it ambiguous).
         val small80 = geofenceStep(GeofenceState(), 0f, 111.8f, 100f, 1_000L, 7, 5, 30_000)
         assertEquals(listOf(1), small80.transitions)
         val large80 = geofenceStep(GeofenceState(), 0f, 223.6f, 200f, 1_000L, 7, 5, 30_000)
-        assertTrue(large80.transitions.isEmpty())
-        assertEquals(null, large80.state.inside)
+        assertEquals(listOf(1), large80.transitions)
+        assertEquals(true, large80.state.inside)
+    }
+
+    @Test
+    fun indoorAtHomeWithCoarseWifiAndNoGpsEntersAfterTwoFixesAndStaysCalm() {
+        // 150m home fence, sitting 40m from its center indoors for an hour: Wi-Fi only (180..220m), GPS never locks.
+        // Every fix is ambiguous on its own (overlap 46..69%), but its center is always inside the fence.
+        val fence = SimFence("home", 0.0, 0.0, radiusM = 150f, transitions = 3, initial = 3, responsivenessMs = 60_000L)
+        var tick = 0
+        val result = runTrajectory(
+            fences = listOf(fence),
+            durationMs = 3_590_000L,
+            positionAt = { 40.0 to 0.0 },
+            fixModel = { nowMs, priority, tx, ty ->
+                if (priority == Priority.PRIORITY_HIGH_ACCURACY) null
+                else SimFix(tx + (tick % 3 - 1) * 15.0, ty, accuracyM = 180f + (tick++ % 3) * 20f, elapsedMs = nowMs)
+            },
+        )
+        assertEquals(listOf(1), result.transitionsFor("home"))
+        val enter = result.events.single()
+        assertTrue("Entered at ${enter.atMs}", enter.atMs in GEOFENCE_INDOOR_CONFIRM_MIN_MS..60_000L)
+        assertEquals(true, result.finalStates.getValue("home").inside)
+        assertTrue(result.ongoingPlanAlwaysBalanced)
+        // The fence keeps probing only within its own 10 minute cooldown while ambiguous.
+        assertTrue("bursts=${result.highAccuracyBursts}", result.highAccuracyBursts in 1..6)
+        assertTrue(result.maxSingleHighAccuracySpanMs <= GEOFENCE_CONFIRMATION_DURATION_MS)
+    }
+
+    @Test
+    fun oneMultipathSpikeNearAFenceNeverEnters() {
+        // Outside a 100m fence at 400m with good Wi-Fi; every fifth fix jumps into the fence with 150m accuracy.
+        val fence = SimFence("office", 0.0, 0.0, radiusM = 100f, transitions = 3, initial = 3, responsivenessMs = 10_000L)
+        var tick = 0
+        val result = runTrajectory(
+            fences = listOf(fence),
+            durationMs = 1_800_000L,
+            positionAt = { 400.0 to 0.0 },
+            fixModel = { nowMs, priority, tx, ty ->
+                when {
+                    priority == Priority.PRIORITY_HIGH_ACCURACY -> SimFix(tx, ty, accuracyM = 8f, elapsedMs = nowMs)
+                    tick++ % 5 == 4 -> SimFix(50.0, 0.0, accuracyM = 150f, elapsedMs = nowMs)
+                    else -> SimFix(tx, ty, accuracyM = 25f, elapsedMs = nowMs)
+                }
+            },
+        )
+        // Only the initial EXIT: no spike ever turns into an ENTER.
+        assertEquals(listOf(2), result.transitionsFor("office"))
+        assertEquals(false, result.finalStates.getValue("office").inside)
+    }
+
+    // Stationary 150m from the center of a 100m fence. A biased access point puts the phone 40m from the center
+    // (120m accuracy: ambiguous, and indoor evidence), while GPS, when it answers, puts it where it is.
+    private fun biasedAccessPoint(gpsFromMs: Long) = runTrajectory(
+        fences = listOf(SimFence("office", 0.0, 0.0, radiusM = 100f, transitions = 3, initial = 3, responsivenessMs = 60_000L)),
+        durationMs = 7_200_000L,
+        positionAt = { 150.0 to 0.0 },
+        fixModel = { nowMs, priority, tx, ty ->
+            when {
+                priority != Priority.PRIORITY_HIGH_ACCURACY -> SimFix(40.0, 0.0, accuracyM = 120f, elapsedMs = nowMs)
+                nowMs < gpsFromMs -> null
+                else -> SimFix(tx, ty, accuracyM = 8f, elapsedMs = nowMs)
+            }
+        },
+        startMs = 1_000L,
+    )
+
+    @Test
+    fun aBiasedAccessPointOutsideTheFenceNeverEntersWhenGpsAnswers() {
+        val result = biasedAccessPoint(gpsFromMs = 0L)
+        // The first access point fix asks for GPS, whose answer contradicts it before a second fix could confirm
+        // anything. Only the initial EXIT, in two hours.
+        assertEquals(listOf(2), result.transitionsFor("office"))
+        assertEquals(false, result.finalStates.getValue("office").inside)
+        // One short recheck, then the full hold-off for repeated contradictions.
+        assertTrue("bursts=${result.highAccuracyBursts}", result.highAccuracyBursts in 8..10)
+        val starts = result.highAccuracyIntervals.map { it.first }
+        assertTrue("starts=$starts", starts.drop(1).zipWithNext().all { (a, b) -> b - a >= GEOFENCE_INDOOR_OUTSIDE_HOLDOFF_MS })
+    }
+
+    @Test
+    fun aBiasedAccessPointThatEnteredWithoutGpsIsLockedOutOnceGpsContradictsIt() {
+        // No GPS answer for the first 5 minutes: the access point's fixes enter once. The fence's next probe,
+        // 10 minutes after the first, exits, and from then on the access point never enters again.
+        val result = biasedAccessPoint(gpsFromMs = 300_000L)
+        assertEquals(listOf(1, 2), result.transitionsFor("office"))
+        val exit = result.events.single { it.transition == 2 }
+        assertTrue("exit at ${exit.atMs}", exit.atMs in 600_000L..700_000L)
+        assertEquals(false, result.finalStates.getValue("office").inside)
+        assertTrue("bursts=${result.highAccuracyBursts}", result.highAccuracyBursts in 7..10)
+    }
+
+    @Test
+    fun anAmbiguousCoreFenceDoesNotStarveTheOthers() {
+        // Two Core fences of one owner. Indoors at home the home fence stays ambiguous for an hour (no GPS lock
+        // indoors); a later errand to the pharmacy edge must still get its own GPS confirmation.
+        val home = SimFence("home", 0.0, 0.0, 100f, transitions = 3, initial = 3, responsivenessMs = 60_000L)
+        val pharmacy = SimFence("pharmacy", 3_000.0, 0.0, 100f, transitions = 3, initial = 3, responsivenessMs = 60_000L)
+        var gpsAt = Long.MIN_VALUE
+        val result = runTrajectory(
+            fences = listOf(home, pharmacy),
+            durationMs = 400_000L,
+            // Home edge drift until 240s, then at the pharmacy door.
+            positionAt = { t -> if (t < 240_000L) 100.0 to 0.0 else 2_910.0 to 0.0 },
+            fixModel = { nowMs, priority, tx, ty ->
+                when {
+                    priority != Priority.PRIORITY_HIGH_ACCURACY -> SimFix(tx, ty, accuracyM = 30f, elapsedMs = nowMs)
+                    tx < 1_000.0 -> null // Indoors at home: no lock.
+                    else -> SimFix(tx + 10.0, ty, accuracyM = 6f, elapsedMs = nowMs).also { gpsAt = nowMs }
+                }
+            },
+        )
+        assertEquals(listOf(2, 1), result.transitionsFor("pharmacy"))
+        // The pharmacy entry came from its own GPS probe, while home's 10 minute cooldown was still running.
+        val entry = result.events.single { it.fenceId == "pharmacy" && it.transition == 1 }
+        assertEquals(gpsAt, entry.atMs)
+        assertTrue(entry.atMs < 600_000L)
+        assertEquals(2, result.highAccuracyBursts)
     }
 
     @Test

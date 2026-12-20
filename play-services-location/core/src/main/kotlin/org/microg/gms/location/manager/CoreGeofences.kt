@@ -34,11 +34,11 @@ internal object CoreGeofences {
             if (!allowed(service, uid)) return@Handler true
             val args = msg.data
             service.lifecycleScope.launch {
-                val result = runCatching {
+                val answer = runCatching {
                     locations.start()
-                    request(locations.geofenceManager, ClientIdentity(PACKAGE).apply { this.uid = uid }, args)
-                }.getOrDefault(CommonStatusCodes.INTERNAL_ERROR)
-                runCatching { reply.send(Message.obtain(null, result)) }
+                    respond(locations.geofenceManager, ClientIdentity(PACKAGE).apply { this.uid = uid }, args)
+                }.getOrElse { Message.obtain(null, CommonStatusCodes.INTERNAL_ERROR) }
+                runCatching { reply.send(answer) }
             }
             true
         }).binder
@@ -49,10 +49,22 @@ internal object CoreGeofences {
             pm.checkSignatures(PACKAGE, "android") == PackageManager.SIGNATURE_MATCH
     }
 
+    /**
+     * The reply to one request: its status as `what`. `stats` (one fence per request) adds the fence's live
+     * state as `data`: `ambiguousCount`, `pendingConfirm`, and when known `lastAccuracyM`, `lastDistanceM`,
+     * `lastFixAt` (wall clock) and `inside`. A fence [owner] does not hold answers [CommonStatusCodes.ERROR].
+     */
+    internal suspend fun respond(manager: GeofenceManager, owner: ClientIdentity, args: Bundle): Message {
+        if (args.getString("method") != "stats") return Message.obtain(null, request(manager, owner, args))
+        val stats = manager.stats(owner, id(args)) ?: return Message.obtain(null, CommonStatusCodes.ERROR)
+        return Message.obtain(null, CommonStatusCodes.SUCCESS).apply { data = stats }
+    }
+
+    private fun id(args: Bundle): String = requireNotNull(args.getString("id")).also { require(key.matches(it)) }
+
     @Suppress("DEPRECATION")
     internal suspend fun request(manager: GeofenceManager, owner: ClientIdentity, args: Bundle): Int {
-        val id = requireNotNull(args.getString("id"))
-        require(key.matches(id))
+        val id = id(args)
         return when (args.getString("method")) {
             "has" -> if (manager.contains(owner, id)) CommonStatusCodes.SUCCESS else CommonStatusCodes.ERROR
             "remove" -> manager.remove(owner, RemoveGeofencingRequest.byGeofenceIds(listOf(id)))

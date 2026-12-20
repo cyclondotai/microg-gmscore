@@ -162,6 +162,21 @@ class GeofenceApproachTest {
     }
 
     @Test
+    fun anApproachProbeChargesOnlyTheFencesWithTheChosenTarget() {
+        val engine = GeofenceLifecycleEngine<String, Long, String>()
+        // A twin of the store at the same place, a kiosk 60m further along the road, and a fence off to the side.
+        val kiosk = fence.copy(requestId = "kiosk", longitude = Math.toDegrees(60.0 / 6_371_000))
+        val aside = fence.copy(requestId = "aside", latitude = Math.toDegrees(1_000.0 / 6_371_000))
+        val fences = listOf(fence, fence.copy(requestId = "twin"), kiosk, aside)
+        check(engine.add(owner, "pi", fences.map { it to it.requestId }, 5, 0, env) is GeofenceAddResult.Accepted)
+        val probe = engine.send(fix(0, -380.0), fix(10_000, -180.0)).probeRequests.single()
+        assertEquals(GeofenceProbeReason.APPROACH, probe.reason)
+        assertEquals(15_000L, probe.targetElapsedMs)
+        // The kiosk's own, later target was not chosen, so it keeps its budget for a probe of its own.
+        assertEquals(setOf("store", "twin"), requireNotNull(probe.charge).previous.keys)
+    }
+
+    @Test
     fun turnAwayCancelsFastSamplingAndCooldownAlsoAppliesToAmbiguity() {
         val engine = engine()
         assertEquals(1, engine.send(fix(0, -380.0), fix(10_000, -180.0)).probeRequests.size)

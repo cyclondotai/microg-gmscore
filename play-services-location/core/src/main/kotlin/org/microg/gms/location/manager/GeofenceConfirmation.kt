@@ -10,6 +10,14 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.microg.gms.location.isInterpolated
+
+/** Use the same Android ellipsoid distance for stopping a probe and deciding a transition. */
+internal fun geofenceDistanceMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Float {
+    val distances = FloatArray(1)
+    Location.distanceBetween(lat1, lon1, lat2, lon2, distances)
+    return distances[0]
+}
 
 /** Keep the balanced subscription in place. A failed probe must never cancel monitoring. */
 internal suspend fun LocationManager.confirmGeofenceLocation(
@@ -17,16 +25,28 @@ internal suspend fun LocationManager.confirmGeofenceLocation(
     durationMs: Long,
     highAccuracy: Boolean = true,
     targetElapsedMs: Long? = null,
+    targetFences: List<GeofenceSpec> = emptyList(),
+    onIntermediate: (Location) -> Unit = {},
 ): Location? {
     val binder = Binder()
     val fix = CompletableDeferred<Location?>()
     val callback = object : ILocationCallback.Stub() {
         override fun onLocationResult(result: LocationResult?) {
-            val location = result?.lastLocation
+            val location = result?.lastLocation ?: return
+            if (location.isInterpolated || !location.hasAccuracy() || fix.isCompleted) return
             // An early fused fix can still be outside. Keep acquisition alive through the
             // projected entry, while the balanced subscription continues receiving fixes.
-            if (targetElapsedMs != null) {
-                if (location == null || location.elapsedRealtimeNanos / 1_000_000L < targetElapsedMs) return
+            if (targetElapsedMs != null && location.elapsedRealtimeNanos / 1_000_000L < targetElapsedMs) return
+            // Priority requests GPS, but the first fused callback can still be another Wi-Fi
+            // observation or a warming GPS fix. Keep the original deadline until uncertainty clears.
+            val unresolved = targetFences.any { fence ->
+                if (!geofenceCanRefine(location.accuracy, fence.radius)) return@any false
+                val distance = geofenceDistanceMeters(location.latitude, location.longitude, fence.latitude, fence.longitude)
+                geofenceClassify(distance, location.accuracy, fence.radius) == GeofenceClassification.AMBIGUOUS
+            }
+            if (unresolved) {
+                onIntermediate(location)
+                return
             }
             fix.complete(location)
         }
@@ -38,7 +58,7 @@ internal suspend fun LocationManager.confirmGeofenceLocation(
         .setGranularity(Granularity.GRANULARITY_FINE)
         .setMaxUpdateAgeMillis(0)
         .setDurationMillis(durationMs)
-        .setMaxUpdates(if (targetElapsedMs == null) 1 else Int.MAX_VALUE)
+        .setMinUpdateIntervalMillis(0)
         .build()
     return try {
         withTimeoutOrNull(durationMs) {

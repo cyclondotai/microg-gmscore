@@ -1,3 +1,5 @@
+// Modified by Cyclon in 2026: Keep the interpolation mark for microG's own geofence samplers, and strip every
+// extra that is not allowed (removing keys while iterating the live key set skipped some).
 /*
  * SPDX-FileCopyrightText: 2023 microG Project Team
  * SPDX-License-Identifier: Apache-2.0
@@ -10,6 +12,7 @@ import android.os.SystemClock
 import androidx.core.location.LocationCompat
 import com.google.android.gms.location.Granularity
 import com.google.android.gms.location.Granularity.GRANULARITY_COARSE
+import org.microg.gms.location.EXTRA_INTERPOLATED
 import java.security.SecureRandom
 import kotlin.math.cos
 import kotlin.math.max
@@ -36,9 +39,15 @@ class LocationPostProcessor {
         }
     }
 
-    fun process(location: Location?, granularity: @Granularity Int, forGoogle: Boolean): Location? {
+    /**
+     * [internalSampler]: the location goes to microG's own geofence engine, which also reads
+     * [EXTRA_INTERPOLATED] and removes it before a location reaches an app.
+     */
+    fun process(location: Location?, granularity: @Granularity Int, forGoogle: Boolean, internalSampler: Boolean = false): Location? {
         if (location == null) return null
-        val extrasAllowList = if (forGoogle) GOOGLE_EXTRAS_LIST else PUBLIC_EXTRAS_LIST
+        val extrasAllowList = (if (forGoogle) GOOGLE_EXTRAS_LIST else PUBLIC_EXTRAS_LIST).let {
+            if (internalSampler) it + EXTRA_INTERPOLATED else it
+        }
         return when {
             granularity == GRANULARITY_COARSE -> {
                 if (location == coarseLocationBefore || location == coarseLocationAfter) {
@@ -113,7 +122,7 @@ class LocationPostProcessor {
 
         private fun Location.stripExtras(allowList: List<String>): Location {
             val extras = extras
-            for (key in extras?.keySet().orEmpty()) {
+            for (key in extras?.keySet()?.toList().orEmpty()) {
                 if (key !in allowList) {
                     extras?.remove(key)
                 }
