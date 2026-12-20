@@ -44,7 +44,7 @@ suspend fun HttpClient.requestDownloadUrls(
         skipBulkGrant: Boolean = false,
 ): List<PackageComponent> {
 
-    val requestUrl = StringBuilder("$URL_DELIVERY?doc=$packageName&ot=1&vc=$versionCode")
+    val requestUrl = StringBuilder("$URL_DELIVERY?doc=${URLEncoder.encode(packageName, "UTF-8")}&ot=1&vc=$versionCode")
 
     requestSplitPackages?.apply {
         requestUrl.append(

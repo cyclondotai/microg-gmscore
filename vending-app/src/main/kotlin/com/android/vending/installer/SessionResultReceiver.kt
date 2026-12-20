@@ -16,6 +16,7 @@ import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.PendingIntentCompat
 import androidx.core.content.ContextCompat
+import com.google.android.finsky.installapi.WebApkInstallStore
 import org.microg.vending.ui.notifyInstallPrompt
 import java.util.concurrent.ConcurrentHashMap
 
@@ -31,7 +32,20 @@ internal class SessionResultReceiver : BroadcastReceiver() {
                 PackageInstaller.STATUS_SUCCESS -> {
                     Log.d(TAG, "SessionResultReceiver received a successful transaction")
                     if (sessionId != -1) {
-                        pendingSessions.remove(sessionId)?.onSuccess()
+                        val onResult = pendingSessions.remove(sessionId)
+                        if (onResult != null) {
+                            onResult.onSuccess()
+                        } else {
+                            val packageName = intent.getStringExtra(KEY_PACKAGE_NAME)
+                            if (!packageName.isNullOrEmpty()) {
+                                WebApkInstallStore.onProcessRestartSessionResult(
+                                    context = context,
+                                    packageName = packageName,
+                                    sessionId = sessionId,
+                                    success = true,
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -58,6 +72,15 @@ internal class SessionResultReceiver : BroadcastReceiver() {
                             Log.d(TAG, "onReceive onResult is null")
                             val notificationManager = NotificationManagerCompat.from(context)
                             notificationManager.cancel(notifyId)
+                            val packageName = intent.getStringExtra(KEY_PACKAGE_NAME)
+                            if (!packageName.isNullOrEmpty()) {
+                                WebApkInstallStore.onProcessRestartSessionResult(
+                                    context = context,
+                                    packageName = packageName,
+                                    sessionId = sessionId,
+                                    success = false,
+                                )
+                            }
                         }
                     }
                 }
