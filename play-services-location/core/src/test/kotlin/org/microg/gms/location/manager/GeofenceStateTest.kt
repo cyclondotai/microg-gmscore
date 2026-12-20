@@ -105,7 +105,7 @@ class GeofenceStateTest {
         // 15s after the first one: enter with the initial mask, and the dwell clock starts at this fix.
         val confirmed = indoor(soon.state, 115_000)
         assertEquals(listOf(1), confirmed.transitions)
-        assertEquals(GeofenceState(inside = true, enteredAt = 115_000, dwellArmed = true), confirmed.state)
+        assertEquals(GeofenceState(inside = true, enteredAt = 115_000, dwellArmed = true, enteredViaIndoor = true), confirmed.state)
         // DWELL still needs a confident fix after the delay, as for any other entry.
         val ambiguousStay = indoor(confirmed.state, 145_000)
         assertTrue(ambiguousStay.transitions.isEmpty())
@@ -113,6 +113,8 @@ class GeofenceStateTest {
         assertTrue(step(confirmed.state, 10f, 144_999, accuracy = 10f, radius = 150f).transitions.isEmpty())
         val dwell = step(ambiguousStay.state, 10f, 150_000, accuracy = 10f, radius = 150f)
         assertEquals(listOf(4), dwell.transitions)
+        // A confident fix also settles how the stay began.
+        assertFalse(dwell.state.enteredViaIndoor)
         // Still inside at the end of the window: nothing more, and a center-outside ambiguous fix does not exit.
         assertTrue(indoor(dwell.state, 600_000).transitions.isEmpty())
         val drift = indoor(dwell.state, 610_000, distance = 160f)
@@ -126,14 +128,12 @@ class GeofenceStateTest {
     fun indoorConfirmationUsesTheFenceMaskAfterTheBaselineAndTheInitialMaskBeforeIt() {
         // Known outside: the second fix reports ENTER under the fence's own mask, whatever the initial mask.
         val outside = step(GeofenceState(), 400f, 1_000, initial = 0, accuracy = 20f, radius = 150f)
-        assertEquals(false, outside.state.inside)
-        assertEquals(1_000L, outside.state.lastConfidentOutsideAtMs)
-        val later = 1_000 + GEOFENCE_INDOOR_OUTSIDE_HOLDOFF_MS
-        val armed = indoor(outside.state, later, initial = 0)
-        assertEquals(later, armed.state.pendingInsideAtMs)
+        assertEquals(GeofenceState(inside = false), outside.state)
+        val armed = indoor(outside.state, 20_000, initial = 0)
+        assertEquals(20_000L, armed.state.pendingInsideAtMs)
         assertEquals(false, armed.state.inside)
-        assertEquals(listOf(1), indoor(armed.state, later + 20_000, initial = 0).transitions)
-        assertTrue(indoor(armed.state, later + 20_000, initial = 0, transitions = 6).transitions.isEmpty())
+        assertEquals(listOf(1), indoor(armed.state, 40_000, initial = 0).transitions)
+        assertTrue(indoor(armed.state, 40_000, initial = 0, transitions = 6).transitions.isEmpty())
         // Unknown side: the initial mask decides, and dwell is still earned by the stay.
         for (initial in listOf(0, 2, 4)) {
             val first = indoor(GeofenceState(), 1_000, initial = initial)
@@ -150,24 +150,38 @@ class GeofenceStateTest {
     @Test
     fun aSingleMultipathSpikeNeverEnters() {
         val outside = step(GeofenceState(), 400f, 1_000, accuracy = 30f, radius = 150f)
-        val t = 1_000 + GEOFENCE_INDOOR_OUTSIDE_HOLDOFF_MS
-        val spike = indoor(outside.state, t)
-        assertEquals(t, spike.state.pendingInsideAtMs)
-        // The next fix is back outside: a disjoint fix clears it...
-        val back = step(spike.state, 400f, t + 20_000, accuracy = 30f, radius = 150f)
-        assertEquals(GeofenceState(inside = false, lastConfidentOutsideAtMs = t + 20_000), back.state)
-        // ...and so does an ambiguous one whose center is outside the fence, or near its edge.
+        val spike = indoor(outside.state, 10_000)
+        assertEquals(10_000L, spike.state.pendingInsideAtMs)
+        // The next fix is back outside: it contradicts the spike, so indoor evidence is suppressed for a while.
+        val back = step(spike.state, 400f, 30_000, accuracy = 30f, radius = 150f)
+        assertEquals(GeofenceState(inside = false, indoorSuppressedUntilMs = 30_000 + GEOFENCE_INDOOR_OUTSIDE_HOLDOFF_MS), back.state)
+        // An ambiguous fix whose center is outside the fence, or near its edge, also breaks the run.
         for (distance in listOf(160f, 100f)) {
-            val edge = indoor(spike.state, t + 20_000, distance = distance)
+            val edge = indoor(spike.state, 30_000, distance = distance)
             assertEquals(0L, edge.state.pendingInsideAtMs)
             assertTrue(edge.transitions.isEmpty())
         }
-        val edge = indoor(spike.state, t + 20_000, distance = 160f)
+        val edge = indoor(spike.state, 30_000, distance = 160f)
         // The next indoor fix starts over instead of confirming.
-        val again = indoor(edge.state, t + 35_000)
+        val again = indoor(edge.state, 45_000)
         assertTrue(again.transitions.isEmpty())
-        assertEquals(t + 35_000, again.state.pendingInsideAtMs)
-        assertEquals(listOf(1), indoor(again.state, t + 50_000).transitions)
+        assertEquals(45_000L, again.state.pendingInsideAtMs)
+        assertEquals(listOf(1), indoor(again.state, 60_000).transitions)
+    }
+
+    @Test
+    fun anArrivalFromOutdoorsConfirmsIndoorsWithinSeconds() {
+        // Walking outdoors, GPS puts the phone outside a 150m fence. 30s later it is inside the venue: GPS has no
+        // lock there, and the venue's Wi-Fi gives coarse fixes near the center. Nothing contradicted them.
+        val outdoors = step(GeofenceState(), 300f, 1_000, accuracy = 8f, radius = 150f)
+        assertEquals(GeofenceState(inside = false), outdoors.state)
+        val first = indoor(outdoors.state, 31_000)
+        assertTrue(first.transitions.isEmpty())
+        assertEquals(31_000L, first.state.pendingInsideAtMs)
+        val confirmed = indoor(first.state, 51_000)
+        assertEquals(listOf(1), confirmed.transitions)
+        assertTrue(confirmed.state.enteredViaIndoor)
+        assertEquals(51_000L, confirmed.state.enteredAt)
     }
 
     @Test
@@ -193,29 +207,95 @@ class GeofenceStateTest {
         assertNull(state.inside)
     }
 
+    // Stationary 150m from the center of a 100m fence. A biased access point puts it 40m from the center
+    // (120m accuracy: ambiguous, and indoor evidence); GPS puts it where it is.
+    private fun biasedWifi(state: GeofenceState, now: Long) = step(state, 40f, now, accuracy = 120f)
+    private fun gps(state: GeofenceState, now: Long) = step(state, 150f, now, accuracy = 8f)
+
     @Test
-    fun aBiasedCoarseFixDoesNotFlapAgainstGpsWhileStationaryOutside() {
-        // Outside a 100m fence at 150m. GPS every 10 minutes says so; Wi-Fi in between is biased toward the center.
-        var state = GeofenceState()
-        val events = mutableListOf<Int>()
-        for (t in 1_000L until 3_601_000L step 20_000L) {
-            val result = if ((t - 1_000L) % 600_000L == 0L) step(state, 150f, t, accuracy = 10f)
-            else step(state, 40f, t, accuracy = 120f)
-            events += result.transitions
+    fun gpsContradictingIndoorEvidenceSuppressesItWhileItKeepsComing() {
+        assertTrue(geofenceIndoorCandidate(40f, 120f, 100f))
+        // A bias that puts the center beyond 65% of the radius never counts as indoor evidence at all.
+        assertFalse(geofenceIndoorCandidate(80f, 120f, 100f))
+        val outside = GeofenceState(inside = false)
+        assertTrue(geofenceNeedsConfirmation(40f, 120f, 100f, outside, 10_000))
+        val armed = biasedWifi(outside, 10_000)
+        assertEquals(10_000L, armed.state.pendingInsideAtMs)
+        // The GPS probe that fix asked for answers within 10s, before a second fix could confirm anything.
+        val contradicted = gps(armed.state, 15_000)
+        assertTrue(contradicted.transitions.isEmpty())
+        assertEquals(GeofenceState(inside = false, indoorSuppressedUntilMs = 15_000 + GEOFENCE_INDOOR_OUTSIDE_HOLDOFF_MS),
+            contradicted.state)
+        // While suppressed, the access point's fixes confirm nothing, and no longer ask for GPS...
+        var state = contradicted.state
+        for (t in 30_000L until 600_000L step 20_000L) {
+            val result = biasedWifi(state, t)
+            assertTrue("t=$t", result.transitions.isEmpty())
+            assertEquals(0L, result.state.pendingInsideAtMs)
+            assertFalse(geofenceIndoorPending(result.state, t))
             state = result.state
         }
-        assertEquals(emptyList<Int>(), events)
-        assertEquals(false, state.inside)
-        // A bias that puts the center beyond 65% of the radius never counts as indoor evidence.
-        assertFalse(geofenceIndoorCandidate(80f, 120f, 100f))
-        // The hold-off ends 15 minutes after the last confident outside fix; then indoor evidence counts again.
-        val outside = step(GeofenceState(), 150f, 1_000L, accuracy = 10f).state
-        val end = 1_000L + GEOFENCE_INDOOR_OUTSIDE_HOLDOFF_MS
-        val first = step(outside, 40f, end - 1, accuracy = 120f)
-        assertEquals(0L, first.state.pendingInsideAtMs)
-        val armed = step(first.state, 40f, end, accuracy = 120f)
-        assertEquals(end, armed.state.pendingInsideAtMs)
-        assertEquals(listOf(1), step(armed.state, 40f, end + 20_000, accuracy = 120f).transitions)
+        assertTrue(state.indoorCandidateSeen)
+        assertFalse(geofenceNeedsConfirmation(40f, 120f, 100f, state, 600_000))
+        // ...though a boundary reading still may.
+        assertTrue(geofenceNeedsConfirmation(100f, 30f, 100f, state, 600_000))
+        // An outside fix while they keep coming renews the hold-off...
+        val renewed = gps(state, 700_000)
+        val end = 700_000 + GEOFENCE_INDOOR_OUTSIDE_HOLDOFF_MS
+        assertEquals(end, renewed.state.indoorSuppressedUntilMs)
+        assertFalse(renewed.state.indoorCandidateSeen)
+        // ...one with nothing indoor in between keeps it without extending it...
+        val kept = gps(renewed.state, 800_000)
+        assertEquals(end, kept.state.indoorSuppressedUntilMs)
+        // ...and once it ends, the next indoor fix arms (and asks for GPS) again.
+        assertEquals(0L, biasedWifi(kept.state, end - 1).state.pendingInsideAtMs)
+        assertTrue(geofenceNeedsConfirmation(40f, 120f, 100f, kept.state, end))
+        assertEquals(end, biasedWifi(kept.state, end).state.pendingInsideAtMs)
+        // An outside fix after it ended, with nothing to contradict, leaves no hold-off behind.
+        assertEquals(0L, gps(kept.state, end).state.indoorSuppressedUntilMs)
+    }
+
+    @Test
+    fun aStayEnteredOnIndoorEvidenceThatGpsContradictsLocksTheEvidenceOut() {
+        // Without a GPS answer (the fence's probe was on cooldown) the access point's fixes enter.
+        val entered = biasedWifi(biasedWifi(GeofenceState(inside = false), 10_000).state, 30_000)
+        assertEquals(listOf(1), entered.transitions)
+        assertTrue(entered.state.enteredViaIndoor)
+        // The next GPS fix exits, and the access point cannot enter again while the hold-off lasts.
+        val exited = gps(entered.state, 600_000)
+        assertEquals(listOf(2), exited.transitions)
+        assertFalse(exited.state.enteredViaIndoor)
+        assertEquals(600_000 + GEOFENCE_INDOOR_OUTSIDE_HOLDOFF_MS, exited.state.indoorSuppressedUntilMs)
+        var state = exited.state
+        for (t in 620_000L until 600_000L + GEOFENCE_INDOOR_OUTSIDE_HOLDOFF_MS step 20_000L) {
+            val result = biasedWifi(state, t)
+            assertTrue("t=$t", result.transitions.isEmpty())
+            state = result.state
+        }
+        // A stay entered on a confident fix exits without any hold-off.
+        val confident = step(GeofenceState(inside = false), 10f, 10_000, accuracy = 8f)
+        assertEquals(listOf(1), confident.transitions)
+        assertFalse(confident.state.enteredViaIndoor)
+        val left = gps(confident.state, 20_000)
+        assertEquals(listOf(2), left.transitions)
+        assertEquals(0L, left.state.indoorSuppressedUntilMs)
+    }
+
+    @Test
+    fun aConfidentInsideFixClearsTheSuppression() {
+        val suppressed = gps(biasedWifi(GeofenceState(inside = false), 10_000).state, 15_000).state
+        assertTrue(suppressed.indoorSuppressed(20_000))
+        // The phone really is inside, and a precise fix says so: that ends the hold-off at once.
+        val inside = step(suppressed, 10f, 60_000, accuracy = 8f)
+        assertEquals(listOf(1), inside.transitions)
+        assertEquals(GeofenceState(inside = true, enteredAt = 60_000, dwellArmed = true), inside.state)
+        // After an ordinary exit, the next arrival indoors confirms within seconds again.
+        val out = gps(inside.state, 120_000)
+        assertEquals(listOf(2), out.transitions)
+        assertEquals(0L, out.state.indoorSuppressedUntilMs)
+        val armed = biasedWifi(out.state, 150_000)
+        assertEquals(150_000L, armed.state.pendingInsideAtMs)
+        assertEquals(listOf(1), biasedWifi(armed.state, 170_000).transitions)
     }
 
     @Test
@@ -243,6 +323,9 @@ class GeofenceStateTest {
         assertFalse(geofenceIndoorPending(armed, 999))
         assertFalse(geofenceIndoorPending(GeofenceState(), 1_000))
         assertFalse(geofenceIndoorPending(armed.copy(inside = true), 1_000))
+        // Nor while indoor evidence is suppressed.
+        assertFalse(geofenceIndoorPending(armed.copy(indoorSuppressedUntilMs = 2_000), 1_999))
+        assertTrue(geofenceIndoorPending(armed.copy(indoorSuppressedUntilMs = 2_000), 2_000))
     }
 
     @Test
@@ -408,14 +491,16 @@ class GeofenceStateTest {
     }
 
     @Test fun onlyImprovableAmbiguityCanStartARateLimitedProbe() {
-        assertTrue(geofenceNeedsConfirmation(100f, 30f, 100f, GeofenceState()))
-        assertFalse(geofenceNeedsConfirmation(100f, 5f, 100f, GeofenceState()))
-        assertFalse(geofenceNeedsConfirmation(0f, 30f, 100f, GeofenceState()))
+        assertTrue(geofenceNeedsConfirmation(100f, 30f, 100f, GeofenceState(), 1_000))
+        assertFalse(geofenceNeedsConfirmation(100f, 5f, 100f, GeofenceState(), 1_000))
+        assertFalse(geofenceNeedsConfirmation(0f, 30f, 100f, GeofenceState(), 1_000))
         assertTrue(geofenceCanProbe(0L, null))
         assertFalse(geofenceCanProbe(599_999L, 0L))
         assertTrue(geofenceCanProbe(600_000L, 0L))
         // Indoor at the center of a large fence the fix stays ambiguous, so a probe can still help.
-        assertTrue(geofenceNeedsConfirmation(40f, 200f, 150f, GeofenceState()))
+        assertTrue(geofenceNeedsConfirmation(40f, 200f, 150f, GeofenceState(), 1_000))
+        // Inside, an indoor fix still asks for GPS even if indoor evidence was suppressed before the entry.
+        assertTrue(geofenceNeedsConfirmation(40f, 200f, 150f, GeofenceState(inside = true, indoorSuppressedUntilMs = 2_000), 1_000))
     }
 
     @Test

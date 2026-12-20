@@ -65,13 +65,14 @@ class GeofenceTrajectoryTest {
         positionAt: (Long) -> Pair<Double, Double>,
         fixModel: (nowMs: Long, priority: Int, trueX: Double, trueY: Double) -> SimFix?,
         gpsTtffMs: Long = 3_000L,
+        startMs: Long = 0L,
     ): SimResult {
         val states = fences.associate { it.id to GeofenceState() }.toMutableMap()
         val events = mutableListOf<TransitionEvent>()
         val high = mutableListOf<LongRange>()
         val balanced = mutableListOf<Pair<Long, Long>>()
         val budget = GeofenceProbeBudget()
-        var now = 0L
+        var now = startMs
         var alwaysBalanced = true
         while (now <= durationMs) {
             val (x, y) = positionAt(now)
@@ -92,7 +93,7 @@ class GeofenceTrajectoryTest {
             accept(fix)
             var current = fix
             val ambiguous = fences.filter {
-                geofenceNeedsConfirmation(distance(it, fix), fix.accuracyM, it.radiusM, states.getValue(it.id))
+                geofenceNeedsConfirmation(distance(it, fix), fix.accuracyM, it.radiusM, states.getValue(it.id), fix.elapsedMs)
             }.map { it.id }
             if (budget.tryAcquire(now, ambiguous) != null) {
                 val due = now + gpsTtffMs
@@ -422,25 +423,46 @@ class GeofenceTrajectoryTest {
         assertEquals(false, result.finalStates.getValue("office").inside)
     }
 
+    // Stationary 150m from the center of a 100m fence. A biased access point puts the phone 40m from the center
+    // (120m accuracy: ambiguous, and indoor evidence), while GPS, when it answers, puts it where it is.
+    private fun biasedAccessPoint(gpsFromMs: Long) = runTrajectory(
+        fences = listOf(SimFence("office", 0.0, 0.0, radiusM = 100f, transitions = 3, initial = 3, responsivenessMs = 60_000L)),
+        durationMs = 7_200_000L,
+        positionAt = { 150.0 to 0.0 },
+        fixModel = { nowMs, priority, tx, ty ->
+            when {
+                priority != Priority.PRIORITY_HIGH_ACCURACY -> SimFix(40.0, 0.0, accuracyM = 120f, elapsedMs = nowMs)
+                nowMs < gpsFromMs -> null
+                else -> SimFix(tx, ty, accuracyM = 8f, elapsedMs = nowMs)
+            }
+        },
+        startMs = 1_000L,
+    )
+
     @Test
-    fun aBiasedAccessPointOutsideTheFenceDoesNotFlapAgainstGps() {
-        // Stationary 150m from the center of a 100m fence. Wi-Fi is biased toward the fence (40m from its center,
-        // 120m accuracy: ambiguous and well inside), while GPS, when probed, puts the phone where it really is.
-        val fence = SimFence("office", 0.0, 0.0, radiusM = 100f, transitions = 3, initial = 3, responsivenessMs = 60_000L)
-        val result = runTrajectory(
-            fences = listOf(fence),
-            durationMs = 7_200_000L,
-            positionAt = { 150.0 to 0.0 },
-            fixModel = { nowMs, priority, tx, ty ->
-                if (priority == Priority.PRIORITY_HIGH_ACCURACY) SimFix(tx, ty, accuracyM = 8f, elapsedMs = nowMs)
-                else SimFix(40.0, 0.0, accuracyM = 120f, elapsedMs = nowMs)
-            },
-        )
-        // The first GPS fix settles the side, and each probe after it renews the outside hold-off in time.
+    fun aBiasedAccessPointOutsideTheFenceNeverEntersWhenGpsAnswers() {
+        val result = biasedAccessPoint(gpsFromMs = 0L)
+        // The first access point fix asks for GPS, whose answer contradicts it before a second fix could confirm
+        // anything. Only the initial EXIT, in two hours.
         assertEquals(listOf(2), result.transitionsFor("office"))
         assertEquals(false, result.finalStates.getValue("office").inside)
-        // One probe per 10 minutes for the ambiguous fence.
-        assertTrue("bursts=${result.highAccuracyBursts}", result.highAccuracyBursts in 12..13)
+        // While the hold-off lasts the access point does not ask for GPS: one probe each time it ends, not one
+        // per 10 minute cooldown.
+        assertTrue("bursts=${result.highAccuracyBursts}", result.highAccuracyBursts in 7..9)
+        val starts = result.highAccuracyIntervals.map { it.first }
+        assertTrue("starts=$starts", starts.zipWithNext().all { (a, b) -> b - a >= GEOFENCE_INDOOR_OUTSIDE_HOLDOFF_MS })
+    }
+
+    @Test
+    fun aBiasedAccessPointThatEnteredWithoutGpsIsLockedOutOnceGpsContradictsIt() {
+        // No GPS answer for the first 5 minutes: the access point's fixes enter once. The fence's next probe,
+        // 10 minutes after the first, exits, and from then on the access point never enters again.
+        val result = biasedAccessPoint(gpsFromMs = 300_000L)
+        assertEquals(listOf(1, 2), result.transitionsFor("office"))
+        val exit = result.events.single { it.transition == 2 }
+        assertTrue("exit at ${exit.atMs}", exit.atMs in 600_000L..700_000L)
+        assertEquals(false, result.finalStates.getValue("office").inside)
+        assertTrue("bursts=${result.highAccuracyBursts}", result.highAccuracyBursts in 7..10)
     }
 
     @Test

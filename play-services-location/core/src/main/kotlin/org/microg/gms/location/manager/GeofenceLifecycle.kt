@@ -658,7 +658,7 @@ internal class GeofenceLifecycleEngine<P, L, F>(
                 }
                 val distance = distanceMeters(fix.latitude, fix.longitude, entry.spec.latitude, entry.spec.longitude)
                 recordDiagnostics(entry, fix, distance)
-                if (geofenceNeedsConfirmation(distance, fix.accuracy, entry.spec.radius, entry.state)) {
+                if (geofenceNeedsConfirmation(distance, fix.accuracy, entry.spec.radius, entry.state, fix.elapsedMs)) {
                     ambiguousFences += entry.spec.requestId
                 }
                 if (entry.state.inside != true) {

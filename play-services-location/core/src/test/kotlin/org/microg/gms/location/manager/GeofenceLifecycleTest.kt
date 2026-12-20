@@ -1117,7 +1117,8 @@ class GeofenceLifecycleTest {
         assertEquals(listOf("home"), delivery.fences)
         // The confirming fix is the triggering location.
         assertEquals(TestLocation("fix-26000", INDOOR_40M_LAT, HOME_LON, 200f, 26_000L), delivery.triggeringLocation)
-        assertEquals(GeofenceState(inside = true, enteredAt = 26_000L), restarted.engine.getRecord(OWNER_A.packageName, "home")!!.state)
+        assertEquals(GeofenceState(inside = true, enteredAt = 26_000L, enteredViaIndoor = true),
+            restarted.engine.getRecord(OWNER_A.packageName, "home")!!.state)
         assertEquals(listOf(true), confirmed.saved.map { it.state.inside })
 
         // Without the restart the same second fix confirms too, and nothing repeats afterwards.
@@ -1232,23 +1233,47 @@ class GeofenceLifecycleTest {
     fun evidenceAloneDoesNotRewriteTheCache() {
         val h = Harness()
         h.addFence(spec = fenceSpec("home", radius = 150f, transitionTypes = ENTER or EXIT), initialTrigger = ENTER or EXIT)
+        fun record() = h.engine.getRecord(OWNER_A.packageName, "home")!!
         // The first confident outside fix settles the side: that is written.
         val outside = h.sendFix(latitude = FAR_LAT, longitude = HOME_LON, accuracy = 10f)
         assertEquals(listOf(false), outside.saved.map { it.state.inside })
-        // More outside fixes only move the last outside time, and an indoor fix only arms a confirmation.
-        for (t in listOf(20_000L, 30_000L)) {
-            h.nowMs = t
-            assertTrue(h.sendFix(latitude = FAR_LAT, longitude = HOME_LON, accuracy = 10f).saved.isEmpty())
-        }
-        assertEquals(30_000L, h.engine.getRecord(OWNER_A.packageName, "home")!!.state.lastConfidentOutsideAtMs)
-        h.nowMs = 30_000L + GEOFENCE_INDOOR_OUTSIDE_HOLDOFF_MS
+        // An indoor fix only arms a confirmation, and the GPS fix that contradicts it only starts a hold-off.
+        h.nowMs = 20_000L
         assertTrue(h.indoorFix().saved.isEmpty())
-        assertEquals(h.nowMs, h.engine.getRecord(OWNER_A.packageName, "home")!!.state.pendingInsideAtMs)
-        // The entry it confirms is written.
+        assertEquals(20_000L, record().state.pendingInsideAtMs)
+        h.nowMs = 25_000L
+        assertTrue(h.sendFix(latitude = FAR_LAT, longitude = HOME_LON, accuracy = 10f).saved.isEmpty())
+        assertEquals(25_000L + GEOFENCE_INDOOR_OUTSIDE_HOLDOFF_MS, record().state.indoorSuppressedUntilMs)
+        // Indoor fixes noted while suppressed are not written either.
+        h.nowMs = 45_000L
+        assertTrue(h.indoorFix().saved.isEmpty())
+        assertTrue(record().state.indoorCandidateSeen)
+        // The entry indoor evidence confirms once the hold-off is over is written, with how it was entered.
+        h.nowMs = 25_000L + GEOFENCE_INDOOR_OUTSIDE_HOLDOFF_MS
+        assertTrue(h.indoorFix().saved.isEmpty())
         h.nowMs += 20_000L
         val entered = h.indoorFix()
         assertEquals(listOf(ENTER), entered.deliveries.map { it.transitionType })
         assertEquals(listOf(true), entered.saved.map { it.state.inside })
+        assertTrue(entered.saved.single().state.enteredViaIndoor)
+    }
+
+    @Test
+    fun anArrivalFromOutdoorsIsConfirmedIndoorsWithoutGps() {
+        val h = Harness()
+        h.addFence(spec = fenceSpec("cafe", radius = 150f, transitionTypes = ENTER or EXIT), initialTrigger = ENTER or EXIT)
+        // Outdoors, GPS puts the phone 1.1km away.
+        assertEquals(listOf(EXIT), h.sendFix(latitude = FAR_LAT, longitude = HOME_LON, accuracy = 8f).deliveries.map { it.transitionType })
+        // 30s later it is in the cafe. The first Wi-Fi fix asks for GPS, which finds no lock indoors.
+        h.nowMs = 40_000L
+        val first = h.indoorFix()
+        assertTrue(first.deliveries.isEmpty())
+        assertEquals(listOf(GeofenceProbeReason.AMBIGUOUS), first.probeRequests.map { it.reason })
+        // The second one, 20s later, confirms the arrival.
+        h.nowMs = 60_000L
+        val second = h.indoorFix()
+        assertEquals(listOf(ENTER), second.deliveries.map { it.transitionType })
+        assertEquals("fix-60000", second.deliveries.single().triggeringLocation.id)
     }
 
     @Test

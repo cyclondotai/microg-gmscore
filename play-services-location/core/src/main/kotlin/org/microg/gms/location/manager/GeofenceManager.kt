@@ -433,7 +433,9 @@ internal class GeofenceManager(
                             dwelled = row.getBoolean("dwelled"),
                             dwellArmed = row.getBoolean("armed"),
                             pendingInsideAtMs = row.getLong("pending"),
-                            lastConfidentOutsideAtMs = row.getLong("outsideAt"),
+                            enteredViaIndoor = row.getBoolean("viaIndoor"),
+                            indoorCandidateSeen = row.getBoolean("candidateSeen"),
+                            indoorSuppressedUntilMs = row.getLong("suppressedUntil"),
                         )
                         if (pending.creatorUid == uid && pending.creatorPackage == pkg) {
                             val record = GeofenceRecord(
@@ -573,7 +575,9 @@ internal class GeofenceManager(
                 putBoolean("dwelled", record.state.dwelled)
                 putBoolean("armed", record.state.dwellArmed)
                 putLong("pending", record.state.pendingInsideAtMs)
-                putLong("outsideAt", record.state.lastConfidentOutsideAtMs)
+                putBoolean("viaIndoor", record.state.enteredViaIndoor)
+                putBoolean("candidateSeen", record.state.indoorCandidateSeen)
+                putLong("suppressedUntil", record.state.indoorSuppressedUntilMs)
             }
         })
     }
