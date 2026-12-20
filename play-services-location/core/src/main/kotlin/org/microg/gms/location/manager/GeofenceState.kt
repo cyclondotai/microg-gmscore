@@ -36,6 +36,11 @@ internal const val GEOFENCE_INDOOR_CONFIRM_MAX_MS = 300_000L
 internal const val GEOFENCE_INDOOR_MIN_ACCURACY_RATIO = 0.5f
 /** ...and no coarser than this multiple of the radius, or it says little about the fence at all. */
 internal const val GEOFENCE_INDOOR_MAX_ACCURACY_RATIO = 2f
+/**
+ * ...nor coarser than this at any radius. A cell fix is centered on its tower, so for a large fence with a tower
+ * inside it, every phone that tower serves would otherwise look indoors, every time, even from well outside.
+ */
+internal const val GEOFENCE_INDOOR_MAX_ACCURACY_M = 300f
 /** Its center must be well inside the fence, not merely within the radius. */
 internal const val GEOFENCE_INDOOR_MAX_DISTANCE_RATIO = 0.65f
 /**
@@ -43,14 +48,24 @@ internal const val GEOFENCE_INDOOR_MAX_DISTANCE_RATIO = 0.65f
  * probe cooldown, so a biased access point beside the fence cannot flap against GPS.
  */
 internal const val GEOFENCE_INDOOR_OUTSIDE_HOLDOFF_MS = 900_000L
+/**
+ * How long a stay entered on indoor evidence is still on trial: a confident outside fix this soon contradicts
+ * the evidence (a biased access point beside the fence, caught by the first GPS probe of the stay, at most one
+ * [GEOFENCE_CONFIRMATION_COOLDOWN_MS] in) rather than reporting that the device left.
+ */
+internal const val GEOFENCE_INDOOR_ENTRY_TRIAL_MS = 900_000L
+/** GPS probe cooldown while indoor evidence keeps confirming a settled stay: GPS indoors rarely says more. */
+internal const val GEOFENCE_INDOOR_STAY_PROBE_COOLDOWN_MS = 1_800_000L
 
 /**
  * Transition state uses monotonic time; an ambiguous or very coarse reading never invents an enter/exit.
  *
  * Indoor evidence (see [geofenceIndoorCandidate] and [geofenceStep]):
  * - [pendingInsideAtMs] is when an indoor fix was first seen while not inside, 0 when there is none (a real
- *   fix never has elapsed time 0). A second one in the confirmation window enters.
- * - [enteredViaIndoor]: the current stay was entered that way, not by a confident fix.
+ *   fix never has elapsed time 0). A second one in the confirmation window enters. Never restored after a
+ *   restart: the outside fix that ends it is not worth a cache write of its own.
+ * - [enteredViaIndoor]: the current stay was entered that way, not by a confident fix. For
+ *   [GEOFENCE_INDOOR_ENTRY_TRIAL_MS] a confident outside fix contradicts that evidence ([geofenceIndoorOnTrial]).
  * - [indoorCandidateSeen]: an indoor fix was seen while not inside since the last confident fix.
  * - [indoorSuppressedUntilMs]: until then indoor fixes confirm nothing, because a confident outside fix
  *   contradicted them; 0 when not suppressed.
@@ -72,6 +87,14 @@ internal data class GeofenceState(
         copy(pendingInsideAtMs = 0L, enteredViaIndoor = false, indoorCandidateSeen = false, indoorSuppressedUntilMs = 0L)
 
     fun indoorSuppressed(nowMs: Long): Boolean = nowMs < indoorSuppressedUntilMs
+
+    /** A pending indoor fix that a second one at [nowMs] could still confirm, suppressed or not. */
+    fun indoorPendingFresh(nowMs: Long): Boolean =
+        pendingInsideAtMs > 0L && nowMs - pendingInsideAtMs in 0L..GEOFENCE_INDOOR_CONFIRM_MAX_MS
+
+    /** A stay entered on indoor evidence that GPS has not yet had its chance to contradict. */
+    fun indoorOnTrial(nowMs: Long): Boolean =
+        inside == true && enteredViaIndoor && nowMs - enteredAt in 0L until GEOFENCE_INDOOR_ENTRY_TRIAL_MS
 }
 internal data class GeofenceStep(val state: GeofenceState, val transitions: List<Int>)
 internal data class GeofenceSamplingPlan(val priority: Int, val intervalMs: Long)
@@ -166,23 +189,34 @@ internal fun geofenceNeedsConfirmation(distance: Float, accuracy: Float, radius:
         !(state.inside != true && state.indoorSuppressed(nowMs) && geofenceIndoorCandidate(distance, accuracy, radius))
 
 /** Per-fence cooldown for high-accuracy probes; the owner's overall cap is [GeofenceProbeBudget]. */
-internal fun geofenceCanProbe(nowMs: Long, lastProbeMs: Long?): Boolean =
-    lastProbeMs == null || nowMs - lastProbeMs >= GEOFENCE_CONFIRMATION_COOLDOWN_MS
+internal fun geofenceCanProbe(nowMs: Long, lastProbeMs: Long?, cooldownMs: Long = GEOFENCE_CONFIRMATION_COOLDOWN_MS): Boolean =
+    lastProbeMs == null || nowMs - lastProbeMs >= cooldownMs
 
 /**
- * Indoor evidence for being inside: a Wi-Fi or cell fix too coarse for the overlap test (accuracy above half
- * the radius, at most twice it) whose center lies well inside the fence. A precise fix near the boundary is
- * a boundary reading, not indoor evidence, so jitter across the edge never enters this way.
+ * How long a fence that needs confirmation waits between GPS probes. A settled stay that indoor evidence keeps
+ * confirming probes only every [GEOFENCE_INDOOR_STAY_PROBE_COOLDOWN_MS]: indoors GPS mostly comes back ambiguous,
+ * and leaving ends the indoor evidence first. A stay still on trial keeps the ordinary cooldown, so GPS gets its
+ * chance to contradict the evidence it was entered on.
+ */
+internal fun geofenceProbeCooldownMs(distance: Float, accuracy: Float, radius: Float, state: GeofenceState, nowMs: Long): Long =
+    if (state.inside == true && !state.indoorOnTrial(nowMs) && geofenceIndoorCandidate(distance, accuracy, radius))
+        GEOFENCE_INDOOR_STAY_PROBE_COOLDOWN_MS else GEOFENCE_CONFIRMATION_COOLDOWN_MS
+
+/**
+ * Indoor evidence for being inside: a fix too coarse for the overlap test (accuracy above half the radius, at
+ * most twice it and at most [GEOFENCE_INDOOR_MAX_ACCURACY_M]) whose center lies well inside the fence. A
+ * precise fix near the boundary is a boundary reading, not indoor evidence, so jitter across the edge never
+ * enters this way. The source does not matter: by the time a fix reaches the engine it is fused, so on a small
+ * fence a poor GPS fix can be indoor evidence too; it still needs a second one in the confirmation window.
  */
 internal fun geofenceIndoorCandidate(distance: Float, accuracy: Float, radius: Float): Boolean =
     distance.isFinite() && distance >= 0f && accuracy.isFinite() && radius.isFinite() && radius > 0f &&
         accuracy > radius * GEOFENCE_INDOOR_MIN_ACCURACY_RATIO && accuracy <= radius * GEOFENCE_INDOOR_MAX_ACCURACY_RATIO &&
-        distance <= radius * GEOFENCE_INDOOR_MAX_DISTANCE_RATIO
+        accuracy <= GEOFENCE_INDOOR_MAX_ACCURACY_M && distance <= radius * GEOFENCE_INDOOR_MAX_DISTANCE_RATIO
 
 /** Whether [state] holds a temporal confirmation that a second indoor fix at [nowMs] could still complete. */
 internal fun geofenceIndoorPending(state: GeofenceState, nowMs: Long): Boolean =
-    state.inside != true && !state.indoorSuppressed(nowMs) && state.pendingInsideAtMs > 0L &&
-        nowMs - state.pendingInsideAtMs in 0L..GEOFENCE_INDOOR_CONFIRM_MAX_MS
+    state.inside != true && !state.indoorSuppressed(nowMs) && state.indoorPendingFresh(nowMs)
 
 internal fun geofenceStep(
     state: GeofenceState,
@@ -200,14 +234,22 @@ internal fun geofenceStep(
         GeofenceClassification.INSIDE -> true
         GeofenceClassification.OUTSIDE -> false
         GeofenceClassification.AMBIGUOUS -> {
-            // Inside already: only a disjoint fix exits, so the exit hysteresis is unchanged.
-            if (state.inside == true) return GeofenceStep(state, emptyList())
-            // Any other ambiguous fix breaks the run: one multipath spike or boundary jitter never enters.
-            if (!geofenceIndoorCandidate(distance, accuracy, radius)) {
-                return GeofenceStep(state.copy(pendingInsideAtMs = 0L), emptyList())
+            val candidate = geofenceIndoorCandidate(distance, accuracy, radius)
+            // Inside already: only a disjoint fix exits, so the exit hysteresis is unchanged. Indoor evidence
+            // that the stay goes on earns DWELL after the loitering delay like a confident fix would, unless
+            // the stay is still on trial: then GPS gets its chance to contradict it first.
+            if (state.inside == true) {
+                if (measured && candidate && !state.dwelled && state.dwellArmed && transitions and 4 != 0 &&
+                    now - state.enteredAt >= dwell.coerceAtLeast(0) && !state.indoorOnTrial(now)) {
+                    return GeofenceStep(state.copy(dwelled = true), listOf(4))
+                }
+                return GeofenceStep(state, emptyList())
             }
-            // A blend of two fixes ([measured] false) repeats their evidence: it neither starts nor completes one.
+            // A blend of two fixes ([measured] false) repeats their evidence: it neither starts, breaks nor
+            // completes a run, so a blend drifting towards a cell fix cannot wipe out a pending Wi-Fi fix.
             if (!measured) return GeofenceStep(state, emptyList())
+            // Any other ambiguous fix breaks the run: one multipath spike or boundary jitter never enters.
+            if (!candidate) return GeofenceStep(state.copy(pendingInsideAtMs = 0L), emptyList())
             // GPS contradicted indoor evidence here a moment ago: note this one, so the next outside fix renews
             // the hold-off, but confirm nothing.
             if (state.indoorSuppressed(now)) {
@@ -244,14 +286,23 @@ internal fun geofenceStep(
         dwelled = true
     }
     val next = GeofenceState(inside, entered, dwelled, dwellEligible)
-    return GeofenceStep(when (classification) {
+    return GeofenceStep(when {
+        // A blend still moves the stay like any fix, but leaves the indoor evidence as it was: it neither
+        // settles nor contradicts what the fixes it was made from said.
+        !measured -> next.copy(
+            pendingInsideAtMs = if (inside) 0L else state.pendingInsideAtMs,
+            enteredViaIndoor = inside && !changed && state.enteredViaIndoor,
+            indoorCandidateSeen = state.indoorCandidateSeen,
+            indoorSuppressedUntilMs = state.indoorSuppressedUntilMs,
+        )
         // A confident inside fix settles it: no evidence, and no suppression, survives it.
-        GeofenceClassification.INSIDE -> next
-        // Only an outside fix that contradicts indoor evidence (a pending confirmation, a stay entered on indoor
-        // evidence, or indoor fixes still arriving while suppressed) starts or renews the hold-off. Arriving
-        // from outdoors contradicts nothing, so the venue's Wi-Fi can confirm the entry within seconds.
-        GeofenceClassification.OUTSIDE -> {
-            val contradicted = state.pendingInsideAtMs > 0L || state.enteredViaIndoor ||
+        classification == GeofenceClassification.INSIDE -> next
+        // Only an outside fix that contradicts indoor evidence (a confirmation still pending, a stay on trial,
+        // or indoor fixes still arriving while suppressed) starts or renews the hold-off. Arriving from
+        // outdoors contradicts nothing, so the venue's Wi-Fi can confirm the entry within seconds; nor does
+        // leaving a stay that outlived its trial, so coming back soon after is seen as soon.
+        classification == GeofenceClassification.OUTSIDE -> {
+            val contradicted = state.indoorPendingFresh(now) || state.indoorOnTrial(now) ||
                 (state.indoorSuppressed(now) && state.indoorCandidateSeen)
             next.copy(indoorSuppressedUntilMs = when {
                 contradicted -> if (now > Long.MAX_VALUE - GEOFENCE_INDOOR_OUTSIDE_HOLDOFF_MS) Long.MAX_VALUE
@@ -261,7 +312,7 @@ internal fun geofenceStep(
             })
         }
         // A second indoor fix confirmed the entry.
-        GeofenceClassification.AMBIGUOUS -> next.copy(enteredViaIndoor = true)
+        else -> next.copy(enteredViaIndoor = true)
     }, result)
 }
 
@@ -290,14 +341,22 @@ internal fun geofenceSamplingPlan(
     return GeofenceSamplingPlan(Priority.PRIORITY_BALANCED_POWER_ACCURACY, bounded)
 }
 
-/** Relax inside a settled fence, but keep checking for an exit during a drive-through. */
+/**
+ * Relax inside a settled fence, but keep checking for an exit during a drive-through. Indoor evidence settles a
+ * stay like a confident fix (a coarse fix is otherwise read as sitting on the boundary), except while the stay
+ * is on trial, so the GPS probe that may contradict it is not held up.
+ */
 internal fun geofenceIntervalForFix(
     responsivenessMs: Long, distance: Float, accuracy: Float, radius: Float, state: GeofenceState, nowMs: Long,
 ): Long {
     val raw = geofenceSamplingPlan(responsivenessMs, abs(distance - radius), accuracy).intervalMs
     val settled = state.inside == true && (state.dwelled || nowMs - state.enteredAt >= GEOFENCE_INSIDE_SETTLE_MS)
-    return if (settled && geofenceClassify(distance, accuracy, radius, state.inside) == GeofenceClassification.INSIDE)
-        max(normalizeResponsivenessMs(responsivenessMs), raw) else raw
+    val confirms = when (geofenceClassify(distance, accuracy, radius, state.inside)) {
+        GeofenceClassification.INSIDE -> true
+        GeofenceClassification.AMBIGUOUS -> !state.indoorOnTrial(nowMs) && geofenceIndoorCandidate(distance, accuracy, radius)
+        GeofenceClassification.OUTSIDE -> false
+    }
+    return if (settled && confirms) max(normalizeResponsivenessMs(responsivenessMs), raw) else raw
 }
 
 private fun effectiveResponsivenessMs(responsivenessMs: Long): Long =

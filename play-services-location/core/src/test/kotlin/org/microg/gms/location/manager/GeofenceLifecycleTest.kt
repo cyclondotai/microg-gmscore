@@ -1277,6 +1277,37 @@ class GeofenceLifecycleTest {
     }
 
     @Test
+    fun aStayKeptOnIndoorEvidenceProbesGpsHalfHourlyOnceOffTrial() {
+        fun indoorHours(enterIndoors: Boolean): Pair<List<Long>, Long?> {
+            val h = Harness()
+            h.addFence(spec = fenceSpec("home", radius = 150f, transitionTypes = ENTER or EXIT, responsiveness = 60_000),
+                initialTrigger = ENTER or EXIT)
+            if (!enterIndoors) {
+                // Arrives on a confident GPS fix at the door.
+                assertEquals(listOf(ENTER), h.sendFix(latitude = HOME_LAT, longitude = HOME_LON, accuracy = 8f).deliveries.map { it.transitionType })
+            }
+            // Then two hours indoors: Wi-Fi 40m from the center with 200m accuracy every 30s, GPS never better.
+            val probes = mutableListOf<Long>()
+            for (t in 40_000L..7_240_000L step 30_000L) {
+                h.nowMs = t
+                val outcome = h.indoorFix()
+                if (outcome.probeRequests.any { it.reason == GeofenceProbeReason.AMBIGUOUS }) probes += t
+            }
+            assertEquals(true, h.engine.getRecord(OWNER_A.packageName, "home")!!.state.inside)
+            return probes to h.activeSamplers[OWNER_A.packageName]?.plan?.intervalMs
+        }
+        // Entered on GPS: indoor evidence confirms the stay, so GPS is asked every 30 minutes, not every 10, and
+        // the sampler runs at the fence's responsiveness instead of the boundary rate.
+        val (confident, confidentInterval) = indoorHours(enterIndoors = false)
+        assertEquals(listOf(40_000L, 1_840_000L, 3_640_000L, 5_440_000L, 7_240_000L), confident)
+        assertEquals(60_000L, confidentInterval)
+        // Entered on Wi-Fi at 70s: on trial for 15 minutes, with the ordinary cooldown, then the same.
+        val (indoors, indoorsInterval) = indoorHours(enterIndoors = true)
+        assertEquals(listOf(40_000L, 640_000L, 2_440_000L, 4_240_000L, 6_040_000L), indoors)
+        assertEquals(60_000L, indoorsInterval)
+    }
+
+    @Test
     fun anInterpolatedFixNeitherStartsNorCompletesAnIndoorEntry() {
         val h = Harness()
         h.addFence(spec = fenceSpec("home", radius = 150f, transitionTypes = ENTER or EXIT), initialTrigger = ENTER or EXIT)

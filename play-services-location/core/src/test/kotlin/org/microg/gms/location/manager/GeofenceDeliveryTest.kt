@@ -343,6 +343,74 @@ class GeofenceDeliveryTest : LifecycleOwner {
         assertTrue(location.extras?.containsKey(EXTRA_INTERPOLATED) != true)
     }
 
+    @Test fun theFirstLocationOfANewRequestNeverCarriesTheMark() {
+        sendNetwork(networkFix(45.0, 30f, seconds = 6).apply {
+            extras = android.os.Bundle().apply { putBoolean(EXTRA_INTERPOLATED, true) }
+        })
+        val seen = mutableListOf<Location>()
+        val callback = object : ILocationCallback.Stub() {
+            override fun onLocationResult(result: LocationResult) { seen.add(result.lastLocation!!) }
+            override fun onLocationAvailability(availability: LocationAvailability?) = Unit
+            override fun cancel() = Unit
+        }
+        success { client.registerLocationUpdates(null, Binder(), callback,
+            LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY, 60_000L)
+                .setGranularity(Granularity.GRANULARITY_FINE).build(), it) }
+        val first = seen.first()
+        assertEquals(45.0, first.latitude, 1e-9)
+        assertTrue(first.extras?.containsKey(EXTRA_INTERPOLATED) != true)
+        // Nor does a pending intent request's first location.
+        success { client.registerLocationUpdates(receiver, LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY, 60_000L)
+            .setGranularity(Granularity.GRANULARITY_FINE).build(), it) }
+        val delivered = LocationResult.extractResult(shadowOf(app).broadcastIntents.last { it.action == action })!!.lastLocation!!
+        assertEquals(45.0, delivered.latitude, 1e-9)
+        assertTrue(delivered.extras?.containsKey(EXTRA_INTERPOLATED) != true)
+    }
+
+    @Test fun aRestartNeverRevivesAnIndoorFixThatGpsContradicted() {
+        // 100m fence, the phone 150m north of its center. A biased access point puts it 40m from the center.
+        fun register() = success { client.addGeofencesWithCallback(GeofencingRequest.Builder().setInitialTrigger(1)
+            .addGeofence(Geofence.Builder().setRequestId("shop").setCircularRegion(45.0, 10.0, 100f)
+                .setTransitionTypes(3).setExpirationDuration(Geofence.NEVER_EXPIRE).build()).build(), receiver, it) }
+        register()
+        fix(45.00135, uncertainty = 8f)
+        fix(45.00036, seconds = 20, uncertainty = 120f)
+        // Registering it again writes the cache while that Wi-Fi fix is pending...
+        CachePendingIntentShadow.writes = 0
+        register()
+        assertEquals(1, CachePendingIntentShadow.writes)
+        // ...and GPS then contradicts it, which is not worth a write of its own.
+        fix(45.00135, seconds = 5, uncertainty = 8f)
+        manager.geofenceManager.stop()
+        createService()
+        // After the restart the next biased fix, 15s after the contradicted one, starts over: no ENTER.
+        fix(45.00036, seconds = 10, uncertainty = 120f)
+        assertTrue(events().isEmpty())
+    }
+
+    @Test fun aBalancedProbeWhoseFixIsAmbiguousStillGetsItsGpsProbe() {
+        val system = shadowOf(app.getSystemService(SystemLocationManager::class.java))
+        val fence = Geofence.Builder().setRequestId("stop").setCircularRegion(45.0, 10.0, 100f)
+            .setTransitionTypes(7).setLoiteringDelay(15_000).setNotificationResponsiveness(60_000)
+            .setExpirationDuration(Geofence.NEVER_EXPIRE).build()
+        success { client.addGeofencesWithCallback(GeofencingRequest.Builder().setInitialTrigger(1).addGeofence(fence).build(), receiver, it) }
+        fix(45.0)
+        assertEquals(listOf(1), events().map { it.geofenceTransition })
+        // The loitering deadline starts a balanced probe: no GPS yet.
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(16))
+        assertTrue(system.getLocationRequests("gps").isEmpty())
+        // The next fix sits on the boundary. Whether the balanced probe or the sampler takes it first (a GPS probe
+        // preempts a balanced one still waiting; a balanced one that comes back ambiguous follows up with GPS),
+        // GPS is asked once, briefly.
+        fix(45.00090, seconds = 1, uncertainty = 30f)
+        assertEquals(listOf(1), events().map { it.geofenceTransition })
+        assertTrue(system.getLocationRequests("gps").single().durationMillis in 1..10_000L)
+        // GPS answers from the center: DWELL, and GPS is off again.
+        fix(45.0, seconds = 1)
+        assertEquals(listOf(1, 4), events().map { it.geofenceTransition })
+        assertTrue(system.getLocationRequests("gps").isEmpty())
+    }
+
     @Test fun modernCallbacksRouteGroupedEventsWithoutRepeatingArrivalOnRefresh() {
         val stub = IGoogleLocationManagerService.Stub::class.java
         for ((name, code) in mapOf("addGeofencesWithCallback" to 97, "removeGeofencesWithCallback" to 98)) {

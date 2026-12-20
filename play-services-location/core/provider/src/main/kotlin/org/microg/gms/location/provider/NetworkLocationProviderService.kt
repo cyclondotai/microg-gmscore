@@ -1,3 +1,4 @@
+// Modified by Cyclon in 2026: Apps of the system network provider never see microG's interpolation mark.
 /*
  * SPDX-FileCopyrightText: 2023 microG Project Team
  * SPDX-License-Identifier: Apache-2.0
@@ -20,6 +21,7 @@ import kotlin.math.max
 class NetworkLocationProviderService : IntentLocationProviderService() {
     override fun extractLocation(intent: Intent): Location? = intent.getParcelableExtra<Location?>(EXTRA_LOCATION)?.apply {
         extras?.remove(LOCATION_EXTRA_PRECISION)
+        extras?.remove(EXTRA_INTERPOLATED)
     }
 
     override fun requestIntentUpdated(currentRequest: ProviderRequestUnbundled?, pendingIntent: PendingIntent) {

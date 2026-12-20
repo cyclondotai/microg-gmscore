@@ -432,7 +432,7 @@ internal class GeofenceManager(
                             enteredAt = row.getLong("entered"),
                             dwelled = row.getBoolean("dwelled"),
                             dwellArmed = row.getBoolean("armed"),
-                            pendingInsideAtMs = row.getLong("pending"),
+                            // No pending indoor fix: the outside fix that ended it may never have been written.
                             enteredViaIndoor = row.getBoolean("viaIndoor"),
                             indoorCandidateSeen = row.getBoolean("candidateSeen"),
                             indoorSuppressedUntilMs = row.getLong("suppressedUntil"),
@@ -574,7 +574,6 @@ internal class GeofenceManager(
                 putLong("entered", record.state.enteredAt)
                 putBoolean("dwelled", record.state.dwelled)
                 putBoolean("armed", record.state.dwellArmed)
-                putLong("pending", record.state.pendingInsideAtMs)
                 putBoolean("viaIndoor", record.state.enteredViaIndoor)
                 putBoolean("candidateSeen", record.state.indoorCandidateSeen)
                 putLong("suppressedUntil", record.state.indoorSuppressedUntilMs)

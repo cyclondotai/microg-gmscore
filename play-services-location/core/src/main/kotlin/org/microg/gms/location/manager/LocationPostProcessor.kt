@@ -1,4 +1,5 @@
-// Modified by Cyclon in 2026: Keep the interpolation mark for microG's own geofence samplers.
+// Modified by Cyclon in 2026: Keep the interpolation mark for microG's own geofence samplers, and strip every
+// extra that is not allowed (removing keys while iterating the live key set skipped some).
 /*
  * SPDX-FileCopyrightText: 2023 microG Project Team
  * SPDX-License-Identifier: Apache-2.0
@@ -121,7 +122,7 @@ class LocationPostProcessor {
 
         private fun Location.stripExtras(allowList: List<String>): Location {
             val extras = extras
-            for (key in extras?.keySet().orEmpty()) {
+            for (key in extras?.keySet()?.toList().orEmpty()) {
                 if (key !in allowList) {
                     extras?.remove(key)
                 }

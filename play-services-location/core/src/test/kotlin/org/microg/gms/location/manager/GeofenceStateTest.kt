@@ -106,7 +106,7 @@ class GeofenceStateTest {
         val confirmed = indoor(soon.state, 115_000)
         assertEquals(listOf(1), confirmed.transitions)
         assertEquals(GeofenceState(inside = true, enteredAt = 115_000, dwellArmed = true, enteredViaIndoor = true), confirmed.state)
-        // DWELL still needs a confident fix after the delay, as for any other entry.
+        // Indoor evidence alone earns no DWELL while the stay is on trial; a confident fix after the delay does.
         val ambiguousStay = indoor(confirmed.state, 145_000)
         assertTrue(ambiguousStay.transitions.isEmpty())
         assertEquals(confirmed.state, ambiguousStay.state)
@@ -312,6 +312,123 @@ class GeofenceStateTest {
         assertEquals(listOf(1), indoor(blended.state, 30_000).transitions)
         // Interpolated or not, a confident fix still decides.
         assertEquals(listOf(1), geofenceStep(GeofenceState(), 5f, 5f, 150f, 1_000, 7, 5, 30_000, measured = false).transitions)
+    }
+
+    @Test
+    fun aBlendNeverBreaksNorContradictsAPendingIndoorFix() {
+        fun blend(state: GeofenceState, now: Long, distance: Float, accuracy: Float) =
+            geofenceStep(state, distance, accuracy, 150f, now, 7, 5, 30_000, measured = false)
+        val armed = indoor(GeofenceState(inside = false), 1_000).state
+        // Drifting towards a cell fix: ambiguous, but its center is too far out to be indoor evidence itself.
+        assertFalse(geofenceIndoorCandidate(110f, 200f, 150f))
+        val drift = blend(armed, 10_000, 110f, 200f)
+        assertTrue(drift.transitions.isEmpty())
+        assertEquals(armed, drift.state)
+        // Disjoint from the fence: it says outside, but contradicts nothing and starts no hold-off.
+        assertEquals(GeofenceClassification.OUTSIDE, geofenceClassify(600f, 200f, 150f, false))
+        val away = blend(drift.state, 12_000, 600f, 200f)
+        assertTrue(away.transitions.isEmpty())
+        assertEquals(armed, away.state)
+        // The next measured Wi-Fi fix confirms the run, as if the blends had never been.
+        assertEquals(listOf(1), indoor(away.state, 20_000).transitions)
+        // The same fixes measured would have broken the run, or contradicted it.
+        assertEquals(0L, indoor(armed, 10_000, distance = 110f).state.pendingInsideAtMs)
+        assertTrue(indoor(armed, 12_000, distance = 600f).state.indoorSuppressed(12_000))
+        // A blend that exits a stay entered on indoor evidence starts no hold-off either.
+        val entered = indoor(armed, 20_000).state
+        val left = blend(entered, 30_000, 600f, 200f)
+        assertEquals(listOf(2), left.transitions)
+        assertEquals(0L, left.state.indoorSuppressedUntilMs)
+        assertFalse(left.state.enteredViaIndoor)
+    }
+
+    @Test
+    fun onlyAConfirmationStillPendingIsContradicted() {
+        val armed = biasedWifi(GeofenceState(inside = false), 10_000).state
+        // Within the confirmation window an outside fix contradicts the pending fix...
+        assertTrue(gps(armed, 10_000 + GEOFENCE_INDOOR_CONFIRM_MAX_MS).state.indoorSuppressed(10_000 + GEOFENCE_INDOOR_CONFIRM_MAX_MS))
+        // ...but once the pending fix is stale there is nothing left to contradict: no hold-off.
+        val late = gps(armed, 10_001 + GEOFENCE_INDOOR_CONFIRM_MAX_MS)
+        assertEquals(GeofenceState(inside = false), late.state)
+        // So an hours-old indoor fix cannot hold up an arrival: the venue's Wi-Fi confirms within seconds.
+        val stale = gps(armed, 3_600_000).state
+        assertEquals(listOf(1), biasedWifi(biasedWifi(stale, 3_630_000).state, 3_650_000).transitions)
+    }
+
+    @Test
+    fun leavingAStayThatOutlivedItsTrialStartsNoHoldOff() {
+        val entered = indoor(indoor(GeofenceState(inside = false), 10_000).state, 30_000).state
+        assertTrue(entered.indoorOnTrial(30_000))
+        assertTrue(entered.indoorOnTrial(30_000 + GEOFENCE_INDOOR_ENTRY_TRIAL_MS - 1))
+        assertFalse(entered.indoorOnTrial(30_000 + GEOFENCE_INDOOR_ENTRY_TRIAL_MS))
+        // An hour at home on Wi-Fi alone, then out the door: GPS sees the phone outside.
+        var state = entered
+        for (t in 60_000L until 3_600_000L step 60_000L) state = indoor(state, t).state
+        assertTrue(state.enteredViaIndoor)
+        val out = step(state, 400f, 3_600_000, accuracy = 8f, radius = 150f)
+        assertEquals(listOf(2), out.transitions)
+        assertEquals(0L, out.state.indoorSuppressedUntilMs)
+        // Back three minutes later: the Wi-Fi confirms within seconds, not fifteen minutes later.
+        val back = indoor(indoor(out.state, 3_780_000).state, 3_800_000)
+        assertEquals(listOf(1), back.transitions)
+        // Within the trial the same exit still contradicts the evidence the stay was entered on.
+        val early = step(entered, 400f, 30_000 + GEOFENCE_INDOOR_ENTRY_TRIAL_MS - 1, accuracy = 8f, radius = 150f)
+        assertEquals(listOf(2), early.transitions)
+        assertTrue(early.state.indoorSuppressed(30_000 + GEOFENCE_INDOOR_ENTRY_TRIAL_MS))
+        val late = step(entered, 400f, 30_000 + GEOFENCE_INDOOR_ENTRY_TRIAL_MS, accuracy = 8f, radius = 150f)
+        assertEquals(0L, late.state.indoorSuppressedUntilMs)
+    }
+
+    @Test
+    fun indoorEvidenceEarnsDwellOnceTheStayIsOffTrial() {
+        // Entered on a confident fix, then indoors on Wi-Fi alone: the first indoor fix past the delay earns DWELL.
+        val confident = step(GeofenceState(inside = false), 10f, 10_000, accuracy = 8f, radius = 150f).state
+        assertTrue(indoor(confident, 39_999).transitions.isEmpty())
+        val dwelled = indoor(confident, 40_000)
+        assertEquals(listOf(4), dwelled.transitions)
+        assertEquals(confident.copy(dwelled = true), dwelled.state)
+        assertTrue(indoor(dwelled.state, 70_000).transitions.isEmpty())
+        // Neither a blend nor a boundary reading counts.
+        assertTrue(geofenceStep(confident, 40f, 200f, 150f, 40_000, 7, 5, 30_000, measured = false).transitions.isEmpty())
+        assertTrue(indoor(confident, 40_000, distance = 140f, accuracy = 60f).transitions.isEmpty())
+        // A stay entered on indoor evidence waits out its trial: GPS may still show it was never inside.
+        val entered = indoor(indoor(GeofenceState(inside = false), 10_000).state, 30_000).state
+        val trialEnd = 30_000 + GEOFENCE_INDOOR_ENTRY_TRIAL_MS
+        assertTrue(indoor(entered, trialEnd - 1).transitions.isEmpty())
+        assertEquals(listOf(4), indoor(entered, trialEnd).transitions)
+        // No DWELL without the DWELL mask.
+        assertTrue(indoor(confident, 40_000, transitions = 3).transitions.isEmpty())
+    }
+
+    @Test
+    fun aCellSizedFixIsNeverIndoorEvidenceEvenForALargeFence() {
+        // A 400m fence: 300m is within 0.5r..2r and still counts, a 350m cell fix around a tower inside does not.
+        assertTrue(geofenceIndoorCandidate(100f, GEOFENCE_INDOOR_MAX_ACCURACY_M, 400f))
+        assertFalse(geofenceIndoorCandidate(100f, 350f, 400f))
+        assertFalse(geofenceIndoorCandidate(100f, 800f, 1_000f))
+        val cell = step(GeofenceState(inside = false), 100f, 10_000, accuracy = 350f, radius = 400f)
+        assertEquals(0L, cell.state.pendingInsideAtMs)
+        assertTrue(step(cell.state, 100f, 30_000, accuracy = 350f, radius = 400f).transitions.isEmpty())
+    }
+
+    @Test
+    fun indoorEvidenceThatKeepsConfirmingASettledStayRelaxesSamplingAndProbing() {
+        val confident = step(GeofenceState(inside = false), 10f, 10_000, accuracy = 8f, radius = 150f).state
+        // Before the stay settles, and for a boundary reading, nothing changes.
+        assertEquals(GEOFENCE_CONFIRMATION_COOLDOWN_MS, geofenceProbeCooldownMs(140f, 60f, 150f, confident, 600_000))
+        assertTrue(geofenceIntervalForFix(60_000, 40f, 200f, 150f, confident, 20_000) < 60_000)
+        // Settled, indoor evidence samples at the fence's responsiveness, and probes GPS half-hourly.
+        assertEquals(60_000L, geofenceIntervalForFix(60_000, 40f, 200f, 150f, confident, 70_000))
+        assertEquals(GEOFENCE_INDOOR_STAY_PROBE_COOLDOWN_MS, geofenceProbeCooldownMs(40f, 200f, 150f, confident, 70_000))
+        // A stay on trial keeps both, so the GPS probe that may contradict it comes on time.
+        val entered = indoor(indoor(GeofenceState(inside = false), 10_000).state, 30_000).state
+        val onTrial = 30_000 + GEOFENCE_INDOOR_ENTRY_TRIAL_MS - 1
+        assertTrue(geofenceIntervalForFix(60_000, 40f, 200f, 150f, entered, onTrial) < 60_000)
+        assertEquals(GEOFENCE_CONFIRMATION_COOLDOWN_MS, geofenceProbeCooldownMs(40f, 200f, 150f, entered, onTrial))
+        assertEquals(60_000L, geofenceIntervalForFix(60_000, 40f, 200f, 150f, entered, onTrial + 1))
+        assertEquals(GEOFENCE_INDOOR_STAY_PROBE_COOLDOWN_MS, geofenceProbeCooldownMs(40f, 200f, 150f, entered, onTrial + 1))
+        // Outside, the ordinary cooldown.
+        assertEquals(GEOFENCE_CONFIRMATION_COOLDOWN_MS, geofenceProbeCooldownMs(40f, 200f, 150f, GeofenceState(inside = false), 70_000))
     }
 
     @Test
