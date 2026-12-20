@@ -376,6 +376,15 @@ class GeofenceDeliveryTest : LifecycleOwner {
         assertEquals(listOf(1), events().map { it.geofenceTransition })
     }
 
+    @Test fun preciseBoundaryReadingStopsAnOutstandingProbe() {
+        registerShop()
+        shopWifi(6)
+        assertEquals(1, gpsRequests().size)
+        fix(45.00090, seconds = 2, uncertainty = 4f)
+        assertTrue(events().isEmpty())
+        assertTrue(gpsRequests().isEmpty())
+    }
+
     @Test fun blendedExitCannotHideTheGpsContradiction() {
         registerShop()
         shopWifi(6)

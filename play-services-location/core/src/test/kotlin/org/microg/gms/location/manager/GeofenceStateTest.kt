@@ -239,12 +239,18 @@ class GeofenceStateTest {
         assertFalse(geofenceNeedsConfirmation(40f, 120f, 100f, state, 110_000))
         // ...though a boundary reading still may.
         assertTrue(geofenceNeedsConfirmation(100f, 30f, 100f, state, 110_000))
-        // An outside fix while they keep coming renews the hold-off...
-        val renewed = gps(state, 120_000)
-        val end = 120_000 + GEOFENCE_INDOOR_OUTSIDE_HOLDOFF_MS
+        // Additional outside readings during the short pause cannot preempt its recheck.
+        assertEquals(0L, gps(state, 136_000).state.indoorSuppressedUntilMs)
+        val early = gps(state, 120_000)
+        assertEquals(135_000L, early.state.indoorSuppressedUntilMs)
+        val recheck = biasedWifi(early.state, 135_000)
+        val renewed = gps(recheck.state, 138_000)
+        val end = 138_000 + GEOFENCE_INDOOR_OUTSIDE_HOLDOFF_MS
         assertEquals(end, renewed.state.indoorSuppressedUntilMs)
         assertEquals(0L, renewed.state.lastIndoorCandidateAtMs)
-        // ...one with nothing indoor in between keeps it without extending it...
+        val persistent = gps(biasedWifi(renewed.state, 200_000).state, 210_000)
+        assertEquals(210_000L + GEOFENCE_INDOOR_OUTSIDE_HOLDOFF_MS, persistent.state.indoorSuppressedUntilMs)
+        // With nothing indoor in between, GPS keeps the deadline without extending it.
         val kept = gps(renewed.state, 800_000)
         assertEquals(end, kept.state.indoorSuppressedUntilMs)
         // ...and once it ends, the next indoor fix arms (and asks for GPS) again.

@@ -1310,6 +1310,72 @@ class GeofenceLifecycleTest {
     }
 
     @Test
+    fun anOutsideReadingDuringTheFirstPauseCannotPostponeARealArrival() {
+        val h = Harness()
+        h.addFence(spec = fenceSpec("home", radius = 150f, transitionTypes = ENTER or EXIT))
+        fun outside(at: Long) {
+            h.nowMs = at
+            h.sendFix(latitude = 37.00167, longitude = HOME_LON, accuracy = 8f)
+        }
+        h.indoorFix()
+        outside(13_000)
+        h.nowMs = 33_000
+        h.indoorFix()
+        outside(48_000)
+        for (t in 70_000L..130_000L step 20_000L) {
+            h.nowMs = t
+            assertTrue(h.indoorFix().deliveries.isEmpty())
+        }
+        h.nowMs = 150_000
+        assertEquals(GeofenceProbeReason.AMBIGUOUS, h.indoorFix().probeRequests.single().reason)
+        h.nowMs = 170_000
+        assertEquals(listOf(ENTER), h.indoorFix().deliveries.map { it.transitionType })
+    }
+
+    @Test
+    fun aRecheckDelayedByOwnerSpacingCanContradictWifiBeforeEnter() {
+        val h = Harness()
+        h.addFences(specs = listOf(fenceSpec("home", radius = 150f), fenceSpec("other", lat = FAR_LAT)))
+        h.indoorFix()
+        h.nowMs = 13_000
+        h.sendFix(latitude = 37.00167, longitude = HOME_LON, accuracy = 8f)
+        h.nowMs = 80_000
+        assertEquals(setOf("other"), h.indoorFix(latitude = FAR_LAT + 0.00081, accuracy = 30f)
+            .probeRequests.single().charge!!.previous.keys)
+        h.nowMs = 133_000
+        assertTrue(h.indoorFix().probeRequests.isEmpty())
+        h.nowMs = 149_000
+        val recheck = h.indoorFix()
+        assertEquals(setOf("home"), recheck.probeRequests.single().charge!!.previous.keys)
+        assertTrue(recheck.deliveries.isEmpty())
+        h.nowMs = 153_000
+        assertTrue(h.sendFix(latitude = 37.00167, longitude = HOME_LON, accuracy = 8f).deliveries.isEmpty())
+        assertTrue(h.deliveries.isEmpty())
+    }
+
+    @Test
+    fun aFullOwnerBudgetDefersTheRecheckWithoutLockingOutAnArrival() {
+        val h = Harness()
+        h.addFences(specs = listOf(fenceSpec("home", radius = 150f), fenceSpec("a", lat = FAR_LAT),
+            fenceSpec("b", lat = VERY_FAR_LAT)))
+        h.indoorFix()
+        h.nowMs = 13_000
+        h.sendFix(latitude = 37.00167, longitude = HOME_LON, accuracy = 8f)
+        h.nowMs = 70_000
+        h.indoorFix(latitude = FAR_LAT + 0.00081, accuracy = 30f)
+        h.nowMs = 130_000
+        h.indoorFix(latitude = VERY_FAR_LAT + 0.00081, accuracy = 30f)
+        assertEquals(3, h.probes.size)
+        for (t in listOf(133_000L, 149_000L, 193_000L)) {
+            h.nowMs = t
+            assertTrue(h.indoorFix().deliveries.isEmpty())
+        }
+        h.nowMs = 213_000
+        assertEquals(listOf(ENTER), h.indoorFix().deliveries.map { it.transitionType })
+        assertEquals(3, h.probes.size)
+    }
+
+    @Test
     fun aRecheckIsChargedOnceAndDoesNotBypassTheOwnerCap() {
         val budget = GeofenceProbeBudget()
         val state = GeofenceState(inside = false, indoorSuppressedUntilMs = 130_000L)

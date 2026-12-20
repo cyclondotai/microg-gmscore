@@ -40,6 +40,7 @@ internal suspend fun LocationManager.confirmGeofenceLocation(
             // Priority requests GPS, but the first fused callback can still be another Wi-Fi
             // observation or a warming GPS fix. Keep the original deadline until uncertainty clears.
             val unresolved = ambiguousFences.any { fence ->
+                if (!geofenceCanRefine(location.accuracy, fence.radius)) return@any false
                 val distance = geofenceDistanceMeters(location.latitude, location.longitude, fence.latitude, fence.longitude)
                 geofenceClassify(distance, location.accuracy, fence.radius) == GeofenceClassification.AMBIGUOUS
             }

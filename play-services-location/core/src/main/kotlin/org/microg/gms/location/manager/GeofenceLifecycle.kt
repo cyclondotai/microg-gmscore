@@ -115,10 +115,12 @@ internal class GeofenceProbeBudget {
         return until > 0L && elapsedMs >= until && (lastProbeByFence[fenceId] ?: return false) < until
     }
 
+    fun spacingLimited(nowMs: Long): Boolean =
+        recent.lastOrNull()?.let { nowMs - it < GEOFENCE_PROBE_MIN_SPACING_MS } == true
+
     fun ownerReady(nowMs: Long): Boolean {
         while (recent.isNotEmpty() && nowMs - recent.first() >= GEOFENCE_PROBE_WINDOW_MS) recent.removeFirst()
-        val last = recent.lastOrNull()
-        return recent.size < GEOFENCE_PROBE_MAX_PER_WINDOW && (last == null || nowMs - last >= GEOFENCE_PROBE_MIN_SPACING_MS)
+        return recent.size < GEOFENCE_PROBE_MAX_PER_WINDOW && !spacingLimited(nowMs)
     }
 
     /**
@@ -674,9 +676,15 @@ internal class GeofenceLifecycleEngine<P, L, F>(
                 }
                 val distance = distanceMeters(fix.latitude, fix.longitude, entry.spec.latitude, entry.spec.longitude)
                 recordDiagnostics(entry, fix, distance)
+                var deferForRecheck = false
                 if (geofenceNeedsConfirmation(distance, fix.accuracy, entry.spec.radius, entry.state, fix.elapsedMs)) {
                     val recheck = budget.canRecheck(entry.spec.requestId, entry.state, fix.elapsedMs) &&
                         geofenceIndoorCandidate(distance, fix.accuracy, entry.spec.radius)
+                    // Start the pair on the fix that can actually request GPS. Wait out
+                    // owner spacing, but never block arrivals for the whole ten-minute cap.
+                    deferForRecheck = recheck && !budget.ownerReady(nowMs) &&
+                        (budget.spacingLimited(nowMs) ||
+                            fix.elapsedMs - entry.state.indoorSuppressedUntilMs < GEOFENCE_PROBE_MIN_SPACING_MS)
                     ambiguousFences[entry.spec.requestId] = if (recheck) 0L else {
                         geofenceProbeCooldownMs(distance, fix.accuracy, entry.spec.radius, entry.state, fix.elapsedMs)
                     }
@@ -700,6 +708,7 @@ internal class GeofenceLifecycleEngine<P, L, F>(
                     entry.spec.transitionTypes,
                     entry.initialTrigger,
                     entry.spec.loiteringDelay,
+                    deferForRecheck = deferForRecheck,
                     recentStayProbe = entry.state.inside == true &&
                         budget.recentlyProbedStay(entry.spec.requestId, entry.state.enteredAt, fix.elapsedMs),
                 )

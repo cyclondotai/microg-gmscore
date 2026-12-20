@@ -177,13 +177,16 @@ internal fun geofenceClassify(
     return GeofenceClassification.AMBIGUOUS
 }
 
+internal fun geofenceCanRefine(accuracy: Float, radius: Float): Boolean =
+    accuracy > (radius * 0.15f).coerceIn(5f, 10f)
+
 /**
  * A second fix cannot usefully sharpen an already precise boundary reading. Nor is GPS spent on an indoor
  * fix while indoor evidence is suppressed at [nowMs]: GPS has just contradicted it, and once the hold-off ends
  * the first indoor fix probes again before a second one could confirm anything.
  */
 internal fun geofenceNeedsConfirmation(distance: Float, accuracy: Float, radius: Float, state: GeofenceState, nowMs: Long): Boolean =
-    accuracy > (radius * 0.15f).coerceIn(5f, 10f) &&
+    geofenceCanRefine(accuracy, radius) &&
         geofenceClassify(distance, accuracy, radius, state.inside) == GeofenceClassification.AMBIGUOUS &&
         !(state.inside != true && state.indoorSuppressed(nowMs) && geofenceIndoorCandidate(distance, accuracy, radius))
 
@@ -228,6 +231,7 @@ internal fun geofenceStep(
     dwell: Int,
     measured: Boolean = true,
     recentStayProbe: Boolean = false,
+    deferForRecheck: Boolean = false,
 ): GeofenceStep {
     // Interpolation repeats old evidence. Even a geometrically disjoint blend cannot end a trial.
     if (!measured) return GeofenceStep(state, emptyList())
@@ -251,9 +255,8 @@ internal fun geofenceStep(
             }
             // Any other ambiguous fix breaks the run: one multipath spike or boundary jitter never enters.
             if (!candidate) return GeofenceStep(state.copy(pendingInsideAtMs = 0L), emptyList())
-            // GPS contradicted indoor evidence here a moment ago: note this one, so the next outside fix renews
-            // the hold-off, but confirm nothing.
-            if (state.indoorSuppressed(now)) {
+            // Track continued bias during a pause, but start a fresh pair when the recheck can run.
+            if (state.indoorSuppressed(now) || deferForRecheck) {
                 return GeofenceStep(state.copy(pendingInsideAtMs = 0L, lastIndoorCandidateAtMs = now), emptyList())
             }
             val pending = state.pendingInsideAtMs
@@ -292,13 +295,18 @@ internal fun geofenceStep(
         classification == GeofenceClassification.OUTSIDE -> {
             val recentCandidate = state.lastIndoorCandidateAtMs > 0L &&
                 now - state.lastIndoorCandidateAtMs in 0L..GEOFENCE_INDOOR_CONFIRM_MAX_MS
-            val contradicted = recentCandidate || state.indoorOnTrial(now) || recentStayProbe
-            val repeated = state.indoorSuppressedUntilMs > 0L &&
-                now - state.indoorSuppressedUntilMs <= GEOFENCE_INDOOR_CONFIRM_MAX_MS
+            // Leave the last two minutes of a pause fixed so repeated readings on the
+            // approach cannot skip the recheck. Only fresh evidence after that deadline
+            // can escalate a short pause. Persistent bias can still renew a long pause.
+            val until = state.indoorSuppressedUntilMs
+            val renewLong = until - now > GEOFENCE_INDOOR_RECHECK_MS
+            val contradicted = (recentCandidate && (renewLong || state.lastIndoorCandidateAtMs >= until)) ||
+                state.indoorOnTrial(now) || recentStayProbe
+            val repeated = renewLong || (until > 0L && now - until in 0L..GEOFENCE_INDOOR_CONFIRM_MAX_MS)
             val pause = if (repeated) GEOFENCE_INDOOR_OUTSIDE_HOLDOFF_MS else GEOFENCE_INDOOR_RECHECK_MS
             next.copy(indoorSuppressedUntilMs = when {
                 contradicted -> if (now > Long.MAX_VALUE - pause) Long.MAX_VALUE else now + pause
-                state.indoorSuppressed(now) -> state.indoorSuppressedUntilMs
+                state.indoorSuppressed(now) -> until
                 else -> 0L
             })
         }
