@@ -10,6 +10,7 @@ option java_multiple_files = true;
 
 import "EnterpriseClientPolicy.proto";
 import "DeliveryResponse.proto";
+import "ResolveWebApkResponse.proto";
 import "LicenseResult.proto";
 import "UploadDeviceConfigResponse.proto";
 import "GetItemsResponse.proto";
@@ -40,6 +41,7 @@ message Payload {
     optional LicenseCheckV1Response licenseV1Response = 76;
     optional SkuDetailsResponse skuDetailsResponse = 82;
     optional AcquireResponse acquireResponse = 94;
+    optional ResolveWebApkResponse resolveWebApkResponse = 98;
     optional EnterpriseClientPolicyResponse enterpriseClientPolicyResponse = 135;
     optional AcknowledgePurchaseResponse acknowledgePurchaseResponse = 140;
     optional LicenseCheckV2Response licenseV2Response = 173;

@@ -330,6 +330,18 @@
             </intent-filter>
         </service>
 
+        <service android:name="com.google.android.finsky.installapi.PlayInstallService"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.finsky.BIND_PLAY_INSTALL_SERVICE"/>
+            </intent-filter>
+        </service>
+
+        <service android:name="com.google.android.finsky.installapi.WebApkInstallJob"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
         <service
             android:name="com.google.android.finsky.inappreviewservice.InAppReviewService"
             android:exported="true">

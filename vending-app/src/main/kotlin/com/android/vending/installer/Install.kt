@@ -74,6 +74,9 @@ internal suspend fun Context.installPackagesFromNetwork(
         httpClient: HttpClient = HttpClient(),
         isUpdate: Boolean = false,
         splitInstall: Boolean = false,
+        silentInstall: Boolean = false,
+        reuseExistingSession: Boolean = true,
+        onSessionCommitted: (Int) -> Unit = {},
         emitProgress: (notifyId: Int, InstallProgress) -> Unit = { _, _ -> }
 ) {
 
@@ -86,6 +89,9 @@ internal suspend fun Context.installPackagesFromNetwork(
             notifyId = notifyId,
             isUpdate = isUpdate,
             splitInstall = splitInstall,
+            silentInstall = silentInstall,
+            reuseExistingSession = reuseExistingSession,
+            onSessionCommitted = onSessionCommitted,
             emitProgress = emitProgress,
     ) {downloadedBytes, notifyId, fileName, to ->
         val component = components.find { it.componentName == fileName }!!
@@ -140,6 +146,9 @@ internal suspend fun Context.installPackagesInternal(
         notifyId: Int,
         isUpdate: Boolean = false,
         splitInstall: Boolean = false,
+        silentInstall: Boolean = false,
+        reuseExistingSession: Boolean = true,
+        onSessionCommitted: (Int) -> Unit = {},
         emitProgress: (notifyId: Int, InstallProgress) -> Unit = { _, _ -> },
         readComponentSize: suspend (PackageInstaller.Session, String) -> Long = ::readStagedComponentSize,
         writeComponent: suspend (downloadedBytes: Long, notifyId: Int, componentName: String, to: OutputStream) -> Unit
@@ -161,6 +170,8 @@ internal suspend fun Context.installPackagesInternal(
     params.setInstallLocation(PackageInfo.INSTALL_LOCATION_INTERNAL_ONLY)
     if (splitInstall) {
         configureSplitInstallSessionParams(params, packageName)
+    } else if (silentInstall && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        params.setRequireUserAction(SessionParams.USER_ACTION_NOT_REQUIRED)
     }
     try {
         @SuppressLint("PrivateApi") val method = SessionParams::class.java.getDeclaredMethod(
@@ -179,7 +190,7 @@ internal suspend fun Context.installPackagesInternal(
         // Hold the per-package mutex only while preparing, streaming, and committing the session
         // so an unanswered confirmation dialog during deferred.await() cannot block future installs.
         packageInstallMutex(packageName).withLock {
-            val reusable = packageInstaller.findReusableSession(key)
+            val reusable = if (reuseExistingSession) packageInstaller.findReusableSession(key) else null
             sessionId = reusable?.sessionId ?: packageInstaller.createSession(params)
             activeInstallSessionIds.add(sessionId)
             for (info in packageInstaller.mySessions) {
@@ -252,6 +263,7 @@ internal suspend fun Context.installPackagesInternal(
             emitProgress(notifyId, CommitingSession)
             session!!.commit(pendingIntent.intentSender)
             committed = true
+            onSessionCommitted(sessionId)
         }
 
         Log.d(TAG, "installPackages session commit")

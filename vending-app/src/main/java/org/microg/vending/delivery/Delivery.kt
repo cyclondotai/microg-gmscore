@@ -20,9 +20,12 @@ import com.google.android.finsky.syncDeviceInfo
 import org.microg.vending.billing.core.AuthData
 import org.microg.vending.billing.core.GooglePlayApi
 import org.microg.vending.billing.core.GooglePlayApi.Companion.URL_DELIVERY
+import org.microg.vending.billing.core.GooglePlayApi.Companion.URL_RESOLVE_WEBAPK
 import org.microg.vending.billing.core.HttpClient
 import org.microg.vending.billing.proto.GoogleApiResponse
+import org.microg.vending.delivery.proto.ResolveWebApkResponse
 import org.microg.vending.splitinstall.SPLIT_LANGUAGE_TAG
+import java.net.URLEncoder
 
 private const val TAG = "GmsVendingDelivery"
 
@@ -38,9 +41,10 @@ suspend fun HttpClient.requestDownloadUrls(
         auth: AuthData,
         requestSplitPackages: List<String>? = null,
         deliveryToken: String? = null,
+        skipBulkGrant: Boolean = false,
 ): List<PackageComponent> {
 
-    val requestUrl = StringBuilder("$URL_DELIVERY?doc=$packageName&ot=1&vc=$versionCode")
+    val requestUrl = StringBuilder("$URL_DELIVERY?doc=${URLEncoder.encode(packageName, "UTF-8")}&ot=1&vc=$versionCode")
 
     requestSplitPackages?.apply {
         requestUrl.append(
@@ -50,7 +54,7 @@ suspend fun HttpClient.requestDownloadUrls(
     }
 
     deliveryToken?.let {
-        requestUrl.append("&dtok=$it")
+        requestUrl.append("&dtok=").append(URLEncoder.encode(it, "UTF-8"))
     }
 
     Log.v(TAG, "requestDownloadUrls start")
@@ -59,7 +63,7 @@ suspend fun HttpClient.requestDownloadUrls(
     }
     Log.d(TAG, "requestDownloadUrls languages: $languages")
 
-    val androidId = auth.gsfId.toLong(16)
+    val androidId = parseHexAndroidId(auth.gsfId)
     val headers = buildRequestHeaders(
         auth = auth.authToken,
         androidId = androidId,
@@ -69,25 +73,28 @@ suspend fun HttpClient.requestDownloadUrls(
         (if (requestSplitPackages != null) listOf("X-DFE-Encoded-Targets", "X-DFE-Phenotype", "X-DFE-Device-Id", "X-DFE-Client-Id") else emptyList()).toSet()
     )
 
-    kotlin.runCatching {
-        //Authorize the account to prevent the inability to obtain split information
-        post(
-                url = GooglePlayApi.URL_BULK,
-                headers = headers,
-                payload = BulkRequestWrapper.build {
-                    request(BulkRequest.build {
-                        packageName(packageName)
-                        grant(BulkGrant.build { grantLevel = 1 })
-                    })
-                },
-                adapter = BulkResponseWrapper.ADAPTER
-        )
+    if (!skipBulkGrant) {
+        kotlin.runCatching {
+            //Authorize the account to prevent the inability to obtain split information
+            post(
+                    url = GooglePlayApi.URL_BULK,
+                    headers = headers,
+                    payload = BulkRequestWrapper.build {
+                        request(BulkRequest.build {
+                            packageName(packageName)
+                            grant(BulkGrant.build { grantLevel = 1 })
+                        })
+                    },
+                    adapter = BulkResponseWrapper.ADAPTER
+            )
+        }
     }
 
     val response = get(
         url = requestUrl.toString(),
         headers = headers,
-        adapter = GoogleApiResponse.ADAPTER
+        adapter = GoogleApiResponse.ADAPTER,
+        cache = deliveryToken == null,
     )
     Log.d(TAG, "requestDownloadUrls end status=${response.payload?.deliveryResponse?.status}")
 
@@ -147,4 +154,37 @@ internal fun allRequestedSplitsCovered(
     components: List<PackageComponent>,
 ): Boolean = requestedSplits.all { requestComponent ->
     components.any { matchesRequestedSplit(it.componentName, requestComponent) }
+}
+
+internal fun parseHexAndroidId(gsfId: String): Long {
+    val trimmed = gsfId.trim()
+    if (trimmed.isEmpty()) return 0L
+    return trimmed.toULongOrNull(16)?.toLong() ?: 0L
+}
+
+/**
+ * Call the FDFE `resolveWebApk` endpoint (`GET /fdfe/resolveWebApk?doc=<pkg>&wamToken=<token>`)
+ * to exchange Chrome's WebAPK minting token (`wam_token`) for a Play delivery token (`dtok`).
+ */
+suspend fun HttpClient.resolveWebApk(
+    packageName: String,
+    wamToken: String,
+    auth: AuthData,
+): ResolveWebApkResponse? {
+    val androidId = parseHexAndroidId(auth.gsfId)
+    val headers = buildRequestHeaders(
+        auth = auth.authToken,
+        androidId = androidId,
+    )
+    val response = get(
+        url = URL_RESOLVE_WEBAPK,
+        headers = headers,
+        params = mapOf(
+            "doc" to packageName,
+            "wamToken" to wamToken,
+        ),
+        adapter = GoogleApiResponse.ADAPTER,
+        cache = false,
+    )
+    return response.payload?.resolveWebApkResponse
 }
