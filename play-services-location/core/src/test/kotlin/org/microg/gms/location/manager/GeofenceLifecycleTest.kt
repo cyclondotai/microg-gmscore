@@ -1376,6 +1376,24 @@ class GeofenceLifecycleTest {
     }
 
     @Test
+    fun lateStayProbeExitGetsARecheckButAnUnrelatedExitDoesNot() {
+        fun exitAfter(delayMs: Long): Long {
+            val h = Harness()
+            h.addFence(spec = fenceSpec("home", radius = 150f, transitionTypes = ENTER or EXIT))
+            h.sendFix(latitude = HOME_LAT, longitude = HOME_LON)
+            h.nowMs = 3_600_000
+            assertEquals(GeofenceProbeReason.AMBIGUOUS, h.indoorFix().probeRequests.single().reason)
+            h.nowMs += delayMs
+            val exit = h.sendFix(latitude = 37.00167, longitude = HOME_LON, accuracy = 8f)
+            assertEquals(listOf(EXIT), exit.deliveries.map { it.transitionType })
+            return h.engine.getRecord(OWNER_A.packageName, "home")!!.state.indoorSuppressedUntilMs
+        }
+        // 50 ms dispatch time plus 9.97 seconds to acquire the fix.
+        assertEquals(3_610_020L + GEOFENCE_INDOOR_RECHECK_MS, exitAfter(10_020))
+        assertEquals(0L, exitAfter(15_001))
+    }
+
+    @Test
     fun aRecheckIsChargedOnceAndDoesNotBypassTheOwnerCap() {
         val budget = GeofenceProbeBudget()
         val state = GeofenceState(inside = false, indoorSuppressedUntilMs = 130_000L)

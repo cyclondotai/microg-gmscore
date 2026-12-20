@@ -816,10 +816,14 @@ internal class GeofenceManager(
                     engine.releaseProbe(probe)
                     return@withLock
                 }
+                // Both approach and ambiguity probes spend the fence cooldown. Keep
+                // listening after the target if the first fix still needs refinement.
+                val targetFences = probe.charge?.previous?.keys.orEmpty().mapNotNull { engine.getRecord(pkg, it)?.spec }
+                if (highAccuracy && targetFences.isEmpty()) {
+                    engine.releaseProbe(probe)
+                    return@withLock
+                }
                 running?.job?.cancel()
-                val ambiguousFences = if (probe.reason == GeofenceProbeReason.AMBIGUOUS) {
-                    probe.charge?.previous?.keys.orEmpty().mapNotNull { engine.getRecord(pkg, it)?.spec }
-                } else emptyList()
                 val entry = ProbeJob(highAccuracy)
                 entry.job = lifecycleScope.launch(start = CoroutineStart.LAZY) {
                     val fix = try {
@@ -827,7 +831,7 @@ internal class GeofenceManager(
                             identity, GEOFENCE_CONFIRMATION_DURATION_MS,
                             highAccuracy = highAccuracy,
                             targetElapsedMs = probe.targetElapsedMs,
-                            ambiguousFences = ambiguousFences,
+                            targetFences = targetFences,
                             // The regular sampler can miss fixes closer than its five-second floor.
                             // The engine deduplicates simultaneous deliveries by elapsed time.
                             onIntermediate = { location -> launchWithWake { evaluateLocations(pkg, listOf(location)) } },

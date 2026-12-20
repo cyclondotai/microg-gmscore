@@ -25,7 +25,7 @@ internal suspend fun LocationManager.confirmGeofenceLocation(
     durationMs: Long,
     highAccuracy: Boolean = true,
     targetElapsedMs: Long? = null,
-    ambiguousFences: List<GeofenceSpec> = emptyList(),
+    targetFences: List<GeofenceSpec> = emptyList(),
     onIntermediate: (Location) -> Unit = {},
 ): Location? {
     val binder = Binder()
@@ -39,7 +39,7 @@ internal suspend fun LocationManager.confirmGeofenceLocation(
             if (targetElapsedMs != null && location.elapsedRealtimeNanos / 1_000_000L < targetElapsedMs) return
             // Priority requests GPS, but the first fused callback can still be another Wi-Fi
             // observation or a warming GPS fix. Keep the original deadline until uncertainty clears.
-            val unresolved = ambiguousFences.any { fence ->
+            val unresolved = targetFences.any { fence ->
                 if (!geofenceCanRefine(location.accuracy, fence.radius)) return@any false
                 val distance = geofenceDistanceMeters(location.latitude, location.longitude, fence.latitude, fence.longitude)
                 geofenceClassify(distance, location.accuracy, fence.radius) == GeofenceClassification.AMBIGUOUS

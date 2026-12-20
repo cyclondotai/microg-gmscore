@@ -409,6 +409,33 @@ class GeofenceDeliveryTest : LifecycleOwner {
         assertEquals(listOf(1, 4), events().map { it.geofenceTransition })
     }
 
+    @Test fun gpsMeasuredJustBeforeTheStayProbeWasChargedStillGuardsTheExit() {
+        registerShop()
+        fix(45.0)
+        // The scan took two seconds to reach the sampler.
+        val wifi = networkFix(45.00036, 120f, 3_598)
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(2))
+        sendNetwork(wifi)
+        assertEquals(1, gpsRequests().size)
+        // GPS arrives 200 ms later with a measurement 300 ms old.
+        ShadowSystemClock.advanceBy(Duration.ofMillis(200))
+        manager.injectLocation(Location("gps").apply {
+            latitude = 45.00135
+            longitude = 10.0
+            accuracy = 8f
+            elapsedRealtimeNanos = SystemClock.elapsedRealtimeNanos() - 300_000_000L
+            time = System.currentTimeMillis() - 300L
+        })
+        idleMainLooper()
+        assertEquals(listOf(1, 2), events().map { it.geofenceTransition })
+        assertTrue(gpsRequests().isEmpty())
+        shopWifi(31)
+        shopWifi(20)
+        assertEquals(listOf(1, 2), events().map { it.geofenceTransition })
+        shopWifi(70)
+        assertEquals(1, gpsRequests().size)
+    }
+
     @Test fun aProbeThatFindsTheExitCannotLeaveTheNextArrivalUnchecked() {
         registerShop()
         fix(45.0)
@@ -697,6 +724,25 @@ class GeofenceDeliveryTest : LifecycleOwner {
         assertEquals(10_000L, system.getLocationRequests("network").single().intervalMillis)
         fix(44.99838, seconds = 10)
         assertEquals(listOf(1, 2), events().map { it.geofenceTransition })
+    }
+
+    @Test fun approachWaitsForGpsThroughAmbiguousReadingsAfterTheTarget() {
+        registerShop()
+        fix(45.00450, uncertainty = 8f)
+        fix(45.00225, seconds = 10, uncertainty = 8f)
+        assertEquals(1, gpsRequests().size)
+        // The projected entry is at six seconds and the target is one second later.
+        ShadowSystemClock.advanceBy(Duration.ofMillis(500))
+        shopWifi(7)
+        assertTrue(events().isEmpty())
+        assertEquals(1, gpsRequests().size)
+        fix(45.001125, seconds = 1, uncertainty = 35f)
+        assertTrue(events().isEmpty())
+        assertEquals(1, gpsRequests().size)
+        fix(45.00036, seconds = 1, uncertainty = 8f)
+        assertEquals(listOf(1), events().map { it.geofenceTransition })
+        assertEquals(8f, requireNotNull(events().single().triggeringLocation).accuracy, 0f)
+        assertTrue(gpsRequests().isEmpty())
     }
 
     @Test fun removingFenceDuringApproachStopsBothRequests() {

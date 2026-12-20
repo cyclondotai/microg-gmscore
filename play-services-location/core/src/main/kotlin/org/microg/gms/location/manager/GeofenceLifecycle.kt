@@ -27,6 +27,10 @@ private val TRANSIENT_CANCEL_BACKOFF_MS = longArrayOf(5_000L, 15_000L, 60_000L, 
 private val BLOCKED_RECOVERY_BACKOFF_MS = longArrayOf(15_000L, 60_000L, 300_000L, 900_000L)
 private val DWELL_PROBE_BACKOFF_MS = longArrayOf(15_000L, 30_000L, 60_000L, 120_000L)
 
+// Charging precedes dispatch and the final fix may arrive as GPS is being stopped.
+// This allowance only associates an exit with the probe, never extends GPS acquisition.
+private const val PROBE_DELIVERY_SLACK_MS = 5_000L
+
 /** Owner-wide safety cap on high-accuracy probes, on top of each fence's own cooldown. */
 internal const val GEOFENCE_PROBE_WINDOW_MS = 600_000L
 internal const val GEOFENCE_PROBE_MAX_PER_WINDOW = 3
@@ -105,8 +109,12 @@ internal class GeofenceProbeBudget {
     fun fenceReady(nowMs: Long, fenceId: String, cooldownMs: Long = GEOFENCE_CONFIRMATION_COOLDOWN_MS): Boolean =
         geofenceCanProbe(nowMs, lastProbeByFence[fenceId], cooldownMs)
 
-    fun recentlyProbedStay(fenceId: String, enteredAt: Long, elapsedMs: Long): Boolean =
-        lastProbeByFence[fenceId]?.let { it > enteredAt && elapsedMs - it in 0L..GEOFENCE_CONFIRMATION_DURATION_MS } == true
+    // Compare receipt times on both sides. A fresh GPS measurement can predate the
+    // charge when it follows a delayed network scan.
+    fun recentlyProbedStay(fenceId: String, enteredAt: Long, nowMs: Long): Boolean {
+        val chargedAt = lastProbeByFence[fenceId] ?: return false
+        return chargedAt > enteredAt && nowMs - chargedAt in 0L..(GEOFENCE_CONFIRMATION_DURATION_MS + PROBE_DELIVERY_SLACK_MS)
+    }
 
     // A probe that found the device outside cannot also check the next arrival. Permit one
     // recheck after the pause, still subject to owner spacing and cap. A new charge consumes it.
@@ -710,7 +718,7 @@ internal class GeofenceLifecycleEngine<P, L, F>(
                     entry.spec.loiteringDelay,
                     deferForRecheck = deferForRecheck,
                     recentStayProbe = entry.state.inside == true &&
-                        budget.recentlyProbedStay(entry.spec.requestId, entry.state.enteredAt, fix.elapsedMs),
+                        budget.recentlyProbedStay(entry.spec.requestId, entry.state.enteredAt, nowMs),
                 )
                 if (step.state != entry.state) {
                     if (step.state.dwellArmed && entry.state.inside != true && fix.elapsedMs < rt.fastUntilMs) {
