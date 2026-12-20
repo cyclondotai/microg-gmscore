@@ -156,11 +156,11 @@ internal suspend fun HttpClient.checkLicenseWithToken(
         when (queryData) {
             is V1Parameters -> makeLicenseV1Request(
                 packageName, authToken, packageInfo.versionCode, queryData.nonce, androidId
-            )
+            ) ?: ErrorResponse(ERROR_CONTACTING_SERVER)
             is V2Parameters -> makeLicenseV2Request(
                 packageName, authToken, packageInfo.versionCode, androidId
-            )
-        } ?: ErrorResponse(NOT_LICENSED)
+            ) ?: ErrorResponse(NOT_LICENSED)
+        }
     } catch (e: CancellationException) {
         throw e
     } catch (e: ClientRequestException) {

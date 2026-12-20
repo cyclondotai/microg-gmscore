@@ -160,7 +160,7 @@ internal suspend fun acquireFreeAppLicenseWithTransport(
 
 suspend fun HttpClient.acquireFreeAppLicense(context: Context, account: Account, packageName: String): Boolean {
     val authData = try {
-        AuthManager.getAuthData(context, account)
+        AuthManager.getAuthDataSuspend(context, account)
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
@@ -210,9 +210,13 @@ suspend fun HttpClient.acquireFreeAppLicenseWithAuthData(
                 ?.toString(16)
                 .orEmpty()
         }.getOrDefault("")
-        val fallbackConsistencyToken = runCatching {
-            CheckinServiceClient.getConsistencyToken(context)
-        }.getOrDefault("")
+        val fallbackConsistencyToken = try {
+            CheckinServiceClient.getConsistencyTokenSuspend(context)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            ""
+        }
         fillMissingDeviceIdentity(authData, fallbackGsfId, fallbackConsistencyToken)
     } else {
         authData

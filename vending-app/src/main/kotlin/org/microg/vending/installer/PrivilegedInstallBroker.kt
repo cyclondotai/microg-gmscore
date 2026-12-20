@@ -104,14 +104,23 @@ internal class PrivilegedInstallBroker(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
 
+    private enum class InstallState {
+        STAGING,
+        COMMITTING,
+        COMMITTED,
+        TERMINAL,
+    }
+
     private data class InFlightInstall(
         val packageName: String,
         val callback: IPrivilegedInstallCallback,
         val usesCallerStatusReceiver: Boolean,
         val splits: List<PrivilegedSplitInput>,
+        val lock: Any = Any(),
+        @Volatile var state: InstallState = InstallState.STAGING,
         @Volatile var sessionId: Int = -1,
-        @Volatile var committed: Boolean = false,
         @Volatile var cancelled: Boolean = false,
+        @Volatile var pendingFinishSuccess: Boolean? = null,
         @Volatile var job: Job? = null,
     )
 
@@ -195,10 +204,13 @@ internal class PrivilegedInstallBroker(
 
                 val params = buildSessionParams(packageName, totalSize)
                 sessionId = gateway.createSession(params)
-                entry.sessionId = sessionId
-                bySessionId[sessionId] = entry
+                val cancelledDuringCreate = synchronized(entry.lock) {
+                    entry.sessionId = sessionId
+                    bySessionId[sessionId] = entry
+                    entry.cancelled
+                }
 
-                if (entry.cancelled) {
+                if (cancelledDuringCreate) {
                     runCatching { gateway.abandonSession(sessionId) }
                     finishFailure(entry, PackageInstaller.STATUS_FAILURE_ABORTED, "Install cancelled", null)
                     return@launch
@@ -220,7 +232,15 @@ internal class PrivilegedInstallBroker(
                     }
                 }
 
-                if (entry.cancelled) {
+                val canCommit = synchronized(entry.lock) {
+                    if (entry.cancelled || entry.state != InstallState.STAGING) {
+                        false
+                    } else {
+                        entry.state = InstallState.COMMITTING
+                        true
+                    }
+                }
+                if (!canCommit) {
                     runCatching { gateway.abandonSession(sessionId) }
                     finishFailure(entry, PackageInstaller.STATUS_FAILURE_ABORTED, "Install cancelled", null)
                     return@launch
@@ -228,15 +248,39 @@ internal class PrivilegedInstallBroker(
 
                 val sender = statusReceiver ?: statusIntentSenderFactory(sessionId, packageName)
                 gateway.commitSession(sessionId, sender)
-                entry.committed = true
+
+                // Always emit onCommitted BEFORE any deferred onSessionFinished result so the
+                // caller sees committed=true before onResult arrives.
+                val deferredSuccess = synchronized(entry.lock) {
+                    val pending = entry.pendingFinishSuccess
+                    entry.pendingFinishSuccess = null
+                    entry.state = if (pending != null) InstallState.TERMINAL else InstallState.COMMITTED
+                    pending
+                }
                 deliverCommitted(entry.callback, entry.packageName, sessionId)
+                if (deferredSuccess != null) {
+                    bySessionId.remove(sessionId, entry)
+                    byPackage.remove(entry.packageName, entry)
+                    val status = if (deferredSuccess) {
+                        PackageInstaller.STATUS_SUCCESS
+                    } else {
+                        PackageInstaller.STATUS_FAILURE
+                    }
+                    deliverResult(entry.callback, entry.packageName, status, null, null)
+                }
             } catch (e: CancellationException) {
-                if (sessionId != -1 && !entry.committed) {
+                val shouldAbandon = synchronized(entry.lock) {
+                    entry.state != InstallState.COMMITTED
+                }
+                if (sessionId != -1 && shouldAbandon) {
                     runCatching { gateway.abandonSession(sessionId) }
                 }
                 finishFailure(entry, PackageInstaller.STATUS_FAILURE_ABORTED, "Install cancelled", null)
             } catch (e: Throwable) {
-                if (sessionId != -1 && !entry.committed) {
+                val shouldAbandon = synchronized(entry.lock) {
+                    entry.state != InstallState.COMMITTED
+                }
+                if (sessionId != -1 && shouldAbandon) {
                     runCatching { gateway.abandonSession(sessionId) }
                 } else if (sessionId != -1) {
                     runCatching { gateway.closeSession(sessionId) }
@@ -259,13 +303,18 @@ internal class PrivilegedInstallBroker(
 
     fun cancel(packageName: String) {
         val entry = byPackage[packageName] ?: return
-        if (entry.committed) return
-        entry.cancelled = true
-        val sid = entry.sessionId
-        if (sid != -1 && !entry.committed) {
-            runCatching { gateway.abandonSession(sid) }
+        val sessionToAbandon: Int
+        val jobToCancel: Job?
+        synchronized(entry.lock) {
+            if (entry.state != InstallState.STAGING) return
+            entry.cancelled = true
+            sessionToAbandon = entry.sessionId
+            jobToCancel = entry.job
         }
-        entry.job?.cancel()
+        if (sessionToAbandon != -1) {
+            runCatching { gateway.abandonSession(sessionToAbandon) }
+        }
+        jobToCancel?.cancel()
     }
 
     fun onSessionProgress(sessionId: Int, progress: Float) {
@@ -279,10 +328,44 @@ internal class PrivilegedInstallBroker(
         if (sessionId == -1) return
         val entry = bySessionId[sessionId] ?: return
         if (!entry.usesCallerStatusReceiver) return
-        if (!bySessionId.remove(sessionId, entry)) return
+
+        val terminalStatus: Int
+        val terminalMessage: String?
+        synchronized(entry.lock) {
+            when (entry.state) {
+                InstallState.TERMINAL -> return
+                InstallState.COMMITTING -> {
+                    // Defer terminal callback until commitSession returns and emits onCommitted.
+                    entry.pendingFinishSuccess = success
+                    return
+                }
+                InstallState.STAGING -> {
+                    // Framework dispatched onFinished(false) after cancel() abandoned mid-copy.
+                    if (!entry.cancelled) return
+                    entry.state = InstallState.TERMINAL
+                    terminalStatus = PackageInstaller.STATUS_FAILURE_ABORTED
+                    terminalMessage = "Install cancelled"
+                }
+                InstallState.COMMITTED -> {
+                    entry.state = InstallState.TERMINAL
+                    terminalStatus = if (success) {
+                        PackageInstaller.STATUS_SUCCESS
+                    } else if (entry.cancelled) {
+                        PackageInstaller.STATUS_FAILURE_ABORTED
+                    } else {
+                        PackageInstaller.STATUS_FAILURE
+                    }
+                    terminalMessage = if (terminalStatus == PackageInstaller.STATUS_FAILURE_ABORTED) {
+                        "Install cancelled"
+                    } else {
+                        null
+                    }
+                }
+            }
+        }
+        bySessionId.remove(sessionId, entry)
         byPackage.remove(entry.packageName, entry)
-        val status = if (success) PackageInstaller.STATUS_SUCCESS else PackageInstaller.STATUS_FAILURE
-        deliverResult(entry.callback, entry.packageName, status, null, null)
+        deliverResult(entry.callback, entry.packageName, terminalStatus, terminalMessage, null)
     }
 
     fun onSessionStatus(sessionId: Int, packageName: String?, status: Int, statusMessage: String?) {
@@ -292,7 +375,11 @@ internal class PrivilegedInstallBroker(
             Log.w(TAG, "Ignoring status for sessionId=$sessionId: package mismatch ($packageName != ${entry.packageName})")
             return
         }
-        if (!bySessionId.remove(sessionId, entry)) return
+        synchronized(entry.lock) {
+            if (entry.state == InstallState.TERMINAL) return
+            entry.state = InstallState.TERMINAL
+        }
+        bySessionId.remove(sessionId, entry)
         byPackage.remove(entry.packageName, entry)
 
         val effectiveStatus = if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
@@ -312,15 +399,22 @@ internal class PrivilegedInstallBroker(
     fun shutdown() {
         val entries = byPackage.values.toList()
         for (entry in entries) {
-            if (!entry.committed) {
+            val sessionToAbandon: Int
+            val splitsToClose: List<PrivilegedSplitInput>
+            val jobToCancel: Job?
+            synchronized(entry.lock) {
+                if (entry.state != InstallState.STAGING) continue
                 entry.cancelled = true
-                val sid = entry.sessionId
-                if (sid != -1 && !entry.committed) {
-                    runCatching { gateway.abandonSession(sid) }
-                }
-                closeAll(entry.splits)
-                entry.job?.cancel()
+                entry.state = InstallState.TERMINAL
+                sessionToAbandon = entry.sessionId
+                splitsToClose = entry.splits
+                jobToCancel = entry.job
             }
+            if (sessionToAbandon != -1) {
+                runCatching { gateway.abandonSession(sessionToAbandon) }
+            }
+            closeAll(splitsToClose)
+            jobToCancel?.cancel()
         }
         byPackage.clear()
         bySessionId.clear()
@@ -333,13 +427,17 @@ internal class PrivilegedInstallBroker(
         message: String?,
         extra: String?,
     ) {
-        if (entry.sessionId != -1) {
-            bySessionId.remove(entry.sessionId, entry)
+        val sid: Int
+        synchronized(entry.lock) {
+            if (entry.state == InstallState.TERMINAL) return
+            entry.state = InstallState.TERMINAL
+            sid = entry.sessionId
         }
-        val removed = byPackage.remove(entry.packageName, entry)
-        if (removed) {
-            deliverResult(entry.callback, entry.packageName, status, message, extra)
+        if (sid != -1) {
+            bySessionId.remove(sid, entry)
         }
+        byPackage.remove(entry.packageName, entry)
+        deliverResult(entry.callback, entry.packageName, status, message, extra)
     }
 
     private fun deliverCommitted(
@@ -370,7 +468,7 @@ internal class PrivilegedInstallBroker(
 
     companion object {
         private const val TAG = "PrivilegedInstallBroker"
-        const val PROTOCOL_VERSION = 1
+        const val PROTOCOL_VERSION = 2
 
         internal fun isValidSplitName(name: String): Boolean =
             name.isNotBlank() && !name.contains('/') && !name.contains('\\') && !name.contains("..")

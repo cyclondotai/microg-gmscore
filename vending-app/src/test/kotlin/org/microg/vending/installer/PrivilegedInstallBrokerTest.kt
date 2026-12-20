@@ -56,6 +56,7 @@ class PrivilegedInstallBrokerTest {
         private val failWriteWith: Throwable? = null,
         private val failCommitWith: Throwable? = null,
         private val onOpenWrite: ((sessionId: Int) -> Unit)? = null,
+        private val onCommit: ((sessionId: Int) -> Unit)? = null,
     ) : PrivilegedSessionGateway {
         var nextSessionId = 42
         val createdParams = mutableListOf<SessionParams>()
@@ -84,6 +85,7 @@ class PrivilegedInstallBrokerTest {
         }
 
         override fun commitSession(sessionId: Int, statusReceiver: IntentSender) {
+            onCommit?.invoke(sessionId)
             failCommitWith?.let { throw it }
             committed.add(sessionId)
             commitSenders.add(statusReceiver)
@@ -100,16 +102,19 @@ class PrivilegedInstallBrokerTest {
         val progressUpdates = mutableListOf<Pair<String, Float>>()
         val committedEvents = mutableListOf<Pair<String, Int>>()
         val results = mutableListOf<Triple<String, Int, String?>>()
+        val eventOrder = mutableListOf<String>()
 
         override fun onProgress(packageName: String, progress: Float) {
             progressUpdates.add(packageName to progress)
         }
 
         override fun onCommitted(packageName: String, sessionId: Int) {
+            eventOrder.add("committed:$sessionId")
             committedEvents.add(packageName to sessionId)
         }
 
         override fun onResult(packageName: String, status: Int, statusMessage: String?, extra: String?) {
+            eventOrder.add("result:$status")
             results.add(Triple(packageName, status, statusMessage))
         }
     }
@@ -423,5 +428,71 @@ class PrivilegedInstallBrokerTest {
 
         broker.onSessionFinished(42, true)
         assertEquals(listOf(Triple("ae.flashservices.cleaning", PackageInstaller.STATUS_SUCCESS, null)), callback.results)
+    }
+
+    @Test
+    fun finishDuringCommitDefersOnResultUntilAfterOnCommittedAndIgnoresCancelDuringCommit() {
+        lateinit var broker: PrivilegedInstallBroker
+        val gateway = FakeGateway(
+            onCommit = { sid ->
+                // Simulate concurrent cancel() + fast onSessionFinished() racing inside commitSession().
+                broker.cancel("ae.flashservices.cleaning")
+                broker.onSessionFinished(sid, true)
+            },
+        )
+        broker = PrivilegedInstallBroker(
+            gateway = gateway,
+            statusIntentSenderFactory = { _, _ -> testIntentSender(1) },
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        val callback = RecordingCallback()
+
+        broker.install(
+            packageName = "ae.flashservices.cleaning",
+            totalSize = 4L,
+            splits = listOf(
+                PrivilegedSplitInput("base.apk", 4L, { ByteArrayInputStream("test".toByteArray()) }, {})
+            ),
+            callback = callback,
+            statusReceiver = testIntentSender(99),
+        )
+
+        assertTrue("Cancel during commit must not abandon session", gateway.abandoned.isEmpty())
+        assertEquals(
+            listOf("committed:42", "result:${PackageInstaller.STATUS_SUCCESS}"),
+            callback.eventOrder,
+        )
+    }
+
+    @Test
+    fun midCopyCancelWithCallerStatusReceiverAndFrameworkOnFinishedReportsAborted() {
+        lateinit var broker: PrivilegedInstallBroker
+        val gateway = FakeGateway(
+            failWriteWith = IOException("session abandoned"),
+            onOpenWrite = { sid ->
+                broker.cancel("ae.flashservices.cleaning")
+                // Framework dispatches onFinished(false) before coroutine's catch runs.
+                broker.onSessionFinished(sid, false)
+            },
+        )
+        broker = PrivilegedInstallBroker(
+            gateway = gateway,
+            statusIntentSenderFactory = { _, _ -> testIntentSender(1) },
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        val callback = RecordingCallback()
+
+        broker.install(
+            packageName = "ae.flashservices.cleaning",
+            totalSize = 4L,
+            splits = listOf(
+                PrivilegedSplitInput("base.apk", 4L, { ByteArrayInputStream("test".toByteArray()) }, {})
+            ),
+            callback = callback,
+            statusReceiver = testIntentSender(99),
+        )
+
+        assertEquals(1, callback.results.size)
+        assertEquals(PackageInstaller.STATUS_FAILURE_ABORTED, callback.results.single().second)
     }
 }
