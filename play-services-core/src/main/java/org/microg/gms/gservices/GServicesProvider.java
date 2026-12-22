@@ -21,6 +21,7 @@ import static android.os.Build.VERSION.SDK_INT;
 import android.app.admin.DevicePolicyManager;
 import android.content.ContentProvider;
 import android.content.ContentValues;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.database.MatrixCursor;
@@ -56,6 +57,7 @@ public class GServicesProvider extends ContentProvider {
 
     private static final String TAG = "GmsServicesProvider";
     private static final String ANDROID_ID = "android_id";
+    private static final String CYCLON_HOME = "com.cyclon.app";
 
     private DatabaseHelper databaseHelper;
     private Map<String, String> cache = new HashMap<String, String>();
@@ -85,6 +87,20 @@ public class GServicesProvider extends ContentProvider {
             DevicePolicyManager devicePolicyManager = ContextCompat.getSystemService(getContext(), DevicePolicyManager.class);
             return devicePolicyManager.isDeviceOwnerApp(packageName) || (SDK_INT >= 21 && devicePolicyManager.isProfileOwnerApp(packageName));
         } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * Cyclon (CYC-6067): the image's own Home reports android_id to Cyclon, which registers a remotely set up phone with
+     * Google. An app of that name that did not come with the image is refused.
+     */
+    private boolean callerIsCyclonHome() {
+        if (!CYCLON_HOME.equals(getCallingPackage())) return false;
+        try {
+            ApplicationInfo home = getContext().getPackageManager().getApplicationInfo(CYCLON_HOME, 0);
+            return (home.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+        } catch (PackageManager.NameNotFoundException e) {
             return false;
         }
     }
@@ -145,8 +161,8 @@ public class GServicesProvider extends ContentProvider {
             for (String name : selectionArgs) {
                 String value;
                 if (ANDROID_ID.equals(name)) {
-                    // Only Google and device/profile owner can access android_id
-                    if (Binder.getCallingUid() != Process.myUid() && !callerIsGoogle() && !callerIsOwner()) {
+                    // Only Google, device/profile owner and Cyclon Home can access android_id
+                    if (Binder.getCallingUid() != Process.myUid() && !callerIsGoogle() && !callerIsOwner() && !callerIsCyclonHome()) {
                         Log.w(TAG, "Rejected access to android_id for package " + getCallingPackage());
                         continue;
                     }

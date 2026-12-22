@@ -35,10 +35,12 @@ private const val STORED_ID = "4242424242424242"
 private const val SECURITY_TOKEN = -987654321012345678L // gitleaks:allow synthetic test value
 private const val READER = "com.example.reader"
 private const val READER_UID = 10_123
+private const val HOME = "com.cyclon.app"
+private const val HOME_UID = 10_124
 
 /**
  * android_id reaches Google, owner and microG callers even while gservices.db has no row for it, as after a
- * factory-baseline restore (CYC-3890), and never reaches anyone else.
+ * factory-baseline restore (CYC-3890), and never reaches anyone else but the image's own Home (CYC-6067).
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE, sdk = [35])
@@ -139,6 +141,24 @@ class GServicesAndroidIdTest {
         shadowOf(context.getSystemService(DevicePolicyManager::class.java))
             .setDeviceOwner(ComponentName(READER, "$READER.Admin"))
         callAs(READER, READER_UID)
+        assertEquals(ANDROID_ID.toString(), androidId())
+    }
+
+    @Test fun cyclonHomeGetsAndroidIdOnlyAsTheImagesOwnApp() {
+        checkIn(ANDROID_ID)
+        fun install(systemFlags: Int) = shadowOf(context.packageManager).installPackage(PackageInfo().apply {
+            packageName = HOME
+            requestedPermissions = arrayOf("com.google.android.providers.gsf.permission.READ_GSERVICES")
+            applicationInfo = ApplicationInfo().apply {
+                packageName = HOME
+                uid = HOME_UID
+                flags = systemFlags
+            }
+        })
+        install(0)
+        callAs(HOME, HOME_UID)
+        assertNull(androidId())
+        install(ApplicationInfo.FLAG_SYSTEM)
         assertEquals(ANDROID_ID.toString(), androidId())
     }
 
