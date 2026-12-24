@@ -19,6 +19,7 @@ import java.io.File
 internal class MigrationBackupTransport(context: Context) : BackupTransport(), Closeable {
     private val appContext = context.applicationContext ?: context
     private val restore = StagedRestoreSet(File(context.noBackupFilesDir, "migration-staging"))
+    private var initializing = false
     override fun name() = "com.google.android.gms/.backup.BackupTransportService"
     override fun transportDirName() = "cyclonMigrationRestore"
     override fun currentDestinationString() = "Phone transfer"
@@ -76,18 +77,26 @@ internal class MigrationBackupTransport(context: Context) : BackupTransport(), C
     } catch (e: Exception) { restore.abortPackage(); ERROR }
     override fun abortFullRestore(): Int { restore.abortPackage(); return OK }
     override fun finishRestore() = restore.close()
+    // Android initializes every registered transport when backup is turned off. There is no stored backup to wipe, so it
+    // succeeds without touching the restore set. An error here made Android retry at once, forever (CYC-6288).
+    @Synchronized override fun initializeDevice(): Int { initializing = true; return OK }
+    @Synchronized override fun finishBackup(): Int = (if (initializing) OK else ERROR).also { initializing = false }
+    // Android retries a failed initialization after this delay; the default is 0.
+    override fun requestBackupTime() = RETRY_DELAY_MILLIS
     // Reject writes without touching the current restore set, transport selection or other apps.
-    override fun initializeDevice() = ERROR
-    override fun performBackup(pkg: PackageInfo, data: ParcelFileDescriptor, flags: Int) = ERROR
+    @Synchronized override fun performBackup(pkg: PackageInfo, data: ParcelFileDescriptor, flags: Int): Int {
+        initializing = false
+        return ERROR
+    }
     override fun performFullBackup(pkg: PackageInfo, data: ParcelFileDescriptor, flags: Int) = ERROR
     override fun clearBackupData(pkg: PackageInfo) = ERROR
-    override fun finishBackup() = ERROR
     override fun sendBackupData(bytes: Int) = ERROR
     override fun close() = restore.close()
     companion object {
         private const val CHUNK = 32 * 1024
         private const val OK = 0
         private const val ERROR = -1000
+        private const val RETRY_DELAY_MILLIS = 24 * 60 * 60 * 1000L
         internal const val SET_NAME = "Phone transfer"
         internal const val PENDING_PUBLICATION_SET_NAME = "Phone transfer (pending)"
     }

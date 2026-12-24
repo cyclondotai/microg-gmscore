@@ -77,7 +77,7 @@ class MigrationBackupTransportTest {
         MigrationBackupTransport(context).use { transport ->
             assertEquals(2, transport.transportFlags)
             assertEquals(42L, transport.availableRestoreSets.single().token)
-            assertEquals(-1000, transport.initializeDevice())
+            assertEquals(-1000, transport.finishBackup())
             assertEquals(0, transport.startRestore(42, arrayOf(pm, app)))
             assertEquals("@pm@", transport.nextRestorePackage().packageName)
             val kvOutput = File(context.cacheDir, "kv-output")
@@ -100,6 +100,30 @@ class MigrationBackupTransportTest {
             transport.finishRestore()
         }
         assertArrayEquals(data, File(folder, app.packageName).readBytes())
+    }
+
+    /** Android repeats a failed initialization after requestBackupTime(), with the phone held awake (CYC-6288). */
+    @Test fun initializationSucceedsKeepsTheRestoreSetAndStillRejectsWrites() {
+        val context = RuntimeEnvironment.getApplication()
+        val folder = File(context.noBackupFilesDir, "migration-staging").apply { mkdirs() }
+        File(folder, "restore_token_file").writeText("42")
+        File(folder, "@pm@").writeBytes(byteArrayOf(1, 2, 3))
+        val pm = PackageInfo().apply { packageName = "@pm@" }
+        MigrationBackupTransport(context).use { transport ->
+            assertEquals(0, transport.initializeDevice())
+            assertEquals(0, transport.finishBackup())
+            assertEquals(-1000, transport.finishBackup())
+            assertTrue(transport.requestBackupTime() >= 60 * 60 * 1000L)
+
+            assertEquals(0, transport.initializeDevice())
+            ParcelFileDescriptor.open(File(context.cacheDir, "rejected"),
+                ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_READ_WRITE).use {
+                assertEquals(-1000, transport.performBackup(pm, it, 0))
+            }
+            assertEquals(-1000, transport.finishBackup())
+            assertEquals(42L, transport.availableRestoreSets.single().token)
+        }
+        assertArrayEquals(byteArrayOf(1, 2, 3), File(folder, "@pm@").readBytes())
     }
 
     @Test fun singlePackageThirdPartyRestoreWorksAfterInitialTelephonySystemRestore() {
