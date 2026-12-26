@@ -29,6 +29,17 @@ UI acceptance on an isolated emulator:
 Before product delivery, validate the exact dedicated-signed system APKs on a
 scoped, owner-authorized device and retain version/hash receipts separately:
 
+- In Self-Check, verify package signatures and required permissions separately
+  from the optional “appear on top” permission. With overlays off, expect an
+  explanation and no checkbox for that row. Opening Self-Check must leave the
+  setting unchanged. With access already enabled, expect a check mark.
+- With overlays off, use a designated Firebase phone-auth test app and test
+  number. Exercise a request that needs reCAPTCHA and has no pre-supplied
+  token. Check that rotating the separate verification screen keeps the
+  request active, cancellation returns to the app, and a retry completes
+  sign-in. Repeat cancellation and retry on a fixture with overlay access.
+  A flow that skips the challenge does not exercise the fallback. Record
+  only the build and outcome.
 - A real app receives a notification; its registration and actual push connection
   agree with native settings before/after Wi-Fi/mobile changes and a reboot.
 - A designated test account completes Contacts sync. Health shows its recorded

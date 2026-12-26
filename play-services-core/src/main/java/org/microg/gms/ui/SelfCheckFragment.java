@@ -20,7 +20,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.CrossProfileApps;
 import android.content.pm.PackageManager;
-import android.content.pm.PermissionInfo;
 import android.net.Uri;
 import android.provider.Settings;
 import android.util.Log;
@@ -28,6 +27,8 @@ import android.view.LayoutInflater;
 
 import androidx.annotation.NonNull;
 import androidx.fragment.app.Fragment;
+
+import com.google.android.gms.R;
 
 import org.microg.gms.common.Constants;
 import org.microg.tools.selfcheck.InstalledPackagesChecks;
@@ -57,6 +58,11 @@ import static android.os.Build.VERSION.SDK_INT;
 
 public class SelfCheckFragment extends AbstractSelfCheckFragment {
 
+    static SelfCheckGroup.Result overlayResult(Context context) {
+        // Unknown displays the explanation without a failed checkbox. Firebase can open ReCaptchaActivity.
+        return Settings.canDrawOverlays(context) ? SelfCheckGroup.Result.Positive : SelfCheckGroup.Result.Unknown;
+    }
+
     @Override
     protected void prepareSelfCheckList(Context context, List<SelfCheckGroup> checks) {
         if (Objects.equals(context.getPackageName(), Constants.GMS_PACKAGE_NAME)) {
@@ -82,15 +88,11 @@ public class SelfCheckFragment extends AbstractSelfCheckFragment {
                 @Override
                 public void doChecks(Context context, ResultCollector collector) {
                     super.doChecks(context, collector);
-                    PackageManager pm = context.getPackageManager();
-                    // Add SYSTEM_ALERT_WINDOW appops permission
                     try {
-                        PermissionInfo info = pm.getPermissionInfo("android.permission.SYSTEM_ALERT_WINDOW", 0);
-                        CharSequence permLabel = info.loadLabel(pm);
                         collector.addResult(
-                                context.getString(org.microg.tools.ui.R.string.self_check_name_permission, permLabel),
-                                Settings.canDrawOverlays(context) ? Result.Positive : Result.Negative,
-                                context.getString(org.microg.tools.ui.R.string.self_check_resolution_permission),
+                                context.getString(R.string.cyclon_overlay_permission),
+                                overlayResult(context),
+                                context.getString(R.string.cyclon_overlay_permission_off),
                                 fragment -> {
                                     Intent intent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + context.getPackageName()));
                                     startActivityForResult(intent, 42);

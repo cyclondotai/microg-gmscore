@@ -12,7 +12,6 @@ import android.content.Intent
 import android.content.Intent.*
 import android.os.Bundle
 import android.os.ResultReceiver
-import android.util.Log
 import android.webkit.JavascriptInterface
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -20,11 +19,7 @@ import androidx.appcompat.app.AppCompatActivity
 import org.microg.gms.firebase.auth.core.R
 import org.microg.gms.profile.Build
 import org.microg.gms.profile.ProfileManager
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 import kotlin.coroutines.suspendCoroutine
-
-private const val TAG = "GmsFirebaseAuthCaptcha"
 
 class ReCaptchaActivity : AppCompatActivity() {
     private val receiver: ResultReceiver?
@@ -57,6 +52,7 @@ class ReCaptchaActivity : AppCompatActivity() {
     }
 
     fun finishResult(resultCode: Int, token: String? = null) {
+        if (finished) return
         finished = true
         setResult(resultCode, token?.let { Intent().apply { putExtra(EXTRA_TOKEN, it) } })
         receiver?.send(resultCode, token?.let { Bundle().apply { putString(EXTRA_TOKEN, it) } })
@@ -65,33 +61,24 @@ class ReCaptchaActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        if (!finished) receiver?.send(Activity.RESULT_CANCELED, null)
+        // The replacement activity still owns the same receiver after rotation.
+        if (!finished && !isChangingConfigurations) receiver?.send(Activity.RESULT_CANCELED, null)
+        finished = true
     }
 
     companion object {
         class ReCaptchaCallback(val activity: ReCaptchaActivity) {
             @JavascriptInterface
             fun onReCaptchaToken(token: String) {
-                Log.d(TAG, "onReCaptchaToken: $token")
-                activity.finishResult(Activity.RESULT_OK, token)
+                activity.runOnUiThread { activity.finishResult(Activity.RESULT_OK, token) }
             }
         }
 
         fun isSupported(context: Context): Boolean = true
 
-        suspend fun awaitToken(context: Context, apiKey: String, hostname: String? = null) = suspendCoroutine<String> { continuation ->
+        suspend fun awaitToken(context: Context, apiKey: String, hostname: String? = null) = suspendCoroutine<String?> { continuation ->
             val intent = Intent(context, ReCaptchaActivity::class.java)
-            val resultReceiver = object : ResultReceiver(null) {
-                override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
-                    try {
-                        if (resultCode == Activity.RESULT_OK) {
-                            continuation.resume(resultData?.getString(EXTRA_TOKEN)!!)
-                        }
-                    } catch (e: Exception) {
-                        continuation.resumeWithException(e)
-                    }
-                }
-            }
+            val resultReceiver = ReCaptchaResultReceiver(continuation)
             intent.putExtra(EXTRA_API_KEY, apiKey)
             intent.putExtra(EXTRA_RESULT_RECEIVER, resultReceiver)
             intent.putExtra(EXTRA_HOSTNAME, hostname)
