@@ -375,6 +375,10 @@ class FirebaseAuthServiceImpl(private val context: Context, override val lifecyc
                     ReCaptchaActivity.isSupported(context) -> ReCaptchaActivity.awaitToken(context, apiKey, getAuthorizedDomain())
                     else -> throw RuntimeException("No recaptcha token available")
                 }
+                if (reCaptchaToken == null) {
+                    callbacks.onFailure(Status.CANCELED)
+                    return@launchWhenStarted
+                }
                 var sessionInfo: String? = null
                 var registered = true
                 val receiver = object : BroadcastReceiver() {
