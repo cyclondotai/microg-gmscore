@@ -19,6 +19,7 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <queries>
+        <package android:name="com.android.messaging" />
         <provider android:authorities="ai.cyclon.migration.restore" />
         <!-- Cyclon: factory baseline; the seal checks who holds Core's authority before sending. -->
         <package android:name="ai.cyclon.core" />
@@ -449,6 +450,11 @@
                 <action android:name="com.google.android.gms.cloudmessaging.service.START" />
             </intent-filter>
         </service>
+
+        <service
+            android:name="org.microg.gms.serviceentitlement.RcsEntitlementService"
+            android:exported="true"
+            android:permission="android.permission.SEND_SMS" />
 
         <!-- Service Entitlement service 359: GSMA TS.43 temporary tokens (EAP-AKA) for Google Messages' RCS provisioning.
              SIM authentication needs READ_PRIVILEGED_PHONE_STATE from the image's privapp allowlist (CYC-3310). -->
