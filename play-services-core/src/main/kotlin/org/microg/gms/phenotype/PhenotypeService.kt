@@ -224,6 +224,11 @@ private val CONFIGURATION_OPTIONS = mapOf(
     GOOGLE_HOME_PHENOTYPE_PACKAGE to arrayOf(
         Flag("45355922", true, 0),
         Flag("45618344", true, 0),
+        // Favorites and Devices show nothing until Google Home Platform reads from HomeInteractionService answer or time
+        // out, and it never answers them. This is the app's limit for that wait in milliseconds, 20000 by default: a
+        // spinner each time the tab opens (CYC-6301). Then the app shows the devices from Google's cloud. Remove this
+        // flag when HomeInteractionService answers reads and subscriptions.
+        Flag("45707942", 1000L, 0),
     ),
 )
 

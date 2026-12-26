@@ -103,6 +103,10 @@ class GoogleHomePhenotypeFlagsTest {
             assertEquals(Flag.DATA_TYPE_BOOL, flag.dataType)
             assertTrue("Expected $name to be true", flag.bool)
         }
+        // How long Favorites and Devices wait for Home Platform reads that microG never answers (CYC-6301).
+        val platformWait = requireNotNull(flags["45707942"]) { "Missing Google Home Platform wait limit" }
+        assertEquals(Flag.DATA_TYPE_LONG, platformWait.dataType)
+        assertEquals(1000L, platformWait.long)
     }
 
     private fun assertValidUpdateIntent(sent: Intent) {
