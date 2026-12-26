@@ -37,6 +37,7 @@ private const val TAG = "ModuleInstall"
  *
  * - `home`: local smart home data for the Google Home APIs. HomeInteractionService never answers reads or subscriptions,
  *   so a "yes" makes Google Home wait for data that never comes. On a "no" it uses its cloud data at once (CYC-6301).
+ *   Matter commissioning clients ask for it too; microG has no commissioning service either.
  */
 private val MISSING_MODULES = setOf("home")
 

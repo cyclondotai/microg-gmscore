@@ -32,6 +32,10 @@ private val FEATURES = arrayOf(
     Feature("home_cursor_window_for_interaction_client", 1),
 )
 
+/**
+ * Never answers reads or subscriptions, so ModuleInstallService says the `home` module is missing. Take `home` off its
+ * MISSING_MODULES once this does answer, or apps keep passing it by.
+ */
 class HomeInteractionService : BaseService(TAG, GmsService.HOME) {
     override fun handleServiceRequest(callback: IGmsCallbacks, request: GetServiceRequest, service: GmsService) {
         PackageUtils.getAndCheckCallingPackage(this, request.packageName)
