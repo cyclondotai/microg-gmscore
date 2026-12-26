@@ -18,6 +18,7 @@ public class BackupTransport {
     public CharSequence dataManagementIntentLabel() { throw new RuntimeException("Stub!"); }
     public String transportDirName() { throw new RuntimeException("Stub!"); }
     public int initializeDevice() { throw new RuntimeException("Stub!"); }
+    public long requestBackupTime() { throw new RuntimeException("Stub!"); }
     public int performBackup(PackageInfo pkg, ParcelFileDescriptor data, int flags) { throw new RuntimeException("Stub!"); }
     public int performFullBackup(PackageInfo pkg, ParcelFileDescriptor data, int flags) { throw new RuntimeException("Stub!"); }
     public int clearBackupData(PackageInfo pkg) { throw new RuntimeException("Stub!"); }

@@ -36,7 +36,7 @@ object MigrationRestoreProbe {
             check(transport.binder != null)
             check(transport.transportFlags == 2)
             check(transport.availableRestoreSets.single().token == 42L)
-            check(transport.initializeDevice() == -1000)
+            check(transport.finishBackup() == -1000)
             check(transport.startRestore(42, arrayOf(pm, app)) == 0)
             check(transport.nextRestorePackage().packageName == "@pm@")
             val kvOutput = File(root, "kv-output")
