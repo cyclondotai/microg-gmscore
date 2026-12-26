@@ -12,6 +12,7 @@ import android.content.Intent
 import android.content.Intent.*
 import android.os.Bundle
 import android.os.ResultReceiver
+import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -30,7 +31,29 @@ class ReCaptchaActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        savedInstanceState?.getParcelable<Intent>("request")?.let { setIntent(it) }
         openWebsite()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putParcelable("request", intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        // REORDER_TO_FRONT can reuse a challenge that the user left via Home.
+        if (!finished) receiver?.send(Activity.RESULT_CANCELED, null)
+        setIntent(intent)
+        finished = false
+        closeWebsite()
+        openWebsite()
+    }
+
+    private fun closeWebsite() {
+        val view = findViewById<WebView>(R.id.web) ?: return
+        (view.parent as? ViewGroup)?.removeView(view)
+        view.destroy()
     }
 
     @SuppressLint("SetJavaScriptEnabled", "AddJavascriptInterface")
@@ -60,17 +83,23 @@ class ReCaptchaActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        super.onDestroy()
-        // The replacement activity still owns the same receiver after rotation.
-        if (!finished && !isChangingConfigurations) receiver?.send(Activity.RESULT_CANCELED, null)
+        // A replacement activity still owns the request after rotation or reclamation.
+        if (!finished && isFinishing) receiver?.send(Activity.RESULT_CANCELED, null)
         finished = true
+        closeWebsite()
+        super.onDestroy()
     }
 
     companion object {
         class ReCaptchaCallback(val activity: ReCaptchaActivity) {
+            private val request = activity.intent
+
             @JavascriptInterface
             fun onReCaptchaToken(token: String) {
-                activity.runOnUiThread { activity.finishResult(Activity.RESULT_OK, token) }
+                activity.runOnUiThread {
+                    // A callback from the previous WebView must never complete a retry.
+                    if (activity.intent === request) activity.finishResult(Activity.RESULT_OK, token)
+                }
             }
         }
 

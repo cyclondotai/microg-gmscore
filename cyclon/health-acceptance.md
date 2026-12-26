@@ -36,8 +36,12 @@ scoped, owner-authorized device and retain version/hash receipts separately:
 - With overlays off, use a designated Firebase phone-auth test app and test
   number. Exercise a request that needs reCAPTCHA and has no pre-supplied
   token. Check that rotating the separate verification screen keeps the
-  request active, cancellation returns to the app, and a retry completes
+  request active. Return to the app while the challenge is open and retry.
+  Expect one ERROR_WEB_CONTEXT_CANCELED for the superseded request and
+  one for dismissing its replacement. Confirm a fresh retry completes
   sign-in. Repeat cancellation and retry on a fixture with overlay access.
+  In both modes, exit the test caller during verification and dismiss the
+  challenge. Services should stay running and accept the next request.
   A flow that skips the challenge does not exercise the fallback. Record
   only the build and outcome.
 - A real app receives a notification; its registration and actual push connection

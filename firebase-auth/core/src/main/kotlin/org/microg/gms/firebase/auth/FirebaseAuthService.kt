@@ -12,6 +12,7 @@ import android.content.IntentFilter
 import android.os.Build.VERSION.SDK_INT
 import android.os.Handler
 import android.os.Parcel
+import android.os.RemoteException
 import android.provider.Telephony
 import android.telephony.SmsMessage
 import android.util.Log
@@ -36,6 +37,17 @@ import org.microg.gms.utils.digest
 import org.microg.gms.utils.getCertificates
 
 private const val TAG = "GmsFirebaseAuth"
+// Firebase Auth treats the generic Play services cancellation (16) as an internal error.
+private const val ERROR_WEB_CONTEXT_CANCELED = 17058
+
+private fun IFirebaseAuthCallbacks.reportVerificationFailure(status: Status) {
+    try {
+        onFailure(status)
+    } catch (e: RemoteException) {
+        // The app can exit while the challenge is in another process.
+        Log.w(TAG, "Could not deliver verification failure", e)
+    }
+}
 
 fun JSONObject.getStringOrNull(key: String) = if (has(key)) getString(key) else null
 fun JSONObject.getJSONArrayOrNull(key: String) = if (has(key)) getJSONArray(key) else null
@@ -376,7 +388,7 @@ class FirebaseAuthServiceImpl(private val context: Context, override val lifecyc
                     else -> throw RuntimeException("No recaptcha token available")
                 }
                 if (reCaptchaToken == null) {
-                    callbacks.onFailure(Status.CANCELED)
+                    callbacks.reportVerificationFailure(Status(ERROR_WEB_CONTEXT_CANCELED))
                     return@launchWhenStarted
                 }
                 var sessionInfo: String? = null
@@ -421,7 +433,7 @@ class FirebaseAuthServiceImpl(private val context: Context, override val lifecyc
                 Log.d(TAG, "callback: onSendVerificationCodeResponse")
             } catch (e: Exception) {
                 Log.w(TAG, "callback: onFailure", e)
-                callbacks.onFailure(Status(CommonStatusCodes.INTERNAL_ERROR, e.message))
+                callbacks.reportVerificationFailure(Status(CommonStatusCodes.INTERNAL_ERROR, e.message))
             }
         }
     }
