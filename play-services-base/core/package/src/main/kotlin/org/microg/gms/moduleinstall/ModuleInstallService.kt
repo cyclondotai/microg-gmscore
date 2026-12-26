@@ -68,7 +68,12 @@ class ModuleInstallServiceImpl : IModuleInstallService.Stub() {
         Log.d(TAG, "Not yet implemented: installModules $request")
         UnsupportedApiRecorder.recordModuleInstallProbe(request?.callingPackage, request?.features, Binder.getCallingUid())
         val status = if (request.wantsMissingModule) Status(ModuleInstallStatusCodes.UNKNOWN_MODULE) else Status.SUCCESS
-        runCatching { callbacks?.onModuleInstallResponse(status, ModuleInstallResponse(0, true)) }
+        runCatching {
+            // ModuleInstallClient.deferredInstall is the request that is not urgent. Its callback implements only onStatus and
+            // throws on the others; installModules, the urgent one, waits for onModuleInstallResponse.
+            if (request?.urgent == false) callbacks?.onStatus(status)
+            else callbacks?.onModuleInstallResponse(status, ModuleInstallResponse(0, true))
+        }
     }
 
     override fun getInstallModulesIntent(callbacks: IModuleInstallCallbacks?, request: ApiFeatureRequest?) {

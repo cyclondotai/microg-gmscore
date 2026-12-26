@@ -28,6 +28,7 @@ class ModuleInstallServiceTest {
     private class Answers : IModuleInstallCallbacks.Stub() {
         val availability = mutableListOf<Pair<Status, ModuleAvailabilityResponse>>()
         val installs = mutableListOf<Pair<Status, ModuleInstallResponse>>()
+        val deferredInstalls = mutableListOf<Status>()
         override fun onModuleAvailabilityResponse(status: Status, response: ModuleAvailabilityResponse) {
             availability.add(status to response)
         }
@@ -35,13 +36,21 @@ class ModuleInstallServiceTest {
             installs.add(status to response)
         }
         override fun onModuleInstallIntentResponse(status: Status, response: ModuleInstallIntentResponse) = Unit
-        override fun onStatus(status: Status) = Unit
+        override fun onStatus(status: Status) {
+            deferredInstalls.add(status)
+        }
     }
 
+    /** The three questions of Google's ModuleInstallClient: areModulesAvailable, deferredInstall and installModules. */
     private fun ask(vararg modules: String) = Answers().also { answers ->
-        val request = ApiFeatureRequest().apply { features = modules.map { Feature(it, 1) } }
-        ModuleInstallServiceImpl().areModulesAvailable(answers, request)
-        ModuleInstallServiceImpl().installModules(answers, request, null)
+        fun request(isUrgent: Boolean) = ApiFeatureRequest().apply {
+            features = modules.map { Feature(it, 1) }
+            urgent = isUrgent
+        }
+        ModuleInstallServiceImpl().areModulesAvailable(answers, request(false))
+        ModuleInstallServiceImpl().installModules(answers, request(false), null)
+        assertTrue("deferredInstall accepts only onStatus", answers.installs.isEmpty())
+        ModuleInstallServiceImpl().installModules(answers, request(true), null)
     }
 
     private fun assertMissing(answers: Answers) {
@@ -49,6 +58,7 @@ class ModuleInstallServiceTest {
         assertTrue(status.isSuccess)
         assertFalse(response.areModulesAvailable())
         assertEquals(AvailabilityStatus.STATUS_UNKNOWN_MODULE, response.availabilityStatus)
+        assertEquals(ModuleInstallStatusCodes.UNKNOWN_MODULE, answers.deferredInstalls.single().statusCode)
         assertEquals(ModuleInstallStatusCodes.UNKNOWN_MODULE, answers.installs.single().first.statusCode)
     }
 
@@ -57,6 +67,7 @@ class ModuleInstallServiceTest {
         assertTrue(status.isSuccess)
         assertTrue(response.areModulesAvailable())
         assertEquals(AvailabilityStatus.STATUS_ALREADY_AVAILABLE, response.availabilityStatus)
+        assertTrue(answers.deferredInstalls.single().isSuccess)
         assertTrue(answers.installs.single().first.isSuccess)
         assertTrue(answers.installs.single().second.areModulesAlreadyInstalled())
     }
