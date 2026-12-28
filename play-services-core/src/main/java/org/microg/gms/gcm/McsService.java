@@ -322,7 +322,7 @@ public class McsService extends Service implements Handler.Callback {
 
     public static void stop(Context context) {
         context.stopService(new Intent(context, McsService.class));
-        closeAll();
+        closeAllAndNotifyIfLoggedIn(context);
     }
 
     @Override
@@ -380,7 +380,7 @@ public class McsService extends Service implements Handler.Callback {
         int heartbeatMs = GcmPrefs.get(context).getHeartbeatMsFor(networkPref);
         // if disabled for active network, heartbeatMs will be -1
         if (heartbeatMs < 0) {
-            closeAll();
+            closeAllAndNotifyIfLoggedIn(context);
             return false;
         }
         if (ackOverdue) {
@@ -469,7 +469,7 @@ public class McsService extends Service implements Handler.Callback {
     public void scheduleHeartbeat(Context context) {
         int heartbeatMs = GcmPrefs.get(this).getHeartbeatMsFor(activeNetworkPref);
         if (heartbeatMs < 0) {
-            closeAll();
+            closeAllAndNotifyIfLoggedIn(this);
             return;
         }
         scheduleHeartbeatDelay(context, heartbeatMs);
@@ -651,41 +651,47 @@ public class McsService extends Service implements Handler.Callback {
 
         logd(this, "Starting MCS connection to port " + port + "...");
         Socket socket = new Socket();
-        if (targetNetwork != null) {
-            try {
-                targetNetwork.bindSocket(socket);
-            } catch (UnsupportedOperationException ignored) {
-                // Robolectric or environments without per-network socket binding.
+        SSLSocket newSslSocket = null;
+        try {
+            if (targetNetwork != null) {
+                try {
+                    targetNetwork.bindSocket(socket);
+                } catch (UnsupportedOperationException ignored) {
+                    // Robolectric or environments without per-network socket binding.
+                }
             }
+            socket.connect(new InetSocketAddress(SERVICE_HOST, port), SOCKET_CONNECT_TIMEOUT_MS);
+            socket.setSoTimeout(SOCKET_CONNECT_TIMEOUT_MS);
+            logd(this, "Connected to " + SERVICE_HOST + ":" + port);
+            newSslSocket = (SSLSocket) SSLContext.getDefault().getSocketFactory().createSocket(socket, SERVICE_HOST, port, true);
+            startHandshake(newSslSocket);
+            newSslSocket.setSoTimeout(SOCKET_READ_TIMEOUT_MS);
+            logd(this, "Activated SSL with " + SERVICE_HOST + ":" + port);
+            McsInputStream newInput = new McsInputStream(newSslSocket.getInputStream(), rootHandler);
+            McsOutputStream newOutput = new McsOutputStream(newSslSocket.getOutputStream(), rootHandler);
+            long now = SystemClock.elapsedRealtime();
+            clearAckTracking();
+            synchronized (STATE_LOCK) {
+                sslSocket = newSslSocket;
+                inputStream = newInput;
+                outputStream = newOutput;
+                connectedNetwork = targetNetwork;
+                connectedNetworkType = networkType;
+                activeNetworkPref = networkPref;
+                loggedIn = false;
+                waitingForHeartbeatAck = false;
+                startTimestamp = System.currentTimeMillis();
+                lastHeartbeatPingElapsedRealtime = now;
+                lastHeartbeatAckElapsedRealtime = now;
+                lastIncomingNetworkRealtime = now;
+            }
+            newInput.start();
+            newOutput.start();
+            scheduleHeartbeat(this);
+        } catch (Exception e) {
+            tryClose(newSslSocket != null ? newSslSocket : socket);
+            throw e;
         }
-        socket.connect(new InetSocketAddress(SERVICE_HOST, port), SOCKET_CONNECT_TIMEOUT_MS);
-        socket.setSoTimeout(SOCKET_CONNECT_TIMEOUT_MS);
-        logd(this, "Connected to " + SERVICE_HOST + ":" + port);
-        SSLSocket newSslSocket = (SSLSocket) SSLContext.getDefault().getSocketFactory().createSocket(socket, SERVICE_HOST, port, true);
-        startHandshake(newSslSocket);
-        newSslSocket.setSoTimeout(SOCKET_READ_TIMEOUT_MS);
-        logd(this, "Activated SSL with " + SERVICE_HOST + ":" + port);
-        McsInputStream newInput = new McsInputStream(newSslSocket.getInputStream(), rootHandler);
-        McsOutputStream newOutput = new McsOutputStream(newSslSocket.getOutputStream(), rootHandler);
-        long now = SystemClock.elapsedRealtime();
-        clearAckTracking();
-        synchronized (STATE_LOCK) {
-            sslSocket = newSslSocket;
-            inputStream = newInput;
-            outputStream = newOutput;
-            connectedNetwork = targetNetwork;
-            connectedNetworkType = networkType;
-            activeNetworkPref = networkPref;
-            loggedIn = false;
-            waitingForHeartbeatAck = false;
-            startTimestamp = System.currentTimeMillis();
-            lastHeartbeatPingElapsedRealtime = now;
-            lastHeartbeatAckElapsedRealtime = now;
-            lastIncomingNetworkRealtime = now;
-        }
-        newInput.start();
-        newOutput.start();
-        scheduleHeartbeat(this);
     }
 
     private void connect() {
@@ -789,14 +795,18 @@ public class McsService extends Service implements Handler.Callback {
     }
 
     void notifyGcmDisconnected() {
+        notifyGcmDisconnected(this);
+    }
+
+    static void notifyGcmDisconnected(Context context) {
         // Matches stock GMS caeb.java:176-182.
         Intent gmsIntent = new Intent(ACTION_GCM_DISCONNECTED_GMS);
         gmsIntent.setPackage(Constants.GMS_PACKAGE_NAME);
-        sendBroadcast(gmsIntent);
+        context.sendBroadcast(gmsIntent);
 
         Intent messagesIntent = new Intent(ACTION_GCM_DISCONNECTED_GMS);
         messagesIntent.setPackage(MESSAGES_PACKAGE_NAME);
-        sendBroadcast(messagesIntent);
+        context.sendBroadcast(messagesIntent);
     }
 
     void handleCloudMessage(DataMessageStanza message) {
@@ -1384,8 +1394,11 @@ public class McsService extends Service implements Handler.Callback {
         return wasLoggedIn;
     }
 
-    private static void closeAll() {
-        closeAllAndResetState();
+    private static void closeAllAndNotifyIfLoggedIn(@Nullable Context context) {
+        boolean wasLoggedIn = closeAllAndResetState();
+        if (wasLoggedIn && context != null) {
+            notifyGcmDisconnected(context);
+        }
     }
 
     private void teardownWithoutReconnect() {

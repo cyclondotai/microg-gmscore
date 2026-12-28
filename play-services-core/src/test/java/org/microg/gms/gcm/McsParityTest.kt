@@ -548,6 +548,23 @@ class McsParityTest {
         val disconnectedBroadcasts = shadowOf(app).broadcastIntents
         assertTrue(disconnectedBroadcasts.any { it.action == ACTION_GCM_DISCONNECTED_GMS && it.`package` == Constants.GMS_PACKAGE_NAME })
         assertTrue(disconnectedBroadcasts.any { it.action == ACTION_GCM_DISCONNECTED_GMS && it.`package` == "com.google.android.apps.messaging" })
+
+        // McsService.stop() notifies DISCONNECTED once even when onDestroy runs afterward.
+        shadowOf(app).clearBroadcastIntents()
+        McsService.setTestConnectionState(FakeInputStream(1), FakeOutputStream(), makeNetwork(100), ConnectivityManager.TYPE_WIFI, GcmPrefs.PREF_NETWORK_WIFI, true, false, now, now, now)
+        McsService.stop(app)
+        assertEquals(2, shadowOf(app).broadcastIntents.count { it.action == ACTION_GCM_DISCONNECTED_GMS })
+        shadowOf(app).clearBroadcastIntents()
+        svc.onDestroy()
+        service = null
+        assertEquals(0, shadowOf(app).broadcastIntents.count { it.action == ACTION_GCM_DISCONNECTED_GMS })
+
+        // Disabling active network while logged in closes the session and broadcasts DISCONNECTED.
+        shadowOf(app).clearBroadcastIntents()
+        settings.networkWifi = -1
+        McsService.setTestConnectionState(FakeInputStream(1), FakeOutputStream(), makeNetwork(100), ConnectivityManager.TYPE_WIFI, GcmPrefs.PREF_NETWORK_WIFI, true, false, now, now, now)
+        assertFalse(McsService.isConnected(app))
+        assertTrue(shadowOf(app).broadcastIntents.any { it.action == ACTION_GCM_DISCONNECTED_GMS && it.`package` == "com.google.android.apps.messaging" })
     }
 
     @Test
