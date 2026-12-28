@@ -29,6 +29,8 @@ import android.content.pm.PackageManager;
 import android.content.pm.PermissionInfo;
 import android.content.pm.ResolveInfo;
 import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.NetworkInfo;
 import android.os.Bundle;
 import android.os.Handler;
@@ -39,7 +41,6 @@ import android.os.Parcelable;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.os.UserHandle;
-import android.util.Base64;
 import android.util.Log;
 
 import androidx.annotation.Nullable;
@@ -63,17 +64,23 @@ import org.microg.gms.gcm.mcs.HeartbeatPing;
 import org.microg.gms.gcm.mcs.IqStanza;
 import org.microg.gms.gcm.mcs.LoginRequest;
 import org.microg.gms.gcm.mcs.LoginResponse;
+import org.microg.gms.gcm.mcs.SelectiveAck;
 import org.microg.gms.gcm.mcs.Setting;
 
 import java.io.Closeable;
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.List;
-import java.util.Locale;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.net.ssl.HttpsURLConnection;
@@ -106,14 +113,28 @@ public class McsService extends Service implements Handler.Callback {
     public static final int[] SERVICE_PORTS = {5228, 443};
 
     private static final int WAKELOCK_TIMEOUT = 5000;
-    // On bad mobile network a ping can take >60s, so we wait for an ACK for 90s
-    private static final int HEARTBEAT_ACK_AFTER_PING_TIMEOUT_MS = 90000;
+    // Matches stock GMS gtalk_heartbeat_ack_timeout_ms (jezh.f() = 60_000 ms).
+    static final int HEARTBEAT_ACK_AFTER_PING_TIMEOUT_MS = 60000;
+    // Matches stock GMS GcmFeature__socket_connection_timeout_ms (jeze.S() = 20_000 ms).
+    private static final int SOCKET_CONNECT_TIMEOUT_MS = 20000;
+    // Matches stock GMS gcm_so_timeout (jeze.A() = 3_600_000 ms).
+    private static final int SOCKET_READ_TIMEOUT_MS = 3600000;
+    // Matches stock GMS gtalk_rmq_ack_interval (jeyj.a = 2).
+    static final int RMQ_ACK_INTERVAL = 2;
+    private static final long SAME_NETWORK_PROBE_MIN_IDLE_MS = 15000;
+    private static final String MESSAGES_PACKAGE_NAME = "com.google.android.apps.messaging";
+
+    private static final Object STATE_LOCK = new Object();
 
     private static long lastHeartbeatPingElapsedRealtime = -1;
     private static long lastHeartbeatAckElapsedRealtime = -1;
     private static long lastIncomingNetworkRealtime = 0;
     private static long startTimestamp = 0;
     public static String activeNetworkPref = null;
+    private static volatile Network connectedNetwork = null;
+    private static volatile int connectedNetworkType = -1;
+    private static volatile boolean loggedIn = false;
+    private static volatile boolean waitingForHeartbeatAck = false;
     private boolean wasTornDown = false;
     private AtomicInteger nextMessageId = new AtomicInteger(0x1000000);
 
@@ -122,6 +143,13 @@ public class McsService extends Service implements Handler.Callback {
     private static McsOutputStream outputStream;
 
     private PendingIntent heartbeatIntent;
+    private ConnectivityManager.NetworkCallback defaultNetworkCallback;
+
+    private final Object ackLock = new Object();
+    private int unackedIncomingMessages = 0;
+    private final List<String> pendingPersistentIds = new ArrayList<>();
+    private final Map<Message, List<String>> pendingAckByMessage = new IdentityHashMap<>();
+    private final TreeMap<Integer, List<String>> sentAckPersistentIds = new TreeMap<>();
 
     private static HandlerThread handlerThread;
     private static Handler rootHandler;
@@ -220,6 +248,76 @@ public class McsService extends Service implements Handler.Callback {
                 handlerThread.start();
             }
         }
+        registerDefaultNetworkMonitor();
+    }
+
+    private void registerDefaultNetworkMonitor() {
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null) return;
+        defaultNetworkCallback = new ConnectivityManager.NetworkCallback() {
+            @Override
+            public void onAvailable(Network network) {
+                postNetworkEvent(MSG_NETWORK_CHANGED, network);
+            }
+
+            @Override
+            public void onCapabilitiesChanged(Network network, NetworkCapabilities networkCapabilities) {
+                if (networkCapabilities == null) return;
+                int newType = networkTypeFromCapabilities(networkCapabilities);
+                boolean shouldNotify;
+                synchronized (STATE_LOCK) {
+                    boolean live = hasLiveStreamsLocked();
+                    if (!live) {
+                        shouldNotify = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+                    } else if (connectedNetwork == null || !network.equals(connectedNetwork)) {
+                        shouldNotify = true;
+                    } else {
+                        shouldNotify = newType != connectedNetworkType;
+                    }
+                }
+                if (shouldNotify) {
+                    postNetworkEvent(MSG_NETWORK_CHANGED, network);
+                }
+            }
+
+            @Override
+            public void onLost(Network network) {
+                boolean matchesCurrent;
+                synchronized (STATE_LOCK) {
+                    matchesCurrent = connectedNetwork != null && connectedNetwork.equals(network);
+                }
+                if (matchesCurrent) {
+                    postNetworkEvent(MSG_NETWORK_LOST, network);
+                }
+            }
+        };
+        try {
+            cm.registerDefaultNetworkCallback(defaultNetworkCallback);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Unable to register default network callback", e);
+            defaultNetworkCallback = null;
+        }
+    }
+
+    private void postNetworkEvent(int what, @Nullable Network network) {
+        synchronized (McsService.class) {
+            if (rootHandler != null) {
+                if (wakeLock != null) {
+                    wakeLock.acquire(WAKELOCK_TIMEOUT);
+                }
+                rootHandler.sendMessage(rootHandler.obtainMessage(what, network));
+            }
+        }
+    }
+
+    static int networkTypeFromCapabilities(@Nullable NetworkCapabilities caps) {
+        if (caps == null) return -1;
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return 17;
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return ConnectivityManager.TYPE_WIFI;
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return ConnectivityManager.TYPE_MOBILE;
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH)) return ConnectivityManager.TYPE_BLUETOOTH;
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) return ConnectivityManager.TYPE_ETHERNET;
+        return -1;
     }
 
     public static void stop(Context context) {
@@ -230,8 +328,21 @@ public class McsService extends Service implements Handler.Callback {
     @Override
     public void onDestroy() {
         Log.d(TAG, "onDestroy");
+        if (defaultNetworkCallback != null) {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null) {
+                try {
+                    cm.unregisterNetworkCallback(defaultNetworkCallback);
+                } catch (RuntimeException ignored) {
+                }
+            }
+            defaultNetworkCallback = null;
+        }
         alarmManager.cancel(heartbeatIntent);
-        closeAll();
+        boolean wasLoggedIn = closeAllAndResetState();
+        if (wasLoggedIn) {
+            notifyGcmDisconnected();
+        }
         database.close();
         super.onDestroy();
     }
@@ -247,28 +358,49 @@ public class McsService extends Service implements Handler.Callback {
         return null;
     }
 
-    public synchronized static boolean isConnected(Context context) {
+    private static boolean hasLiveStreamsLocked() {
+        return inputStream != null && inputStream.isAlive() && outputStream != null && outputStream.isAlive();
+    }
+
+    public static boolean isConnected(Context context) {
         warnIfNotPersistentProcess(McsService.class);
-        if (inputStream == null || !inputStream.isAlive() || outputStream == null || !outputStream.isAlive()) {
-            logd(null, "Connection is not enabled or dead.");
-            return false;
+        String networkPref;
+        boolean ackOverdue;
+        long timeSinceLastPing;
+        synchronized (STATE_LOCK) {
+            if (!hasLiveStreamsLocked()) {
+                logd(null, "Connection is not enabled or dead.");
+                return false;
+            }
+            networkPref = activeNetworkPref;
+            boolean noAckReceived = waitingForHeartbeatAck || lastHeartbeatAckElapsedRealtime < lastHeartbeatPingElapsedRealtime;
+            timeSinceLastPing = SystemClock.elapsedRealtime() - lastHeartbeatPingElapsedRealtime;
+            ackOverdue = noAckReceived && timeSinceLastPing > HEARTBEAT_ACK_AFTER_PING_TIMEOUT_MS;
         }
-        // consider connection to be dead if we did not receive an ack within 90s to our ping
-        int heartbeatMs = GcmPrefs.get(context).getHeartbeatMsFor(activeNetworkPref);
+        int heartbeatMs = GcmPrefs.get(context).getHeartbeatMsFor(networkPref);
         // if disabled for active network, heartbeatMs will be -1
         if (heartbeatMs < 0) {
             closeAll();
             return false;
-        } else {
-            boolean noAckReceived = lastHeartbeatAckElapsedRealtime < lastHeartbeatPingElapsedRealtime;
-            long timeSinceLastPing = SystemClock.elapsedRealtime() - lastHeartbeatPingElapsedRealtime;
-            if (noAckReceived && timeSinceLastPing > HEARTBEAT_ACK_AFTER_PING_TIMEOUT_MS) {
-                logd(null, "No heartbeat for " + timeSinceLastPing / 1000 + "s, connection assumed to be dead after 90s");
-                GcmPrefs.get(context).learnTimeout(context, activeNetworkPref);
-                return false;
+        }
+        if (ackOverdue) {
+            logd(null, "No heartbeat for " + timeSinceLastPing / 1000 + "s, connection assumed to be dead");
+            if (networkPref != null) {
+                GcmPrefs.get(context).learnTimeout(context, networkPref);
             }
+            return false;
         }
         return true;
+    }
+
+    public static boolean isConnectedOnCurrentNetwork(Context context) {
+        if (!isConnected(context)) return false;
+        ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null) return true;
+        Network active = cm.getActiveNetwork();
+        Network current = connectedNetwork;
+        if (active == null) return false;
+        return current != null && current.equals(active);
     }
 
     /** The connection as Cyclon's push bridge (org.microg.gms.cyclon.PushStateProvider) reports it; times in ms since the epoch, 0 for never. */
@@ -294,14 +426,16 @@ public class McsService extends Service implements Handler.Callback {
      * Cyclon: a read-only view of the connection. Unlike {@link #isConnected(Context)} it never closes the connection
      * or learns a timeout; connected means the streams are alive and no heartbeat ack is overdue.
      */
-    public synchronized static ConnectionSnapshot snapshot() {
+    public static ConnectionSnapshot snapshot() {
         warnIfNotPersistentProcess(McsService.class);
-        boolean alive = inputStream != null && inputStream.isAlive() && outputStream != null && outputStream.isAlive();
-        long elapsed = SystemClock.elapsedRealtime();
-        boolean ackOverdue = lastHeartbeatAckElapsedRealtime < lastHeartbeatPingElapsedRealtime
-                && elapsed - lastHeartbeatPingElapsedRealtime > HEARTBEAT_ACK_AFTER_PING_TIMEOUT_MS;
-        return new ConnectionSnapshot(alive && !ackOverdue, alive ? startTimestamp : 0, wallTime(lastHeartbeatPingElapsedRealtime, elapsed),
-                wallTime(lastHeartbeatAckElapsedRealtime, elapsed), wallTime(lastIncomingNetworkRealtime, elapsed), activeNetworkPref);
+        synchronized (STATE_LOCK) {
+            boolean alive = hasLiveStreamsLocked();
+            long elapsed = SystemClock.elapsedRealtime();
+            boolean ackOverdue = (waitingForHeartbeatAck || lastHeartbeatAckElapsedRealtime < lastHeartbeatPingElapsedRealtime)
+                    && elapsed - lastHeartbeatPingElapsedRealtime > HEARTBEAT_ACK_AFTER_PING_TIMEOUT_MS;
+            return new ConnectionSnapshot(alive && !ackOverdue, alive ? startTimestamp : 0, wallTime(lastHeartbeatPingElapsedRealtime, elapsed),
+                    wallTime(lastHeartbeatAckElapsedRealtime, elapsed), wallTime(lastIncomingNetworkRealtime, elapsed), activeNetworkPref);
+        }
     }
 
     private static long wallTime(long elapsedRealtime, long now) {
@@ -325,26 +459,36 @@ public class McsService extends Service implements Handler.Callback {
         }
     }
 
-    public void scheduleHeartbeat(Context context) {
+    public static void cancelReconnect(Context context) {
         AlarmManager alarmManager = (AlarmManager) context.getSystemService(ALARM_SERVICE);
+        if (alarmManager == null) return;
+        PendingIntent pi = PendingIntentCompat.getBroadcast(context, 1, new Intent(ACTION_RECONNECT, null, context, TriggerReceiver.class), 0, false);
+        alarmManager.cancel(pi);
+    }
 
+    public void scheduleHeartbeat(Context context) {
         int heartbeatMs = GcmPrefs.get(this).getHeartbeatMsFor(activeNetworkPref);
         if (heartbeatMs < 0) {
             closeAll();
+            return;
         }
-        logd(context, "Scheduling heartbeat in " + heartbeatMs / 1000 + " seconds...");
+        scheduleHeartbeatDelay(context, heartbeatMs);
+    }
+
+    void scheduleHeartbeatDelay(Context context, long delayMs) {
+        AlarmManager alarmManager = (AlarmManager) context.getSystemService(ALARM_SERVICE);
+        if (alarmManager == null || heartbeatIntent == null) return;
+        long clampedMs = Math.max(1000L, delayMs);
+        logd(context, "Scheduling heartbeat in " + clampedMs / 1000 + " seconds...");
         if (SDK_INT >= 23) {
             // This is supposed to work even when running in idle and without battery optimization disabled
-            alarmManager.setExactAndAllowWhileIdle(ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + heartbeatMs, heartbeatIntent);
+            alarmManager.setExactAndAllowWhileIdle(ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + clampedMs, heartbeatIntent);
         } else if (SDK_INT >= 19) {
-            // With KitKat, the alarms become inexact by default, but with the newly available setWindow we can get inexact alarms with guarantees.
-            // Schedule the alarm to fire within the interval [heartbeatMs/3*4, heartbeatMs]
-            alarmManager.setWindow(ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + heartbeatMs / 4 * 3, heartbeatMs / 4,
+            alarmManager.setWindow(ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + clampedMs / 4 * 3, clampedMs / 4,
                     heartbeatIntent);
         } else {
-            alarmManager.set(ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + heartbeatMs, heartbeatIntent);
+            alarmManager.set(ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + clampedMs, heartbeatIntent);
         }
-
     }
 
     public synchronized static long getCurrentDelay() {
@@ -375,6 +519,8 @@ public class McsService extends Service implements Handler.Callback {
                     handleSendMessage(intent);
                 } else if (ACTION_ACK.equals(intent.getAction())) {
                     rootHandler.sendMessage(rootHandler.obtainMessage(MSG_ACK, reason));
+                } else if (ACTION_NETWORK_CHANGED.equals(intent.getAction())) {
+                    rootHandler.sendMessage(rootHandler.obtainMessage(MSG_NETWORK_CHANGED, null));
                 }
                 WakefulBroadcastReceiver.completeWakefulIntent(intent);
             } else if (connectIntent == null) {
@@ -500,34 +646,82 @@ public class McsService extends Service implements Handler.Callback {
         }
     }
 
-    private void connect(int port) throws Exception {
+    private void connect(int port, @Nullable Network targetNetwork, int networkType, String networkPref) throws Exception {
         this.wasTornDown = false;
 
         logd(this, "Starting MCS connection to port " + port + "...");
-        Socket socket = new Socket(SERVICE_HOST, port);
+        Socket socket = new Socket();
+        if (targetNetwork != null) {
+            try {
+                targetNetwork.bindSocket(socket);
+            } catch (UnsupportedOperationException ignored) {
+                // Robolectric or environments without per-network socket binding.
+            }
+        }
+        socket.connect(new InetSocketAddress(SERVICE_HOST, port), SOCKET_CONNECT_TIMEOUT_MS);
+        socket.setSoTimeout(SOCKET_CONNECT_TIMEOUT_MS);
         logd(this, "Connected to " + SERVICE_HOST + ":" + port);
-        sslSocket = SSLContext.getDefault().getSocketFactory().createSocket(socket, SERVICE_HOST, port, true);
-        startHandshake((SSLSocket) sslSocket);
+        SSLSocket newSslSocket = (SSLSocket) SSLContext.getDefault().getSocketFactory().createSocket(socket, SERVICE_HOST, port, true);
+        startHandshake(newSslSocket);
+        newSslSocket.setSoTimeout(SOCKET_READ_TIMEOUT_MS);
         logd(this, "Activated SSL with " + SERVICE_HOST + ":" + port);
-        inputStream = new McsInputStream(sslSocket.getInputStream(), rootHandler);
-        outputStream = new McsOutputStream(sslSocket.getOutputStream(), rootHandler);
-        inputStream.start();
-        outputStream.start();
-
-        startTimestamp = System.currentTimeMillis();
-        lastHeartbeatPingElapsedRealtime = SystemClock.elapsedRealtime();
-        lastHeartbeatAckElapsedRealtime = SystemClock.elapsedRealtime();
-        lastIncomingNetworkRealtime = SystemClock.elapsedRealtime();
+        McsInputStream newInput = new McsInputStream(newSslSocket.getInputStream(), rootHandler);
+        McsOutputStream newOutput = new McsOutputStream(newSslSocket.getOutputStream(), rootHandler);
+        long now = SystemClock.elapsedRealtime();
+        clearAckTracking();
+        synchronized (STATE_LOCK) {
+            sslSocket = newSslSocket;
+            inputStream = newInput;
+            outputStream = newOutput;
+            connectedNetwork = targetNetwork;
+            connectedNetworkType = networkType;
+            activeNetworkPref = networkPref;
+            loggedIn = false;
+            waitingForHeartbeatAck = false;
+            startTimestamp = System.currentTimeMillis();
+            lastHeartbeatPingElapsedRealtime = now;
+            lastHeartbeatAckElapsedRealtime = now;
+            lastIncomingNetworkRealtime = now;
+        }
+        newInput.start();
+        newOutput.start();
         scheduleHeartbeat(this);
     }
 
-    private synchronized void connect() {
-        closeAll();
+    private void connect() {
+        connectOnNetwork(null);
+    }
+
+    void connectOnNetwork(@Nullable Network preferredNetwork) {
+        this.wasTornDown = false;
+        boolean hadLoggedIn = closeAllAndResetState();
+        if (hadLoggedIn) {
+            notifyGcmDisconnected();
+        }
+        cancelReconnect(this);
 
         ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
-        NetworkInfo activeNetworkInfo = cm.getActiveNetworkInfo();
-        activeNetworkPref = GcmPrefs.get(this).getNetworkPrefForInfo(activeNetworkInfo);
-        if (!GcmPrefs.get(this).isEnabledFor(activeNetworkInfo)) {
+        Network targetNetwork = preferredNetwork != null ? preferredNetwork : (cm != null ? cm.getActiveNetwork() : null);
+        NetworkCapabilities caps = (cm != null && targetNetwork != null) ? cm.getNetworkCapabilities(targetNetwork) : null;
+        NetworkInfo activeNetworkInfo = cm != null ? cm.getActiveNetworkInfo() : null;
+        GcmPrefs prefs = GcmPrefs.get(this);
+
+        String resolvedPref;
+        boolean enabled;
+        int resolvedType;
+        if (caps != null) {
+            resolvedPref = prefs.getNetworkPrefForCapabilities(caps);
+            enabled = prefs.isEnabledFor(caps);
+            resolvedType = networkTypeFromCapabilities(caps);
+        } else {
+            resolvedPref = prefs.getNetworkPrefForInfo(activeNetworkInfo);
+            enabled = prefs.isEnabledFor(activeNetworkInfo);
+            resolvedType = activeNetworkInfo != null ? activeNetworkInfo.getType() : -1;
+        }
+        synchronized (STATE_LOCK) {
+            activeNetworkPref = resolvedPref;
+        }
+        if (!enabled) {
             if (activeNetworkInfo != null) {
                 logd(this, "Don't connect, because disabled for " + activeNetworkInfo.getTypeName());
             } else {
@@ -540,12 +734,12 @@ public class McsService extends Service implements Handler.Callback {
         Exception exception = null;
         for (int port : SERVICE_PORTS) {
             try {
-                connect(port);
+                connect(port, targetNetwork, resolvedType, resolvedPref);
                 return;
             } catch (Exception e) {
                 exception = e;
                 Log.w(TAG, "Exception while connecting to " + SERVICE_HOST + ":" + port, e);
-                closeAll();
+                closeAllAndResetState();
             }
         }
 
@@ -557,50 +751,120 @@ public class McsService extends Service implements Handler.Callback {
         throw new RuntimeException("Server requested close!");
     }
 
-    private void handleLoginResponse(LoginResponse loginResponse) {
+    void handleLoginResponse(LoginResponse loginResponse) {
         if (loginResponse.error == null) {
+            this.wasTornDown = false;
             GcmPrefs.clearLastPersistedId(this);
+            clearAckTracking();
+            synchronized (STATE_LOCK) {
+                loggedIn = true;
+                waitingForHeartbeatAck = false;
+            }
             logd(this, "Logged in");
             notifyGcmConnected();
-            wakeLock.release();
+            if (wakeLock != null) {
+                try {
+                    wakeLock.release();
+                } catch (Exception ignored) {
+                }
+            }
         } else {
             throw new RuntimeException("Could not login: " + loginResponse.error);
         }
     }
 
-    private void notifyGcmConnected() {
-        Intent intent = new Intent(ACTION_GCM_CONNECTED);
-        intent.setPackage(Constants.GMS_PACKAGE_NAME);
-        sendBroadcast(intent);
+    void notifyGcmConnected() {
+        Intent internal = new Intent(ACTION_GCM_CONNECTED);
+        internal.setPackage(Constants.GMS_PACKAGE_NAME);
+        sendBroadcast(internal);
+
+        // Matches stock GMS caep.java:413-419.
+        Intent gmsIntent = new Intent(ACTION_GCM_CONNECTED_GMS);
+        gmsIntent.setPackage(Constants.GMS_PACKAGE_NAME);
+        sendBroadcast(gmsIntent);
+
+        Intent messagesIntent = new Intent(ACTION_GCM_CONNECTED_GMS);
+        messagesIntent.setPackage(MESSAGES_PACKAGE_NAME);
+        sendBroadcast(messagesIntent);
     }
 
-    private void handleCloudMessage(DataMessageStanza message) {
-        if (message.persistent_id != null) {
+    void notifyGcmDisconnected() {
+        // Matches stock GMS caeb.java:176-182.
+        Intent gmsIntent = new Intent(ACTION_GCM_DISCONNECTED_GMS);
+        gmsIntent.setPackage(Constants.GMS_PACKAGE_NAME);
+        sendBroadcast(gmsIntent);
+
+        Intent messagesIntent = new Intent(ACTION_GCM_DISCONNECTED_GMS);
+        messagesIntent.setPackage(MESSAGES_PACKAGE_NAME);
+        sendBroadcast(messagesIntent);
+    }
+
+    void handleCloudMessage(DataMessageStanza message) {
+        if (message.persistent_id != null && !message.persistent_id.isEmpty()) {
             GcmPrefs.get(this).extendLastPersistedId(this, message.persistent_id);
+            synchronized (ackLock) {
+                pendingPersistentIds.add(message.persistent_id);
+            }
         }
         if (SELF_CATEGORY.equals(message.category)) {
             handleSelfMessage(message);
         } else {
             handleAppMessage(message);
         }
+        boolean shouldAck;
+        synchronized (ackLock) {
+            unackedIncomingMessages++;
+            shouldAck = Boolean.TRUE.equals(message.immediate_ack) || unackedIncomingMessages >= RMQ_ACK_INTERVAL;
+        }
+        if (shouldAck) {
+            sendStreamAck();
+        }
+    }
+
+    private void handleIqStanza(IqStanza iq) {
+        if (iq.extension != null && iq.extension.id == 12 && iq.extension.data_ != null) {
+            try {
+                SelectiveAck selectiveAck = SelectiveAck.ADAPTER.decode(iq.extension.data_);
+                if (selectiveAck.id != null && !selectiveAck.id.isEmpty()) {
+                    GcmPrefs.removeLastPersistedIds(this, selectiveAck.id);
+                }
+            } catch (IOException e) {
+                logd(this, "Failed to decode SelectiveAck: " + McsLog.describe(e));
+            }
+        }
     }
 
     private void handleHeartbeatPing(HeartbeatPing ping) {
         HeartbeatAck.Builder ack = new HeartbeatAck.Builder().status(ping.status);
-        if (inputStream.newStreamIdAvailable()) {
-            ack.last_stream_id_received(inputStream.getStreamId());
-        }
-        send(MCS_HEARTBEAT_ACK_TAG, ack.build());
+        List<String> ackedIds = attachLastStreamIdIfAvailable(ack);
+        HeartbeatAck built = ack.build();
+        sendWithAckTracking(MCS_HEARTBEAT_ACK_TAG, built, ackedIds);
     }
 
     private void handleHeartbeatAck(HeartbeatAck ack) {
-        GcmPrefs.get(this).learnReached(this, activeNetworkPref, SystemClock.elapsedRealtime() - lastIncomingNetworkRealtime);
-        lastHeartbeatAckElapsedRealtime = SystemClock.elapsedRealtime();
-        wakeLock.release();
+        long elapsedSinceIncoming;
+        String pref;
+        synchronized (STATE_LOCK) {
+            long now = SystemClock.elapsedRealtime();
+            elapsedSinceIncoming = now - lastIncomingNetworkRealtime;
+            lastHeartbeatAckElapsedRealtime = now;
+            waitingForHeartbeatAck = false;
+            pref = activeNetworkPref;
+        }
+        if (pref != null) {
+            GcmPrefs.get(this).learnReached(this, pref, elapsedSinceIncoming);
+        }
+        if (wakeLock != null) {
+            try {
+                wakeLock.release();
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     private LoginRequest buildLoginRequest() {
         LastCheckinInfo info = LastCheckinInfo.read(this);
+        int networkType = connectedNetworkType >= 0 ? connectedNetworkType : ConnectivityManager.TYPE_WIFI;
         return new LoginRequest.Builder()
                 .adaptive_heartbeat(false)
                 .auth_service(LoginRequest.AuthService.ANDROID_ID)
@@ -608,7 +872,7 @@ public class McsService extends Service implements Handler.Callback {
                 .id("android-" + SDK_INT)
                 .domain("mcs.android.com")
                 .device_id("android-" + Long.toHexString(info.getAndroidId()))
-                .network_type(1)
+                .network_type(networkType)
                 .resource(Long.toString(info.getAndroidId()))
                 .user(Long.toString(info.getAndroidId()))
                 .use_rmq2(true)
@@ -617,35 +881,14 @@ public class McsService extends Service implements Handler.Callback {
                 .build();
     }
 
-    private void handleAppMessage(DataMessageStanza msg) {
+    void handleAppMessage(DataMessageStanza msg) {
         String packageName = msg.category;
         database.noteAppMessage(packageName, DataMessageStanza.ADAPTER.encodedSize(msg));
         GcmDatabase.App app = database.getApp(packageName);
 
         Intent intent = new Intent();
-        intent.setAction(ACTION_C2DM_RECEIVE);
-        intent.putExtra(EXTRA_FROM, msg.from);
-        intent.putExtra(EXTRA_MESSAGE_ID, msg.id);
-        if (msg.sent != null && msg.sent != 0) intent.putExtra(EXTRA_SENT_TIME, msg.sent);
-        if (msg.ttl != null && msg.ttl != 0) intent.putExtra(EXTRA_TTL, msg.ttl);
-        if (msg.persistent_id != null) intent.putExtra(EXTRA_MESSAGE_ID, msg.persistent_id);
-        if (msg.token != null) intent.putExtra(EXTRA_COLLAPSE_KEY, msg.token);
-        if (msg.raw_data != null) {
-            intent.putExtra(EXTRA_RAWDATA_BASE64, Base64.encodeToString(msg.raw_data.toByteArray(), Base64.DEFAULT));
-            intent.putExtra(EXTRA_RAWDATA, msg.raw_data.toByteArray());
-        }
-        if (app.wakeForDelivery) {
-            intent.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
-        } else {
-            intent.addFlags(Intent.FLAG_EXCLUDE_STOPPED_PACKAGES);
-        }
-        for (AppData appData : msg.app_data) {
-            if (appData.key == null) continue;
-            String key = appData.key.toLowerCase(Locale.US);
-            // Some keys are exclusively set by the client and not the app.
-            if (key.equals(EXTRA_FROM) || (key.startsWith("google.") && !key.startsWith("google.c."))) continue;
-            intent.putExtra(appData.key, appData.value_);
-        }
+        McsDelivery.populateMessageIntent(intent, msg, app.wakeForDelivery);
+        McsDelivery.LegacyAllowlistFallback legacyFallback = this::addPowerSaveTempWhitelistApp;
 
         String receiverPermission = null;
         try {
@@ -660,10 +903,9 @@ public class McsService extends Service implements Handler.Callback {
 
         if (receiverPermission == null) {
             // Without receiver permission, we only restrict by package name
-            if (app.wakeForDelivery) addPowerSaveTempWhitelistApp(packageName);
             logd(this, "Deliver message to all receivers in package " + packageName);
             intent.setPackage(packageName);
-            sendOrderedBroadcast(intent, null);
+            McsDelivery.deliverOrderedBroadcast(this, intent, null, packageName, app.wakeForDelivery, msg.priority, legacyFallback);
         } else {
             List<ResolveInfo> infos = getPackageManager().queryBroadcastReceivers(intent, PackageManager.GET_RESOLVED_FILTER);
             if (infos == null || infos.isEmpty()) {
@@ -673,10 +915,9 @@ public class McsService extends Service implements Handler.Callback {
                     Intent targetIntent = new Intent(intent);
                     targetIntent.setComponent(new ComponentName(resolveInfo.activityInfo.packageName, resolveInfo.activityInfo.name));
                     if (resolveInfo.activityInfo.packageName.equals(packageName)) {
-                        if (app.wakeForDelivery) addPowerSaveTempWhitelistApp(packageName);
                         // We don't need receiver permission for our own package
                         logd(this, "Deliver message to own receiver " + resolveInfo);
-                        sendOrderedBroadcast(targetIntent, null);
+                        McsDelivery.deliverOrderedBroadcast(this, targetIntent, null, packageName, app.wakeForDelivery, msg.priority, legacyFallback);
                     } else if (resolveInfo.filter.hasCategory(packageName)) {
                         // Permission required
                         logd(this, "Deliver message to third-party receiver (with permission check)" + resolveInfo);
@@ -687,12 +928,12 @@ public class McsService extends Service implements Handler.Callback {
         }
     }
 
-    private void addPowerSaveTempWhitelistApp(String packageName) {
+    private void addPowerSaveTempWhitelistApp(String packageName, int reasonCode, String reason, long durationMs) {
         if (SDK_INT >= 31) {
             try {
                 if (addToTemporaryAllowListMethod != null && powerExemptionManager != null) {
                     logd(this, "Adding app " + packageName + " to the temp allowlist");
-                    addToTemporaryAllowListMethod.invoke(powerExemptionManager, packageName, 0, "GCM Push", 10000);
+                    addToTemporaryAllowListMethod.invoke(powerExemptionManager, packageName, reasonCode, reason, durationMs);
                 }
             } catch (Exception e) {
                 Log.e(TAG, "Error adding app" + packageName + " to the temp allowlist.", e);
@@ -702,7 +943,7 @@ public class McsService extends Service implements Handler.Callback {
                 if (getUserIdMethod != null && addPowerSaveTempWhitelistAppMethod != null && deviceIdleController != null) {
                     int userId = (int) getUserIdMethod.invoke(null, getPackageManager().getApplicationInfo(packageName, 0).uid);
                     logd(this, "Adding app " + packageName + " for userId " + userId + " to the temp whitelist");
-                    addPowerSaveTempWhitelistAppMethod.invoke(deviceIdleController, packageName, 10000, userId, "GCM Push");
+                    addPowerSaveTempWhitelistAppMethod.invoke(deviceIdleController, packageName, durationMs, userId, reason);
                 }
             } catch (Exception e) {
                 Log.w(TAG, e);
@@ -720,16 +961,129 @@ public class McsService extends Service implements Handler.Callback {
                         .ttl(0)
                         .category(SELF_CATEGORY)
                         .app_data(Collections.singletonList(new AppData.Builder().key(IDLE_NOTIFICATION).value_("false").build()));
-                if (inputStream.newStreamIdAvailable()) {
-                    msgResponse.last_stream_id_received(inputStream.getStreamId());
-                }
-                send(MCS_DATA_MESSAGE_STANZA_TAG, msgResponse.build());
+                List<String> ackedIds = attachLastStreamIdIfAvailable(msgResponse);
+                sendWithAckTracking(MCS_DATA_MESSAGE_STANZA_TAG, msgResponse.build(), ackedIds);
             }
         }
     }
 
-    private void send(int type, Message message) {
-        rootHandler.sendMessage(rootHandler.obtainMessage(MSG_OUTPUT, type, 0, message));
+    @Nullable
+    private List<String> takePendingPersistentIdsLocked() {
+        unackedIncomingMessages = 0;
+        if (pendingPersistentIds.isEmpty()) return null;
+        List<String> copy = new ArrayList<>(pendingPersistentIds);
+        pendingPersistentIds.clear();
+        return copy;
+    }
+
+    @Nullable
+    private List<String> attachLastStreamIdIfAvailable(HeartbeatPing.Builder builder) {
+        McsInputStream is = inputStream;
+        if (is != null && is.newStreamIdAvailable()) {
+            builder.last_stream_id_received(is.getStreamId());
+            synchronized (ackLock) {
+                return takePendingPersistentIdsLocked();
+            }
+        }
+        return null;
+    }
+
+    @Nullable
+    private List<String> attachLastStreamIdIfAvailable(HeartbeatAck.Builder builder) {
+        McsInputStream is = inputStream;
+        if (is != null && is.newStreamIdAvailable()) {
+            builder.last_stream_id_received(is.getStreamId());
+            synchronized (ackLock) {
+                return takePendingPersistentIdsLocked();
+            }
+        }
+        return null;
+    }
+
+    @Nullable
+    private List<String> attachLastStreamIdIfAvailable(IqStanza.Builder builder) {
+        McsInputStream is = inputStream;
+        if (is != null && is.newStreamIdAvailable()) {
+            builder.last_stream_id_received(is.getStreamId());
+            synchronized (ackLock) {
+                return takePendingPersistentIdsLocked();
+            }
+        }
+        return null;
+    }
+
+    @Nullable
+    private List<String> attachLastStreamIdIfAvailable(DataMessageStanza.Builder builder) {
+        McsInputStream is = inputStream;
+        if (is != null && is.newStreamIdAvailable()) {
+            builder.last_stream_id_received(is.getStreamId());
+            synchronized (ackLock) {
+                return takePendingPersistentIdsLocked();
+            }
+        }
+        return null;
+    }
+
+    private void sendWithAckTracking(int type, Message message, @Nullable List<String> ackedIds) {
+        if (ackedIds != null && !ackedIds.isEmpty()) {
+            synchronized (ackLock) {
+                pendingAckByMessage.put(message, ackedIds);
+            }
+        }
+        send(type, message);
+    }
+
+    void sendStreamAck() {
+        IqStanza.Builder iq = new IqStanza.Builder()
+                .type(IqStanza.IqType.SET)
+                .id("")
+                .extension(new Extension.Builder().id(13).data_(ByteString.EMPTY).build()) // StreamAck
+                .status(0L);
+        List<String> ackedIds = attachLastStreamIdIfAvailable(iq);
+        sendWithAckTracking(MCS_IQ_STANZA_TAG, iq.build(), ackedIds);
+    }
+
+    void acknowledgeServerStreamId(@Nullable Integer serverAckStreamId) {
+        if (serverAckStreamId == null || serverAckStreamId <= 0) return;
+        List<String> confirmed = null;
+        synchronized (ackLock) {
+            Iterator<Map.Entry<Integer, List<String>>> it = sentAckPersistentIds.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<Integer, List<String>> entry = it.next();
+                if (entry.getKey() > serverAckStreamId) break;
+                if (confirmed == null) confirmed = new ArrayList<>();
+                confirmed.addAll(entry.getValue());
+                it.remove();
+            }
+        }
+        if (confirmed != null && !confirmed.isEmpty()) {
+            GcmPrefs.removeLastPersistedIds(this, confirmed);
+        }
+    }
+
+    private void clearAckTracking() {
+        synchronized (ackLock) {
+            unackedIncomingMessages = 0;
+            pendingPersistentIds.clear();
+            pendingAckByMessage.clear();
+            sentAckPersistentIds.clear();
+        }
+    }
+
+    @Nullable
+    private static Integer extractLastStreamIdReceived(Message message) {
+        if (message instanceof LoginResponse) return ((LoginResponse) message).last_stream_id_received;
+        if (message instanceof DataMessageStanza) return ((DataMessageStanza) message).last_stream_id_received;
+        if (message instanceof HeartbeatPing) return ((HeartbeatPing) message).last_stream_id_received;
+        if (message instanceof HeartbeatAck) return ((HeartbeatAck) message).last_stream_id_received;
+        if (message instanceof IqStanza) return ((IqStanza) message).last_stream_id_received;
+        return null;
+    }
+
+    void send(int type, Message message) {
+        if (rootHandler != null) {
+            rootHandler.sendMessage(rootHandler.obtainMessage(MSG_OUTPUT, type, 0, message));
+        }
     }
 
     private void sendOutputStream(int what, int arg, Object obj) {
@@ -767,40 +1121,27 @@ public class McsService extends Service implements Handler.Callback {
                 return true;
             case MSG_CONNECT:
                 logd(this, "Connect initiated, reason: " + msg.obj);
-                if (!isConnected(this)) {
+                if (!isConnectedOnCurrentNetwork(this)) {
                     connect();
                 }
                 return true;
             case MSG_HEARTBEAT:
                 logd(this, "Heartbeat initiated, reason: " + msg.obj);
-                if (isConnected(this)) {
-                    HeartbeatPing.Builder ping = new HeartbeatPing.Builder();
-                    if (inputStream.newStreamIdAvailable()) {
-                        ping.last_stream_id_received(inputStream.getStreamId());
-                    }
-                    send(MCS_HEARTBEAT_PING_TAG, ping.build());
-                    lastHeartbeatPingElapsedRealtime = SystemClock.elapsedRealtime();
-                    scheduleHeartbeat(this);
-                } else {
-                    logd(this, "Ignoring heartbeat, not connected!");
-                    scheduleReconnect(this);
-                }
+                handleHeartbeat();
                 return true;
             case MSG_ACK:
                 logd(this, "Ack initiated, reason: " + msg.obj);
                 if (isConnected(this)) {
-                    IqStanza.Builder iq = new IqStanza.Builder()
-                            .type(IqStanza.IqType.SET)
-                            .id("")
-                            .extension(new Extension.Builder().id(13).data_(ByteString.EMPTY).build()) // StreamAck
-                            .status(0L);
-                    if (inputStream.newStreamIdAvailable()) {
-                        iq.last_stream_id_received(inputStream.getStreamId());
-                    }
-                    send(MCS_IQ_STANZA_TAG, iq.build());
+                    sendStreamAck();
                 } else {
                     logd(this, "Ignoring ack, not connected!");
                 }
+                return true;
+            case MSG_NETWORK_CHANGED:
+                handleNetworkChanged(msg.obj instanceof Network ? (Network) msg.obj : null);
+                return true;
+            case MSG_NETWORK_LOST:
+                handleNetworkLost(msg.obj instanceof Network ? (Network) msg.obj : null);
                 return true;
             case MSG_OUTPUT_READY:
                 logd(this, "Sending login request...");
@@ -814,17 +1155,160 @@ public class McsService extends Service implements Handler.Callback {
         return false;
     }
 
-    private void handleOutputDone(android.os.Message msg) {
+    void handleHeartbeat() {
+        boolean live;
+        boolean awaitingAck;
+        long pingAgeMs;
+        String pref;
+        synchronized (STATE_LOCK) {
+            live = hasLiveStreamsLocked();
+            awaitingAck = waitingForHeartbeatAck;
+            pingAgeMs = SystemClock.elapsedRealtime() - lastHeartbeatPingElapsedRealtime;
+            pref = activeNetworkPref;
+        }
+        if (!live) {
+            logd(this, "Ignoring heartbeat, not connected!");
+            scheduleReconnect(this);
+            return;
+        }
+        if (awaitingAck) {
+            if (pingAgeMs < HEARTBEAT_ACK_AFTER_PING_TIMEOUT_MS) {
+                scheduleHeartbeatDelay(this, HEARTBEAT_ACK_AFTER_PING_TIMEOUT_MS - pingAgeMs);
+                return;
+            }
+            logd(this, "Heartbeat ACK timeout after " + pingAgeMs / 1000 + "s; reconnecting immediately");
+            if (pref != null) {
+                GcmPrefs.get(this).learnTimeout(this, pref);
+            }
+            resetCurrentDelay();
+            connect();
+            return;
+        }
+        int heartbeatMs = GcmPrefs.get(this).getHeartbeatMsFor(pref);
+        if (heartbeatMs < 0) {
+            handleTeardown(null);
+            return;
+        }
+        HeartbeatPing.Builder ping = new HeartbeatPing.Builder();
+        List<String> ackedIds = attachLastStreamIdIfAvailable(ping);
+        sendWithAckTracking(MCS_HEARTBEAT_PING_TAG, ping.build(), ackedIds);
+        synchronized (STATE_LOCK) {
+            lastHeartbeatPingElapsedRealtime = SystemClock.elapsedRealtime();
+            waitingForHeartbeatAck = true;
+        }
+        // Matches stock GMS HeartbeatChimeraAlarm.h(): arm the bounded ACK timeout instead of waiting a full heartbeat interval.
+        scheduleHeartbeatDelay(this, HEARTBEAT_ACK_AFTER_PING_TIMEOUT_MS);
+    }
+
+    void handleNetworkChanged(@Nullable Network callbackNetwork) {
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        Network activeNetwork = cm != null ? cm.getActiveNetwork() : null;
+        Network targetNetwork = activeNetwork != null ? activeNetwork : callbackNetwork;
+        GcmPrefs prefs = GcmPrefs.get(this);
+
+        if (!prefs.isEnabled()) {
+            boolean live;
+            synchronized (STATE_LOCK) {
+                live = hasLiveStreamsLocked();
+            }
+            if (live) {
+                teardownWithoutReconnect();
+            }
+            return;
+        }
+        if (targetNetwork == null) {
+            boolean live;
+            synchronized (STATE_LOCK) {
+                live = hasLiveStreamsLocked();
+            }
+            if (live) {
+                logd(this, "Active network gone; tearing down MCS");
+                handleTeardown(null);
+            }
+            return;
+        }
+
+        NetworkCapabilities caps = cm != null ? cm.getNetworkCapabilities(targetNetwork) : null;
+        boolean enabledForNetwork = caps != null
+                ? prefs.isEnabledFor(caps)
+                : prefs.isEnabledFor(cm != null ? cm.getActiveNetworkInfo() : null);
+        if (!enabledForNetwork) {
+            boolean live;
+            synchronized (STATE_LOCK) {
+                live = hasLiveStreamsLocked();
+            }
+            if (live) {
+                logd(this, "GCM disabled for active network; tearing down MCS");
+                teardownWithoutReconnect();
+            }
+            return;
+        }
+
+        boolean live;
+        boolean sameNetwork;
+        boolean awaitingAck;
+        long idleMs;
+        synchronized (STATE_LOCK) {
+            live = hasLiveStreamsLocked();
+            sameNetwork = connectedNetwork != null && targetNetwork.equals(connectedNetwork);
+            awaitingAck = waitingForHeartbeatAck;
+            idleMs = SystemClock.elapsedRealtime() - lastIncomingNetworkRealtime;
+        }
+        if (!live || !sameNetwork) {
+            logd(this, live ? "Active network changed; reconnecting MCS immediately" : "Network available; connecting MCS immediately");
+            resetCurrentDelay();
+            cancelReconnect(this);
+            connectOnNetwork(targetNetwork);
+        } else if (!awaitingAck && idleMs >= SAME_NETWORK_PROBE_MIN_IDLE_MS) {
+            // Same network regained readiness after idle period; probe liveness with bounded ACK timeout.
+            handleHeartbeat();
+        }
+    }
+
+    void handleNetworkLost(@Nullable Network lostNetwork) {
+        if (lostNetwork == null) return;
+        boolean matchesCurrent;
+        synchronized (STATE_LOCK) {
+            matchesCurrent = connectedNetwork != null && connectedNetwork.equals(lostNetwork);
+        }
+        if (!matchesCurrent) return;
+
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        Network replacement = cm != null ? cm.getActiveNetwork() : null;
+        if (replacement != null && !replacement.equals(lostNetwork)) {
+            logd(this, "Connected network lost; switching immediately to replacement network");
+            handleNetworkChanged(replacement);
+        } else {
+            logd(this, "Connected network lost with no replacement; tearing down MCS");
+            handleTeardown(null);
+        }
+    }
+
+    void handleOutputDone(android.os.Message msg) {
+        if (msg.obj instanceof Message && msg.arg2 > 0) {
+            synchronized (ackLock) {
+                List<String> ackedIds = pendingAckByMessage.remove((Message) msg.obj);
+                if (ackedIds != null && !ackedIds.isEmpty()) {
+                    sentAckPersistentIds.put(msg.arg2, ackedIds);
+                }
+            }
+        }
         switch (msg.arg1) {
             case MCS_HEARTBEAT_PING_TAG:
-                wakeLock.release();
+                if (wakeLock != null) {
+                    try {
+                        wakeLock.release();
+                    } catch (Exception ignored) {
+                    }
+                }
                 break;
             default:
         }
     }
 
-    private void handleInput(int type, Message message) {
+    void handleInput(int type, Message message) {
         try {
+            acknowledgeServerStreamId(extractLastStreamIdReceived(message));
             switch (type) {
                 case MCS_DATA_MESSAGE_STANZA_TAG:
                     handleCloudMessage((DataMessageStanza) message);
@@ -834,6 +1318,9 @@ public class McsService extends Service implements Handler.Callback {
                     break;
                 case MCS_HEARTBEAT_ACK_TAG:
                     handleHeartbeatAck((HeartbeatAck) message);
+                    break;
+                case MCS_IQ_STANZA_TAG:
+                    handleIqStanza((IqStanza) message);
                     break;
                 case MCS_CLOSE_TAG:
                     handleClose((Close) message);
@@ -845,10 +1332,16 @@ public class McsService extends Service implements Handler.Callback {
                     Log.w(TAG, "Unknown message: " + McsLog.describe(message));
             }
             resetCurrentDelay();
-            lastIncomingNetworkRealtime = SystemClock.elapsedRealtime();
+            synchronized (STATE_LOCK) {
+                lastIncomingNetworkRealtime = SystemClock.elapsedRealtime();
+                waitingForHeartbeatAck = false;
+            }
+            scheduleHeartbeat(this);
         } catch (Exception e) {
             Log.w(TAG, "Exception when handling input: " + McsLog.describe(message) + " " + McsLog.describe(e));
-            rootHandler.sendMessage(rootHandler.obtainMessage(MSG_TEARDOWN, e));
+            if (rootHandler != null) {
+                rootHandler.sendMessage(rootHandler.obtainMessage(MSG_TEARDOWN, e));
+            }
         }
     }
 
@@ -861,19 +1354,60 @@ public class McsService extends Service implements Handler.Callback {
         }
     }
 
-    private static void closeAll() {
+    private static boolean closeAllAndResetState() {
+        McsInputStream is;
+        McsOutputStream os;
+        Socket s;
+        boolean wasLoggedIn;
+        synchronized (STATE_LOCK) {
+            is = inputStream;
+            os = outputStream;
+            s = sslSocket;
+            wasLoggedIn = loggedIn;
+            inputStream = null;
+            outputStream = null;
+            sslSocket = null;
+            connectedNetwork = null;
+            connectedNetworkType = -1;
+            loggedIn = false;
+            waitingForHeartbeatAck = false;
+        }
         logd(null, "Closing all sockets...");
-        tryClose(inputStream);
-        tryClose(outputStream);
-        if (sslSocket != null) {
+        tryClose(is);
+        tryClose(os);
+        if (s != null) {
             try {
-                sslSocket.close();
+                s.close();
+            } catch (Exception ignored) {
+            }
+        }
+        return wasLoggedIn;
+    }
+
+    private static void closeAll() {
+        closeAllAndResetState();
+    }
+
+    private void teardownWithoutReconnect() {
+        wasTornDown = true;
+        boolean wasLoggedIn = closeAllAndResetState();
+        clearAckTracking();
+        if (wasLoggedIn) {
+            notifyGcmDisconnected();
+        }
+        cancelReconnect(this);
+        if (alarmManager != null && heartbeatIntent != null) {
+            alarmManager.cancel(heartbeatIntent);
+        }
+        if (wakeLock != null) {
+            try {
+                wakeLock.release();
             } catch (Exception ignored) {
             }
         }
     }
 
-    private void handleTeardown(android.os.Message msg) {
+    void handleTeardown(@Nullable android.os.Message msg) {
         if (wasTornDown) {
             // This can get called multiple times from different places via MSG_TEARDOWN
             // this causes the reconnect delay to increase with each call to scheduleReconnect(),
@@ -882,16 +1416,60 @@ public class McsService extends Service implements Handler.Callback {
             return;
         }
         wasTornDown = true;
-        closeAll();
+        boolean wasLoggedIn = closeAllAndResetState();
+        clearAckTracking();
+        if (wasLoggedIn) {
+            notifyGcmDisconnected();
+        }
 
         scheduleReconnect(this);
 
-        alarmManager.cancel(heartbeatIntent);
+        if (alarmManager != null && heartbeatIntent != null) {
+            alarmManager.cancel(heartbeatIntent);
+        }
         if (wakeLock != null) {
             try {
                 wakeLock.release();
             } catch (Exception ignored) {
             }
+        }
+    }
+
+    static void setTestConnectionState(
+            @Nullable McsInputStream testInput,
+            @Nullable McsOutputStream testOutput,
+            @Nullable Network testNetwork,
+            int testNetworkType,
+            @Nullable String testNetworkPref,
+            boolean testLoggedIn,
+            boolean testWaitingForAck,
+            long testPingTime,
+            long testAckTime,
+            long testIncomingTime
+    ) {
+        synchronized (STATE_LOCK) {
+            inputStream = testInput;
+            outputStream = testOutput;
+            connectedNetwork = testNetwork;
+            connectedNetworkType = testNetworkType;
+            activeNetworkPref = testNetworkPref;
+            loggedIn = testLoggedIn;
+            waitingForHeartbeatAck = testWaitingForAck;
+            lastHeartbeatPingElapsedRealtime = testPingTime;
+            lastHeartbeatAckElapsedRealtime = testAckTime;
+            lastIncomingNetworkRealtime = testIncomingTime;
+        }
+    }
+
+    static boolean isWaitingForHeartbeatAckForTest() {
+        synchronized (STATE_LOCK) {
+            return waitingForHeartbeatAck;
+        }
+    }
+
+    static boolean isLoggedInForTest() {
+        synchronized (STATE_LOCK) {
+            return loggedIn;
         }
     }
 }

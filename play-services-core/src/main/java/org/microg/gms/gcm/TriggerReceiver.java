@@ -32,6 +32,7 @@ import org.microg.gms.common.ForegroundServiceContext;
 import static android.os.Build.VERSION.SDK_INT;
 import static org.microg.gms.gcm.McsConstants.ACTION_CONNECT;
 import static org.microg.gms.gcm.McsConstants.ACTION_HEARTBEAT;
+import static org.microg.gms.gcm.McsConstants.ACTION_NETWORK_CHANGED;
 import static org.microg.gms.gcm.McsConstants.EXTRA_REASON;
 
 public class TriggerReceiver extends WakefulBroadcastReceiver {
@@ -84,8 +85,14 @@ public class TriggerReceiver extends WakefulBroadcastReceiver {
 
             if (!force) {
                 if (networkInfo == null || !networkInfo.isConnected()) {
-                    Log.d(TAG, "Ignoring " + intent + ": network is offline, scheduling new attempt.");
-                    McsService.scheduleReconnect(context);
+                    if (ConnectivityManager.CONNECTIVITY_ACTION.equals(intent.getAction()) && McsService.isConnected(context)) {
+                        Log.d(TAG, "Network went offline while MCS connected; notifying McsService.");
+                        startWakefulService(new ForegroundServiceContext(context), new Intent(ACTION_NETWORK_CHANGED, null, context, McsService.class)
+                                .putExtra(EXTRA_REASON, intent));
+                    } else {
+                        Log.d(TAG, "Ignoring " + intent + ": network is offline, scheduling new attempt.");
+                        McsService.scheduleReconnect(context);
+                    }
                     return;
                 } else if (!GcmPrefs.get(context).isEnabledFor(networkInfo)) {
                     Log.d(TAG, "Ignoring " + intent + ": gcm is disabled for " + networkInfo.getTypeName());
@@ -97,15 +104,14 @@ public class TriggerReceiver extends WakefulBroadcastReceiver {
                 Log.d(TAG, "Not connected to GCM but should be, asking the service to start up. Triggered by: " + intent);
                 startWakefulService(new ForegroundServiceContext(context), new Intent(ACTION_CONNECT, null, context, McsService.class)
                         .putExtra(EXTRA_REASON, intent));
+            } else if (!McsService.isConnectedOnCurrentNetwork(context) || ConnectivityManager.CONNECTIVITY_ACTION.equals(intent.getAction())) {
+                Log.d(TAG, "Network changed while MCS running; notifying McsService immediately.");
+                startWakefulService(new ForegroundServiceContext(context), new Intent(ACTION_NETWORK_CHANGED, null, context, McsService.class)
+                        .putExtra(EXTRA_REASON, intent));
             } else {
-                if (ConnectivityManager.CONNECTIVITY_ACTION.equals(intent.getAction())) {
-                    Log.d(TAG, "Ignoring " + intent + ": service is running. schedule reconnect instead.");
-                    McsService.scheduleReconnect(context);
-                } else {
-                    Log.d(TAG, "Ignoring " + intent + ": service is running. heartbeat instead.");
-                    startWakefulService(new ForegroundServiceContext(context), new Intent(ACTION_HEARTBEAT, null, context, McsService.class)
-                            .putExtra(EXTRA_REASON, intent));
-                }
+                Log.d(TAG, "Ignoring " + intent + ": service is running. heartbeat instead.");
+                startWakefulService(new ForegroundServiceContext(context), new Intent(ACTION_HEARTBEAT, null, context, McsService.class)
+                        .putExtra(EXTRA_REASON, intent));
             }
         } catch (Exception e) {
             Log.w(TAG, e);

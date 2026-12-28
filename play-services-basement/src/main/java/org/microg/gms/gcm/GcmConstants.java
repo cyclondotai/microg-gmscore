@@ -21,6 +21,8 @@ public final class GcmConstants {
     public static final String ACTION_C2DM_REGISTER = "com.google.android.c2dm.intent.REGISTER";
     public static final String ACTION_C2DM_REGISTRATION = "com.google.android.c2dm.intent.REGISTRATION";
     public static final String ACTION_C2DM_UNREGISTER = "com.google.android.c2dm.intent.UNREGISTER";
+    public static final String ACTION_GCM_CONNECTED_GMS = "com.google.android.gcm.CONNECTED";
+    public static final String ACTION_GCM_DISCONNECTED_GMS = "com.google.android.gcm.DISCONNECTED";
     public static final String ACTION_GCM_SEND = "com.google.android.gcm.intent.SEND";
     public static final String ACTION_NOTIFICATION_OPEN = "com.google.android.gms.gcm.NOTIFICATION_OPEN";
     public static final String ACTION_NOTIFICATION_DISMISS = "com.google.android.gms.gcm.NOTIFICATION_DISMISS";
@@ -51,6 +53,9 @@ public final class GcmConstants {
     public static final String EXTRA_MESSENGER = "google.messenger";
     public static final String EXTRA_MESSAGE_TYPE = "message_type";
     public static final String EXTRA_MESSAGE_ID = "google.message_id";
+    public static final String EXTRA_ORIGINAL_PRIORITY = "google.original_priority";
+    public static final String EXTRA_DELIVERED_PRIORITY = "google.delivered_priority";
+    public static final String EXTRA_PRODUCT_ID = "google.product_id";
     public static final String EXTRA_OS_VERSION = "osv";
     public static final String EXTRA_PENDING_INTENT = "com.google.android.gms.gcm.PENDING_INTENT";
     public static final String EXTRA_PUBLIC_KEY = "pub2";

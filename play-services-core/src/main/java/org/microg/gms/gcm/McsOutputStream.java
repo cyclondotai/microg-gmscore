@@ -76,7 +76,7 @@ public class McsOutputStream extends Thread implements Handler.Callback, Closeab
             case MSG_OUTPUT:
                 try {
                     write((Message) msg.obj, msg.arg1);
-                    mainHandler.dispatchMessage(mainHandler.obtainMessage(MSG_OUTPUT_DONE, msg.arg1, msg.arg2, msg.obj));
+                    mainHandler.dispatchMessage(mainHandler.obtainMessage(MSG_OUTPUT_DONE, msg.arg1, streamId, msg.obj));
                 } catch (IOException e) {
                     if (closed) {
                         Log.d(TAG, "We were closed already. Ignoring IOException");
@@ -103,7 +103,10 @@ public class McsOutputStream extends Thread implements Handler.Callback, Closeab
     public void close() {
         if (!closed) {
             closed = true;
-            myHandler.getLooper().quit();
+            Handler handler = myHandler;
+            if (handler != null) {
+                handler.getLooper().quit();
+            }
             interrupt();
         }
     }

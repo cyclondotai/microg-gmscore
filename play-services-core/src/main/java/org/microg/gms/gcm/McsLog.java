@@ -58,6 +58,12 @@ public final class McsLog {
             DataMessageStanza data = (DataMessageStanza) message;
             line.append(" category=").append(safeCategory(data.category));
             line.append(" app_data=").append(data.app_data == null ? 0 : data.app_data.size());
+            if (data.priority != null) {
+                line.append(" priority=").append(data.priority);
+            }
+            if (Boolean.TRUE.equals(data.immediate_ack)) {
+                line.append(" immediate_ack=true");
+            }
         }
         return line.toString();
     }
