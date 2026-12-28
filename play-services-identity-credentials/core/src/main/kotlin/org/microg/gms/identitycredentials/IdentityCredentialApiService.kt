@@ -5,11 +5,15 @@
 
 package org.microg.gms.identitycredentials
 
+import android.app.ActivityManager
 import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Binder
 import android.os.Bundle
+import android.os.Process
 import android.util.Log
 import androidx.core.app.PendingIntentCompat
 import androidx.lifecycle.Lifecycle
@@ -49,6 +53,7 @@ import kotlinx.coroutines.launch
 import org.microg.gms.BaseService
 import org.microg.gms.common.AccountUtils
 import org.microg.gms.common.GmsService
+import org.microg.gms.common.PackageUtils
 import org.microg.gms.fido.core.Database
 import org.microg.gms.profile.Build
 import org.microg.gms.profile.ProfileManager
@@ -84,13 +89,29 @@ private val FEATURES = arrayOf(
 class IdentityCredentialApiService : BaseService(TAG, GmsService.IDENTITY_CREDENTIALS) {
 
     override fun handleServiceRequest(callback: IGmsCallbacks, request: GetServiceRequest, service: GmsService) {
-        Log.d(TAG, "handleServiceRequest pkg=${request.packageName}")
+        val callingPackage = if (Binder.getCallingUid() == Process.myUid()) {
+            request.packageName?.takeIf { it.isNotBlank() } ?: packageName
+        } else {
+            try {
+                PackageUtils.getAndCheckCallingPackage(this, request.packageName)
+            } catch (e: SecurityException) {
+                Log.w(TAG, "Rejecting spoofed calling package ${request.packageName} from uid=${Binder.getCallingUid()}", e)
+                callback.onPostInitComplete(ConnectionResult.DEVELOPER_ERROR, null, null)
+                return
+            }
+        }
+        if (callingPackage.isNullOrBlank()) {
+            Log.w(TAG, "Rejecting unknown calling package for uid=${Binder.getCallingUid()}")
+            callback.onPostInitComplete(ConnectionResult.DEVELOPER_ERROR, null, null)
+            return
+        }
+        Log.d(TAG, "handleServiceRequest pkg=$callingPackage")
         val connectionInfo = ConnectionInfo()
         connectionInfo.features = FEATURES
         ProfileManager.ensureInitialized(this)
         callback.onPostInitCompleteWithConnectionInfo(
             ConnectionResult.SUCCESS,
-            IdentityCredentialApiServiceImpl(this, request.packageName, lifecycle).asBinder(),
+            IdentityCredentialApiServiceImpl(this, callingPackage, lifecycle).asBinder(),
             connectionInfo
         )
     }
@@ -100,6 +121,8 @@ class IdentityCredentialApiServiceImpl(
     private val context: Context,
     private val clientPackageName: String,
     override val lifecycle: Lifecycle,
+    private val conditionalCreateClient: ConditionalCreateClient = ConditionalCreateClient(context),
+    private val foregroundChecker: (Context, String) -> Boolean = ::isCallingAppInForeground,
 ) : IIdentityCredentialService.Stub(), LifecycleOwner {
 
     override fun getCredential(callback: IIdentityCredentialCallbacks, request: GetCredentialRequest, apiMetadata: ApiMetadata) {
@@ -109,7 +132,33 @@ class IdentityCredentialApiServiceImpl(
 
     override fun createCredential(callback: IIdentityCredentialCallbacks, request: CreateCredentialRequest, apiMetadata: ApiMetadata) {
         Log.d(TAG, "createCredential pkg=$clientPackageName type=${request.type} origin=${request.origin}")
-        callback.onCreateCredential(Status.SUCCESS, CreateCredentialHandle(buildCreateChooserPendingIntent(request), null), ApiMetadata.SKIP)
+        if (request.type == CredentialProviderDiscovery.TYPE_DIGITAL_CREDENTIAL) {
+            callback.onCreateCredential(Status.SUCCESS, CreateCredentialHandle(buildCreateChooserPendingIntent(request), null), ApiMetadata.SKIP)
+            return
+        }
+        if (!isConditionalCreateRequest(request)) {
+            if (!CredentialProviderDiscovery.isSupportedNonConditionalCreateType(request.type)) {
+                callback.onCreateCredential(Status(CommonStatusCodes.API_NOT_CONNECTED), null, ApiMetadata.SKIP)
+                return
+            }
+            if (android.os.Build.VERSION.SDK_INT < 34) {
+                callback.onCreateCredential(Status.SUCCESS, CreateCredentialHandle(buildCreateChooserPendingIntent(request), null), ApiMetadata.SKIP)
+                return
+            }
+            callback.onCreateCredential(Status(CommonStatusCodes.API_NOT_CONNECTED), null, ApiMetadata.SKIP)
+            return
+        }
+        if (!foregroundChecker(context, clientPackageName)) {
+            Log.d(TAG, "createCredential conditional request blocked: caller $clientPackageName not in foreground")
+            callback.onCreateCredential(Status(CommonStatusCodes.API_NOT_CONNECTED), null, ApiMetadata.SKIP)
+            return
+        }
+        conditionalCreateClient.execute(
+            clientPackageName = clientPackageName,
+            request = request,
+            callback = callback,
+            coroutineScope = lifecycleScope,
+        )
     }
 
     override fun clearCredentialState(callback: IIdentityCredentialCallbacks, request: ClearCredentialStateRequest, apiMetadata: ApiMetadata) {
@@ -213,4 +262,21 @@ class IdentityCredentialApiServiceImpl(
         return PendingIntentCompat.getActivity(context, requestCode, intent, flags, true)!!
     }
 
+}
+
+fun isConditionalCreateRequest(request: CreateCredentialRequest): Boolean {
+    val candidateQueryData = request.candidateQueryData ?: return false
+    return candidateQueryData.containsKey(CredentialProviderDiscovery.KEY_IS_CONDITIONAL_REQUEST_SHORT) ||
+        candidateQueryData.containsKey(CredentialProviderDiscovery.KEY_IS_CONDITIONAL_REQUEST)
+}
+
+fun isCallingAppInForeground(context: Context, callingPackage: String): Boolean {
+    if (context.checkSelfPermission("android.permission.REAL_GET_TASKS") != PackageManager.PERMISSION_GRANTED) {
+        return true
+    }
+    val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+    @Suppress("DEPRECATION")
+    val runningTasks = runCatching { activityManager.getRunningTasks(1) }.getOrNull().orEmpty()
+    val topBasePackage = runningTasks.firstOrNull()?.baseActivity?.packageName
+    return topBasePackage == callingPackage
 }

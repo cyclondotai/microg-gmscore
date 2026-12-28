@@ -101,4 +101,23 @@ class PasswordDataTest {
         assertThrows(ProtocolException::class.java) { PasswordData.webRealm("https://user@example.invalid/") }
         assertThrows(ProtocolException::class.java) { PasswordData.webRealm("javascript:example.invalid") }
     }
+    @Test fun lastUsedAndLastFilledDecodeWindowsEpochMicrosToUnixMillis() {
+        val usedMillis = 1_766_948_722_000L
+        val filledMillis = 1_766_948_782_000L
+        val usedWinMicros = (usedMillis + 11_644_473_600_000L) * 1000L
+        val filledWinMicros = (filledMillis + 11_644_473_600_000L) * 1000L
+        val base = data()
+        assertEquals(0L, base.lastUsedMillis)
+        assertEquals(0L, base.lastFilledMillis)
+        val updated = PasswordData.decode(
+            Proto.decode(base.encode())
+                .replaceInteger(18, usedWinMicros)
+                .replaceInteger(28, filledWinMicros)
+                .encode()
+        )
+        assertEquals(usedWinMicros, updated.lastUsedWindowsMicros)
+        assertEquals(filledWinMicros, updated.lastFilledWindowsMicros)
+        assertEquals(usedMillis, updated.lastUsedMillis)
+        assertEquals(filledMillis, updated.lastFilledMillis)
+    }
 }
