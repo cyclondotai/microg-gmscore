@@ -265,18 +265,255 @@ class DomainLifecycleTest {
             DomainLifecycleWire.mergeMemberKeyView(metadataOnlyMember, wrongTypeRecipient, "chromesync")
         }
     }
+    @Test fun rotateUsesEnrichedMemberWhenKeyViewOmitsMemberTypeAndStillRequiresRecipientMembership() {
+        val f = Fixture()
+        val withMetadata = Proto.decode(f.members.single())
+            .replace(6, Proto.integer(1, 1) + Proto.field(3, Proto.integer(1, 1)))
+            .encode()
+        val recipientWithoutType = Proto.decode(f.members.single())
+            .replace(4, null)
+            .encode()
+        val metadataOnly = Proto.decode(withMetadata)
+            .replaceRepeated(3, listOf(Proto.field(1, domainName)))
+            .encode()
+        val enriched = DomainLifecycleWire.enrichMembers(
+            all = listOf(metadataOnly),
+            recipients = listOf(recipientWithoutType),
+            domain = "chromesync",
+            currentEpoch = 7,
+        ) { throw AssertionError("Complete recipient view=2 should not need direct Get") }
+        f.members = enriched
+        f.recipients = listOf(recipientWithoutType)
+        val manager = f.manager()
+        manager.prepare(DomainLifecycleKind.ROTATE, manager.review().digest())
+        assertEquals(DomainLifecyclePhase.COMMITTED, f.state().attempt!!.phase)
+        assertEquals(8, f.state().attempt!!.resultEpoch)
+
+        // Local member still must be in recipients to authorize ROTATE.
+        val externalPair = SecureBox.generateKeyPairBytes()
+        try {
+            val external = EnrollmentWire.publicKey(externalPair)
+            val otherRecipient = Proto.field(1, EnrollmentWire.memberName(external)) + Proto.field(2, external) +
+                Proto.field(3, Proto.field(1, domainName) + Proto.field(3, Proto.integer(1, 7) +
+                    Proto.field(2, SecureBox.wrapKey(external, old)) + Proto.field(3, hmac(old, external)))) + Proto.integer(4, 1)
+            val fNoSelfRecipient = Fixture()
+            fNoSelfRecipient.members = listOf(fNoSelfRecipient.members.single(), otherRecipient)
+            fNoSelfRecipient.recipients = listOf(otherRecipient)
+            assertThrows(VaultLockedException::class.java) {
+                fNoSelfRecipient.prepare(DomainLifecycleKind.ROTATE)
+            }
+        } finally { externalPair.fill(0) }
+    }
+    @Test fun indeterminateResetAfterCommittedExternalAddMemberRetainsStableDigestAndCanRetry() {
+        val f = Fixture()
+        val externalPair = SecureBox.generateKeyPairBytes()
+        try {
+            val external = EnrollmentWire.publicKey(externalPair)
+            val externalName = EnrollmentWire.memberName(external)
+            val phoneName = EnrollmentWire.memberName(public)
+            val serverFull = LinkedHashMap<String, ByteArray>()
+            serverFull[phoneName] = f.members.single()
+
+            fun metadataView(raw: ByteArray): ByteArray = Proto.decode(raw)
+                .replaceRepeated(3, listOf(Proto.field(1, domainName)))
+                .replace(6, Proto.integer(1, 1))
+                .encode()
+
+            var failReset = false
+            fun makeManager(): DomainLifecycleManager = DomainLifecycleManager(
+                owner, domain, f.crypto,
+                object : DomainLifecycleRemote {
+                    override fun snapshot(domain: String, requestId: String): DomainLifecycleSnapshot {
+                        val domainBytes = if (f.epoch == 0) null else Proto.field(1, domainName) + Proto.integer(2, f.epoch.toLong())
+                        val all = serverFull.values.map(::metadataView)
+                        // Simulate external member absent from list view=2 recipients so enrichment uses direct Get.
+                        val recipients = listOfNotNull(serverFull[phoneName])
+                        val enriched = DomainLifecycleWire.enrichMembers(all, recipients, domain, f.epoch) { name ->
+                            serverFull[name]?.copyOf()
+                        }
+                        return DomainLifecycleSnapshot(domainBytes, enriched, recipients)
+                    }
+                    override fun invoke(kind: DomainLifecycleKind, request: ByteArray): ByteArray {
+                        if (kind == DomainLifecycleKind.RESET && failReset) throw IOException("Synthetic lost reset response")
+                        f.members = serverFull.values.toList()
+                        f.recipients = listOfNotNull(serverFull[phoneName])
+                        f.apply(kind, request)
+                        serverFull.clear()
+                        f.members.forEach { serverFull[Proto.decode(it).string(1)] = it }
+                        return byteArrayOf()
+                    }
+                },
+                f::state,
+                { value -> f.verify(); f.disk = value.encode() },
+                { f.verify(); listOf(DomainLifecycleKey(7, old)) },
+                f::verify,
+                { f.existing?.copyOf() },
+            )
+
+            // 1. Add external member and commit.
+            val m1 = makeManager()
+            m1.prepare(DomainLifecycleKind.ADD_MEMBER, m1.review().digest(), external, 6)
+            assertEquals(DomainLifecyclePhase.COMMITTED, f.state().attempt!!.phase)
+            assertTrue(serverFull.containsKey(externalName))
+
+            // 2. Prepare RESET and fail mid-network so it becomes INDETERMINATE on disk.
+            failReset = true
+            val m2 = makeManager()
+            val reviewedBeforeReset = m2.review()
+            assertThrows(IOException::class.java) { m2.prepare(DomainLifecycleKind.RESET, reviewedBeforeReset.digest()) }
+            val resetAttempt = f.state().attempt!!
+            assertEquals(DomainLifecycleKind.RESET, resetAttempt.kind)
+            assertEquals(DomainLifecyclePhase.INDETERMINATE, resetAttempt.phase)
+
+            // 3. Reopen from serialized disk journal: snapshot digest must match stored baseline so retry() succeeds.
+            failReset = false
+            val reopened = makeManager()
+            val reviewedAfterReopen = reopened.review()
+            assertArrayEquals(reviewedBeforeReset.digest(), reviewedAfterReopen.digest())
+            reopened.retry(resetAttempt.id, reviewedAfterReopen.digest())
+            assertEquals(DomainLifecyclePhase.COMMITTED, f.state().attempt!!.phase)
+            assertEquals(0, f.epoch)
+            assertTrue(serverFull.isEmpty())
+        } finally { externalPair.fill(0) }
+    }
+    @Test fun mergeMemberKeyViewPreservesNestedMembershipMetadataUnknownFieldsAndOtherDomains() {
+        val otherDomainName = DomainLifecycleWire.name("hw_protected")
+        val otherMembership = Proto.field(1, otherDomainName) +
+            Proto.field(3, Proto.integer(1, 3) + Proto.field(2, byteArrayOf(9, 8)) + Proto.field(3, byteArrayOf(7, 6)))
+        val nestedKeyMetaA = Proto.field(1, Proto.integer(1, 100))
+        val nestedKeyMetaB = Proto.field(1, Proto.integer(1, 200))
+        val nestedMetaA = Proto.field(1, Proto.integer(1, 1) + Proto.integer(2, 1))
+        val nestedMetaB = Proto.field(1, Proto.integer(1, 1) + Proto.integer(2, 0))
+        val unknownNested = Proto.field(99, byteArrayOf(0x42, 0x43))
+
+        val rawMembershipA = Proto.field(1, domainName) + Proto.field(5, nestedKeyMetaA) + Proto.field(6, nestedMetaA) + unknownNested
+        val rawMembershipB = Proto.field(1, domainName) + Proto.field(5, nestedKeyMetaB) + Proto.field(6, nestedMetaA) + unknownNested
+        val rawMembershipC = Proto.field(1, domainName) + Proto.field(5, nestedKeyMetaA) + Proto.field(6, nestedMetaB) + unknownNested
+
+        val baseMetaMember = Proto.decode(initialMember())
+            .replace(6, Proto.integer(1, 1))
+            .replaceRepeated(3, listOf(rawMembershipA, otherMembership))
+            .encode()
+        val changedKeyMetaMember = Proto.decode(baseMetaMember)
+            .replaceRepeated(3, listOf(rawMembershipB, otherMembership))
+            .encode()
+        val changedMembershipMetaMember = Proto.decode(baseMetaMember)
+            .replaceRepeated(3, listOf(rawMembershipC, otherMembership))
+            .encode()
+
+        val rotProof = Proto.integer(1, 7) + Proto.field(2, byteArrayOf(1, 2, 3, 4))
+        val keyViewMembership = Proto.decode(Proto.decode(initialMember()).bytes(3).single())
+            .replaceRepeated(4, listOf(rotProof))
+            .encode()
+        val keyViewMember = Proto.decode(initialMember())
+            .replaceRepeated(3, listOf(keyViewMembership))
+            .encode()
+
+        val mergedA = DomainLifecycleWire.mergeMemberKeyView(baseMetaMember, keyViewMember, "chromesync")
+        val mergedB = DomainLifecycleWire.mergeMemberKeyView(changedKeyMetaMember, keyViewMember, "chromesync")
+        val mergedC = DomainLifecycleWire.mergeMemberKeyView(changedMembershipMetaMember, keyViewMember, "chromesync")
+
+        val decodedA = Proto.decode(mergedA)
+        assertEquals(2, decodedA.bytes(3).size)
+        assertTrue(decodedA.bytes(3).any { Proto.decode(it).string(1) == otherDomainName && it.contentEquals(otherMembership) })
+        val targetA = Proto.decode(decodedA.bytes(3).single { Proto.decode(it).string(1) == domainName })
+        assertArrayEquals(nestedKeyMetaA, targetA.optional(5))
+        assertArrayEquals(nestedMetaA, targetA.optional(6))
+        assertArrayEquals(byteArrayOf(0x42, 0x43), targetA.optional(99))
+        assertEquals(1, targetA.bytes(4).size)
+        assertTrue(DomainLifecycleWire.memberHas(mergedA, "chromesync", pair, listOf(DomainLifecycleKey(7, old)), Fixture().crypto))
+
+        val domainProto = Proto.field(1, domainName) + Proto.integer(2, 7)
+        val digestA = DomainLifecycleSnapshot(domainProto, listOf(mergedA), listOf(keyViewMember)).digest()
+        val digestB = DomainLifecycleSnapshot(domainProto, listOf(mergedB), listOf(keyViewMember)).digest()
+        val digestC = DomainLifecycleSnapshot(domainProto, listOf(mergedC), listOf(keyViewMember)).digest()
+        assertFalse("currentKeyMetadata (field 5) changes must change digest", digestA.contentEquals(digestB))
+        assertFalse("membership metadata (field 6) changes must change digest", digestA.contentEquals(digestC))
+    }
+    @Test fun enrichMembersFallsBackToDirectGetWhenKeyViewHasOnlyHistoricalEpochOrMissingProof() {
+        val fullMember = initialMember()
+        val metadataOnly = Proto.decode(fullMember)
+            .replaceRepeated(3, listOf(Proto.field(1, domainName)))
+            .encode()
+        // Historical-only key view (epoch 1 when current domain epoch is 7).
+        val historicalOnly = Proto.decode(fullMember)
+            .replaceRepeated(3, listOf(
+                Proto.field(1, domainName) + Proto.field(3,
+                    Proto.integer(1, 1) + Proto.field(2, SecureBox.wrapKey(public, old)) + Proto.field(3, hmac(old, public)))
+            )).encode()
+        // Missing membership_proof (field 3) on current epoch 7.
+        val missingProof = Proto.decode(fullMember)
+            .replaceRepeated(3, listOf(
+                Proto.field(1, domainName) + Proto.field(3,
+                    Proto.integer(1, 7) + Proto.field(2, SecureBox.wrapKey(public, old)))
+            )).encode()
+
+        var directGets = 0
+        val enrichedFromHistorical = DomainLifecycleWire.enrichMembers(
+            all = listOf(metadataOnly),
+            recipients = listOf(historicalOnly),
+            domain = "chromesync",
+            currentEpoch = 7,
+        ) { directGets++; fullMember }
+        assertEquals(1, directGets)
+        assertTrue(DomainLifecycleWire.memberHas(enrichedFromHistorical.single(), "chromesync", pair, listOf(DomainLifecycleKey(7, old)), Fixture().crypto))
+
+        directGets = 0
+        val enrichedFromMissingProof = DomainLifecycleWire.enrichMembers(
+            all = listOf(metadataOnly),
+            recipients = listOf(missingProof),
+            domain = "chromesync",
+            currentEpoch = 7,
+        ) { directGets++; fullMember }
+        assertEquals(1, directGets)
+        assertTrue(DomainLifecycleWire.memberHas(enrichedFromMissingProof.single(), "chromesync", pair, listOf(DomainLifecycleKey(7, old)), Fixture().crypto))
+    }
+    @Test fun contradictoryDirectReadAndDuplicateTargetDomainMembershipsAreRejected() {
+        val fullMember = initialMember()
+        val metadataOnly = Proto.decode(fullMember)
+            .replaceRepeated(3, listOf(Proto.field(1, domainName)))
+            .encode()
+        // Direct Get returning NOT_FOUND (null) for a listed member triggers ConflictException.
+        assertThrows(ConflictException::class.java) {
+            DomainLifecycleWire.enrichMembers(listOf(metadataOnly), emptyList(), "chromesync", 7) { null }
+        }
+        // Direct Get returning member without target domain triggers ConflictException.
+        val otherDomainOnly = Proto.decode(fullMember)
+            .replaceRepeated(3, listOf(Proto.field(1, DomainLifecycleWire.name("hw_protected"))))
+            .encode()
+        assertThrows(ConflictException::class.java) {
+            DomainLifecycleWire.enrichMembers(listOf(metadataOnly), emptyList(), "chromesync", 7) { otherDomainOnly }
+        }
+        // Duplicate target-domain memberships are rejected by validate() and mergeMemberKeyView().
+        val membership = Proto.decode(fullMember).bytes(3).single()
+        val duplicated = Proto.decode(fullMember).replaceRepeated(3, listOf(membership, membership)).encode()
+        val domainProto = Proto.field(1, domainName) + Proto.integer(2, 7)
+        assertThrows(ProtocolException::class.java) {
+            DomainLifecycleWire.validate(DomainLifecycleSnapshot(domainProto, listOf(duplicated), listOf(fullMember)), "chromesync")
+        }
+        assertThrows(ProtocolException::class.java) {
+            DomainLifecycleWire.validate(DomainLifecycleSnapshot(domainProto, listOf(fullMember), listOf(duplicated)), "chromesync")
+        }
+        assertThrows(ProtocolException::class.java) {
+            DomainLifecycleWire.mergeMemberKeyView(metadataOnly, duplicated, "chromesync")
+        }
+    }
     @Test fun listAndGetSecurityDomainMemberRequestsEncodeViewAndForceMasterRead() {
         val listReq = org.microg.gms.auth.folsom.ListSecurityDomainMembersRequest(
             parent = "users/me",
+            includeMemberTypes = listOf(1, 2),
             includeSecurityDomains = listOf(domainName),
             view = 3,
+            pageToken = "page-2",
             requestHeader = org.microg.gms.auth.folsom.RequestHeader(forceMasterRead = true),
             requestId = "req-1",
         )
         val listProto = Proto.decode(listReq.encode())
         assertEquals("users/me", listProto.string(1))
+        assertArrayEquals(byteArrayOf(1, 2), listProto.one(2))
         assertEquals(listOf(domainName), listProto.bytes(3).map { it.toString(Charsets.UTF_8) })
         assertEquals(3L, listProto.integer(4))
+        assertEquals("page-2", listProto.string(6))
         assertEquals(1L, Proto.decode(listProto.one(7)).integer(1))
         assertEquals("req-1", listProto.string(8))
 

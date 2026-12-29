@@ -74,48 +74,34 @@ internal class DomainLifecycleClient(context: Context, private val account: Acco
             if (failure.grpcStatus == GrpcStatus.NOT_FOUND) null else throw failure
         }
     }
-    @Volatile private var pendingTargetNames: Set<String> = emptySet()
     private val remote = object : DomainLifecycleRemote {
         override fun snapshot(domain: String, requestId: String): DomainLifecycleSnapshot {
             if (domain != this@DomainLifecycleClient.domain) throw ProtocolException()
-            val before = this@DomainLifecycleClient.domain(requestId)
-            val all = members(3, requestId, before == null)
-            val recipients = members(2, requestId, before == null) // GMS aubw.M(domain, 4) -> view=2.
-            // ListSecurityDomainMembers(view=3) returns SECURITY_DOMAIN_MEMBER_METADATA; enrich target members
-            // (and any member missing wrapped_key) via view=2 / GetSecurityDomainMember(view=2) so reconcile()
-            // can unwrap wrapped_key + verify member_proof.
-            val enriched = enrichMembersWithKeyView(all, recipients, requestId)
-            val after = this@DomainLifecycleClient.domain(requestId)
-            if ((before == null) != (after == null) || before != null && after != null &&
-                DomainLifecycleWire.epoch(DomainLifecycleSnapshot(before, emptyList(), emptyList()), domain) !=
-                DomainLifecycleWire.epoch(DomainLifecycleSnapshot(after, emptyList(), emptyList()), domain)) throw ConflictException()
-            verify()
-            return DomainLifecycleSnapshot(after, enriched, recipients)
-        }
-        private fun hasWrappedKey(raw: ByteArray): Boolean =
-            Proto.decode(raw).bytes(3).map(Proto::decode)
-                .singleOrNull { it.string(1) == DomainLifecycleWire.name(domain) }
-                ?.bytes(3)?.map(Proto::decode)?.any { it.optional(2) != null } == true
-        private fun enrichMembersWithKeyView(all: List<ByteArray>, recipients: List<ByteArray>, requestId: String): List<ByteArray> {
-            val recipientByName = recipients.associateBy { Proto.decode(it).string(1) }
-            val targets = pendingTargetNames
-            val result = ArrayList<ByteArray>(all.size)
-            for (raw in all) {
-                if (hasWrappedKey(raw)) {
-                    result.add(raw)
-                    continue
-                }
-                val rawProto = Proto.decode(raw)
-                val name = rawProto.string(1)
-                val replacement = recipientByName[name]?.takeIf(::hasWrappedKey)
-                    ?: if (name in targets) memberByName(name, requestId) else null
-                if (replacement != null) {
-                    result.add(DomainLifecycleWire.mergeMemberKeyView(raw, replacement, domain))
-                } else {
-                    result.add(raw)
+            for (attempt in 0 until 2) {
+                try {
+                    val before = this@DomainLifecycleClient.domain(requestId)
+                    val all = members(3, requestId, before == null)
+                    val recipients = members(2, requestId, before == null) // GMS aubw.M(domain, 4) -> view=2.
+                    val beforeEpoch = DomainLifecycleWire.epoch(DomainLifecycleSnapshot(before, emptyList(), emptyList()), domain)
+                    // Enrich view=3 members solely from server state (never transient journal targets) so
+                    // snapshot.digest() stays deterministic across retries and journal transitions.
+                    val enriched = DomainLifecycleWire.enrichMembers(all, recipients, domain, beforeEpoch) { name ->
+                        memberByName(name, requestId)
+                    }
+                    val after = this@DomainLifecycleClient.domain(requestId)
+                    if ((before == null) != (after == null) || before != null && after != null &&
+                        beforeEpoch != DomainLifecycleWire.epoch(DomainLifecycleSnapshot(after, emptyList(), emptyList()), domain)) {
+                        throw ConflictException()
+                    }
+                    val snapshot = DomainLifecycleSnapshot(after, enriched, recipients)
+                    DomainLifecycleWire.validate(snapshot, domain)
+                    verify()
+                    return snapshot
+                } catch (conflict: ConflictException) {
+                    if (attempt == 1) throw conflict
                 }
             }
-            return result
+            throw ConflictException()
         }
         override fun invoke(kind: DomainLifecycleKind, request: ByteArray): ByteArray {
             verify()
@@ -194,51 +180,25 @@ internal class DomainLifecycleClient(context: Context, private val account: Acco
         verify()
         externalPublic?.let { SecureBox.deserializePublicKey(it) }
         return local.withDomainLifecycle(account.name, accountId, domain) { session ->
-            val targets = LinkedHashSet<String>()
-            externalPublic?.let { targets.add(EnrollmentWire.memberName(it)) }
-            fun refreshTargets() {
-                val state = session.load()
-                try {
-                    state.pair?.let { targets.add(EnrollmentWire.memberName(EnrollmentWire.publicKey(it))) }
-                    session.existingPair()?.let { pair ->
-                        try { targets.add(EnrollmentWire.memberName(EnrollmentWire.publicKey(pair))) }
-                        finally { pair.fill(0) }
-                    }
-                    state.attempt?.takeIf { it.kind == DomainLifecycleKind.ADD_MEMBER }?.let { attempt ->
-                        runCatching {
-                            val ext = Proto.decode(Proto.decode(attempt.request).one(2)).one(2)
-                            targets.add(EnrollmentWire.memberName(ext))
-                        }
-                    }
-                    pendingTargetNames = targets.toSet()
-                } finally {
-                    state.destroy()
-                }
+            val manager = DomainLifecycleManager(accountId, domain, crypto, remote,
+                { verify(); session.load() }, { state -> verify(); session.save(state); verify() }, ::keys, ::verify, session::existingPair)
+            when {
+                retry != null -> manager.retry(retry, digest ?: throw ProtocolException())
+                close != null -> manager.close(close)
+                action != null -> manager.prepare(action, digest ?: throw ProtocolException(), externalPublic, joinOptions)
+                else -> manager.reconcile()
             }
-            refreshTargets()
-            try {
-                val manager = DomainLifecycleManager(accountId, domain, crypto, remote,
-                    { verify(); session.load() }, { state -> verify(); session.save(state); refreshTargets(); verify() }, ::keys, ::verify, session::existingPair)
-                when {
-                    retry != null -> manager.retry(retry, digest ?: throw ProtocolException())
-                    close != null -> manager.close(close)
-                    action != null -> manager.prepare(action, digest ?: throw ProtocolException(), externalPublic, joinOptions)
-                    else -> manager.reconcile()
-                }
-                var state = session.load()
-                val operation = state.attempt
-                if (operation?.kind == DomainLifecycleKind.RESET && operation.phase == DomainLifecyclePhase.COMMITTED && !operation.authorityCleared) {
-                    if (domain == "chromesync") repository.clearTrustedVaultRecovery(expectedParent, accountId, ::verify)
-                    verify(); manager.acknowledgeResetAuthorityCleared(operation.id); state = session.load()
-                }
-                val snapshot = manager.review()
-                verify()
-                val memberNames = snapshot.members.mapTo(LinkedHashSet()) { Proto.decode(it).string(1) }
-                DomainLifecycleOwnerStatus(domain, DomainLifecycleWire.epoch(snapshot, domain), snapshot.members.size, snapshot.digest(),
-                    state.attempt?.id, state.attempt?.kind, state.attempt?.phase, state.attempt?.authorityCleared == true, memberNames)
-            } finally {
-                pendingTargetNames = emptySet()
+            var state = session.load()
+            val operation = state.attempt
+            if (operation?.kind == DomainLifecycleKind.RESET && operation.phase == DomainLifecyclePhase.COMMITTED && !operation.authorityCleared) {
+                if (domain == "chromesync") repository.clearTrustedVaultRecovery(expectedParent, accountId, ::verify)
+                verify(); manager.acknowledgeResetAuthorityCleared(operation.id); state = session.load()
             }
+            val snapshot = manager.review()
+            verify()
+            val memberNames = snapshot.members.mapTo(LinkedHashSet()) { Proto.decode(it).string(1) }
+            DomainLifecycleOwnerStatus(domain, DomainLifecycleWire.epoch(snapshot, domain), snapshot.members.size, snapshot.digest(),
+                state.attempt?.id, state.attempt?.kind, state.attempt?.phase, state.attempt?.authorityCleared == true, memberNames)
         }
     }
 }
