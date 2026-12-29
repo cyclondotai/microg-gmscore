@@ -257,7 +257,12 @@ class BackgroundEnrollmentService : Service(), EnrollmentChallengeHost {
         Log.i(TAG, "Background enrollment ended: ${if (completed) "accepted" else reason}${if (!completed && !online()) " (offline)" else ""}")
         job?.cancel(); puzzle.reset()
         if (EnrollmentChallengeProvider.current.get() === this) EnrollmentChallengeProvider.current = WeakReference(null)
+        val hadBrowser = browser != null
         browser?.let { it.stopLoading(); it.destroy() }; browser = null
+        if (hadBrowser && !shouldNotifyHelp(this, accountName)) {
+            // Avoid leaving Cyclon's hidden device account web session in :ui's shared CookieManager.
+            runCatching { CookieManager.getInstance().apply { removeAllCookies(null); flush() } }
+        }
         runCatching { presentation?.dismiss() }; presentation = null
         display?.release(); display = null
         reader?.close(); reader = null
@@ -268,10 +273,15 @@ class BackgroundEnrollmentService : Service(), EnrollmentChallengeHost {
         reportToCore(outcome)
         // Core stops after its final attempt, whatever the outcome; only a phone that is offline right now waits instead.
         // Never surface a customer-facing help notification for Cyclon's hidden device account.
-        if (!completed && !offline && (finalAttempt || reason in PERMANENT) && shouldNotifyHelp(this, accountName)) {
+        val notificationManager = getSystemService(NotificationManager::class.java)
+        val notifyHelp = shouldNotifyHelp(this, accountName)
+        if (completed || !notifyHelp) {
+            runCatching { notificationManager?.cancel(NOTIFICATION_HELP) }
+        }
+        if (!completed && !offline && (finalAttempt || reason in PERMANENT) && notifyHelp) {
             val open = PendingIntent.getActivity(this, 0, Intent(this, EnrollmentActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-            getSystemService(NotificationManager::class.java)
+            notificationManager
                 .notify(NOTIFICATION_HELP, notification(getString(R.string.cyclon_enrollment_background_help), open, ongoing = false))
         }
         stopForeground(STOP_FOREGROUND_REMOVE)

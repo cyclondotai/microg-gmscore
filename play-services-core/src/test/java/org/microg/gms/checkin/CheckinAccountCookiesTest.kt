@@ -67,7 +67,7 @@ class CheckinAccountCookiesTest {
 
     @Test
     fun transientHttpErrorOnDeviceAccountIsStillSkipped() {
-        for (status in listOf(408, 429, 503)) {
+        for (status in listOf(302, 408, 429, 503)) {
             val collected = CheckinManager.collectCheckinAccounts(
                 context,
                 arrayOf(device, owner),
@@ -83,7 +83,7 @@ class CheckinAccountCookiesTest {
 
     @Test
     fun transientHttpErrorOnVisibleOwnerAccountStillPropagates() {
-        for (status in listOf(408, 429, 503)) {
+        for (status in listOf(302, 408, 429, 503)) {
             try {
                 CheckinManager.collectCheckinAccounts(
                     context,

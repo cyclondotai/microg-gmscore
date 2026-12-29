@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.util.Log
+import androidx.core.app.NotificationManagerCompat
 import org.microg.gms.accountaction.cancelAccountNotificationChannel
 import java.util.concurrent.Executors
 
@@ -106,8 +107,10 @@ object DeviceAccount {
                 }
                 if (syncsOff > 0) Log.i(TAG, "Turned off $syncsOff syncs for Cyclon's device account")
             }.onFailure { Log.w(TAG, "Could not hide Cyclon's device account", it) }
-            runCatching { context.cancelAccountNotificationChannel(account) }
-                .onFailure { Log.w(TAG, "Could not cancel Cyclon device account notification", it) }
+            runCatching {
+                context.cancelAccountNotificationChannel(account)
+                NotificationManagerCompat.from(context).cancel(BackgroundEnrollmentService.NOTIFICATION_HELP)
+            }.onFailure { Log.w(TAG, "Could not cancel Cyclon device account notification", it) }
         }
     }
 }

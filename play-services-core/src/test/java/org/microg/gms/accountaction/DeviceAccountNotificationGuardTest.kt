@@ -192,11 +192,13 @@ class DeviceAccountNotificationGuardTest {
             .setContentTitle("Account action required")
             .build()
         notifications.notify(device.hashCode(), stale)
+        notifications.notify(BackgroundEnrollmentService.NOTIFICATION_HELP, stale)
         notifications.notify(owner.hashCode(), stale)
 
         DeviceAccount.hideFromApps(app)
 
         assertNull("stale device account notification must be cancelled", shadowOf(notifications).getNotification(device.hashCode()))
+        assertNull("stale enrollment help notification must be cancelled", shadowOf(notifications).getNotification(BackgroundEnrollmentService.NOTIFICATION_HELP))
         assertNotNull("owner notification must remain", shadowOf(notifications).getNotification(owner.hashCode()))
         assertFalse(DeviceAccount.mayShow(app, device))
     }
@@ -217,9 +219,18 @@ class DeviceAccountNotificationGuardTest {
             BackgroundEnrollmentService.shouldNotifyHelp(app, ""))
         assertTrue(BackgroundEnrollmentService.shouldNotifyHelp(app, owner.name))
 
-        // EnrollmentActivity keeps sole factory device account, but never exposes it in a multi-account chooser.
-        assertEquals(listOf(device), EnrollmentActivity.selectAccountsForUi(app, listOf(device)))
-        assertEquals(listOf(owner), EnrollmentActivity.selectAccountsForUi(app, listOf(device, owner)))
-        assertEquals(listOf(owner, owner2), EnrollmentActivity.selectAccountsForUi(app, listOf(device, owner, owner2)))
+        // Owner Settings entry (allowHiddenDevice = false) never exposes or uses even a sole hidden device account.
+        assertEquals(emptyList<Account>(), EnrollmentActivity.selectAccountsForUi(app, listOf(device), allowHiddenDevice = false))
+        assertEquals(listOf(owner), EnrollmentActivity.selectAccountsForUi(app, listOf(device, owner), allowHiddenDevice = false))
+        assertFalse(EnrollmentActivity.mayUseAccount(app, device, allowHiddenDevice = false))
+        assertFalse(EnrollmentActivity.mayUseAccount(app, markedDevice, allowHiddenDevice = false))
+        assertTrue(EnrollmentActivity.mayUseAccount(app, owner, allowHiddenDevice = false))
+
+        // Core's first-run setup (allowHiddenDevice = true) keeps a sole factory device account,
+        // but still never exposes it in a multi-account chooser.
+        assertEquals(listOf(device), EnrollmentActivity.selectAccountsForUi(app, listOf(device), allowHiddenDevice = true))
+        assertTrue(EnrollmentActivity.mayUseAccount(app, device, allowHiddenDevice = true))
+        assertEquals(listOf(owner), EnrollmentActivity.selectAccountsForUi(app, listOf(device, owner), allowHiddenDevice = true))
+        assertEquals(listOf(owner, owner2), EnrollmentActivity.selectAccountsForUi(app, listOf(device, owner, owner2), allowHiddenDevice = true))
     }
 }
