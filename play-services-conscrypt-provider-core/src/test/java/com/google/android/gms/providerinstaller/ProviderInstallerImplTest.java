@@ -101,6 +101,28 @@ public class ProviderInstallerImplTest {
         assertEquals(countBefore, Security.getProviders().length);
     }
 
+    @Test
+    public void preservesServiceAttributesAndAliasesInSinglePass() {
+        Provider backing = new Provider("BackingTestTLS", 1.0, "Synthetic backing provider") {
+            {
+                java.util.List<String> aliases = java.util.Collections.singletonList("TLS-TestAlias");
+                java.util.Map<String, String> attrs = java.util.Collections.singletonMap("KeySize", "2048");
+                putService(new Service(this, "SSLContext", "TLSv1.3", "com.example.FakeSsl", aliases, attrs));
+            }
+        };
+
+        Provider wrapped = new ProviderInstallerImpl.PlatformDelegatingProvider(PROVIDER_NAME, backing);
+
+        Provider.Service canonical = wrapped.getService("SSLContext", "TLSv1.3");
+        assertNotNull(canonical);
+        assertSame(wrapped, canonical.getProvider());
+        assertEquals("2048", canonical.getAttribute("KeySize"));
+
+        assertEquals("TLSv1.3", wrapped.getProperty("Alg.Alias.SSLContext.TLS-TestAlias"));
+        Provider.Service viaAlias = wrapped.getService("SSLContext", "TLS-TestAlias");
+        assertSame(canonical, viaAlias);
+    }
+
     private static int indexOf(String name) {
         Provider[] providers = Security.getProviders();
         for (int i = 0; i < providers.length; i++) {

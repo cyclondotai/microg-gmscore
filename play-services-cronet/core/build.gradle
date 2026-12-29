@@ -90,6 +90,16 @@ abstract class PrepareCronetImplJarTask extends DefaultTask {
         List<String> apiTopLevel = publicApiTopLevel.get()
         int retargetedInitRef = 0
         int retargetedCloseSource = 0
+        int retargetedProxyCalls = 0
+
+        def proxyReflectMethods = [
+                'org/chromium/net/ProxyOptions#getProxyList#()Ljava/util/List;'                      : '(Lorg/chromium/net/ProxyOptions;)Ljava/util/List;',
+                'org/chromium/net/Proxy#getScheme#()I'                                               : '(Lorg/chromium/net/Proxy;)I',
+                'org/chromium/net/Proxy#getHost#()Ljava/lang/String;'                                : '(Lorg/chromium/net/Proxy;)Ljava/lang/String;',
+                'org/chromium/net/Proxy#getPort#()I'                                                 : '(Lorg/chromium/net/Proxy;)I',
+                'org/chromium/net/Proxy#getExecutor#()Ljava/util/concurrent/Executor;'               : '(Lorg/chromium/net/Proxy;)Ljava/util/concurrent/Executor;',
+                'org/chromium/net/Proxy#getCallback#()Lorg/chromium/net/Proxy$HttpConnectCallback;'  : '(Lorg/chromium/net/Proxy;)Lorg/chromium/net/Proxy$HttpConnectCallback;',
+        ]
 
         new ZipFile(aarFile).withCloseable { aarZip ->
             ZipEntry classesEntry = aarZip.getEntry('classes.jar')
@@ -109,15 +119,20 @@ abstract class PrepareCronetImplJarTask extends DefaultTask {
                         if (isPublicApiClass(name, apiTopLevel)) return
 
                         byte[] bytes = inJar.getInputStream(entry).bytes
-                        // Upstream R8 merges cronet-api + cronet-impl in org.chromium.net:cronet:500.1.0
-                        // and resolves two impl-defined methods onto newer API superclasses that older
-                        // caller APKs (e.g. eBay) do not declare. Retarget them to the impl classes that
-                        // define those methods (receiver is already `this` / checkcast to the impl class).
-                        if (name == 'org/chromium/net/impl/CronetEngineBuilderImpl.class'
-                                || name == 'org/chromium/net/impl/CronetUrlRequest.class'
-                                || name == 'org/chromium/net/impl/CronetBidirectionalStream.class') {
+                        // Visit every kept class so ABI and cross-classloader rewrites cover the
+                        // entire module and fail fast if upstream moves or adds call sites:
+                        // 1. Upstream R8 merges cronet-api + cronet-impl in org.chromium.net:cronet:500.1.0
+                        //    and lifts two impl-defined methods onto newer API superclasses that older
+                        //    caller APKs (e.g. eBay) do not declare. Retarget them to the impl classes
+                        //    that define those methods.
+                        // 2. VersionSafeProxyOptions and AndroidProxyOptions invoke package-private
+                        //    getters on ProxyOptions/Proxy (loaded from the caller app's ClassLoader).
+                        //    Route them through ProxyOptionsReflect so split ClassLoaders do not throw
+                        //    IllegalAccessError.
+                        if (name.endsWith('.class')) {
                             ClassReader cr = new ClassReader(bytes)
-                            ClassWriter cw = new ClassWriter(cr, 0)
+                            ClassWriter cw = new ClassWriter(0)
+                            boolean modified = false
                             ClassVisitor cv = new ClassVisitor(Opcodes.ASM9, cw) {
                                 @Override
                                 MethodVisitor visitMethod(int access, String mName, String desc, String sig, String[] ex) {
@@ -128,13 +143,22 @@ abstract class PrepareCronetImplJarTask extends DefaultTask {
                                             if (owner == 'org/chromium/net/ICronetEngineBuilder'
                                                     && mn == 'getLogCronetInitializationRef' && md == '()J') {
                                                 retargetedInitRef++
+                                                modified = true
                                                 super.visitMethodInsn(opcode, 'org/chromium/net/impl/CronetEngineBuilderImpl', mn, md, false)
                                                 return
                                             }
                                             if (owner == 'org/chromium/net/QuicException'
                                                     && mn == 'getConnectionCloseSource' && md == '()I') {
                                                 retargetedCloseSource++
+                                                modified = true
                                                 super.visitMethodInsn(opcode, 'org/chromium/net/impl/zzem', mn, md, false)
+                                                return
+                                            }
+                                            String proxyDesc = proxyReflectMethods["${owner}#${mn}#${md}"]
+                                            if (proxyDesc != null) {
+                                                retargetedProxyCalls++
+                                                modified = true
+                                                super.visitMethodInsn(Opcodes.INVOKESTATIC, 'org/chromium/net/impl/ProxyOptionsReflect', mn, proxyDesc, false)
                                                 return
                                             }
                                             super.visitMethodInsn(opcode, owner, mn, md, itf)
@@ -143,7 +167,9 @@ abstract class PrepareCronetImplJarTask extends DefaultTask {
                                 }
                             }
                             cr.accept(cv, 0)
-                            bytes = cw.toByteArray()
+                            if (modified) {
+                                bytes = cw.toByteArray()
+                            }
                         }
 
                         ZipEntry outEntry = new ZipEntry(name)
@@ -156,9 +182,9 @@ abstract class PrepareCronetImplJarTask extends DefaultTask {
             }
         }
 
-        if (retargetedInitRef < 1 || retargetedCloseSource < 1) {
+        if (retargetedInitRef != 2 || retargetedCloseSource != 2 || retargetedProxyCalls != 14) {
             throw new GradleException(
-                    "Expected Cronet ABI retargets did not match (initRef=${retargetedInitRef}, closeSource=${retargetedCloseSource}); review upstream cronet bytecode.")
+                    "Unexpected Cronet ABI retarget counts (initRef=${retargetedInitRef}, closeSource=${retargetedCloseSource}, proxyCalls=${retargetedProxyCalls}; expected 2, 2, 14); review upstream cronet bytecode.")
         }
     }
 }
@@ -167,6 +193,36 @@ def stripCronetApiClasses = tasks.register('stripCronetApiClasses', PrepareCrone
     upstreamAars.from(configurations.cronetUpstream)
     publicApiTopLevel.set(cronetPublicApiTopLevel)
     outputJar.set(layout.buildDirectory.file("generated/cronet-impl/cronet-impl-stripped-${cronetVersion}.jar"))
+}
+
+abstract class CronetTestArgsProvider implements CommandLineArgumentProvider {
+    @InputFile
+    @PathSensitive(PathSensitivity.NONE)
+    abstract RegularFileProperty getStrippedJar()
+
+    @InputFiles
+    @PathSensitive(PathSensitivity.NONE)
+    abstract ConfigurableFileCollection getUpstreamAars()
+
+    @Input
+    abstract ListProperty<String> getPublicApiTopLevel()
+
+    @Override
+    Iterable<String> asArguments() {
+        return [
+                "-Dcronet.stripped.jar=${strippedJar.get().asFile.absolutePath}",
+                "-Dcronet.upstream.aar=${upstreamAars.singleFile.absolutePath}",
+                "-Dcronet.public.api.top.level=${publicApiTopLevel.get().join(',')}",
+        ]
+    }
+}
+
+tasks.withType(Test).configureEach {
+    def argsProvider = objects.newInstance(CronetTestArgsProvider)
+    argsProvider.strippedJar.set(stripCronetApiClasses.flatMap { it.outputJar })
+    argsProvider.upstreamAars.from(configurations.cronetUpstream)
+    argsProvider.publicApiTopLevel.set(cronetPublicApiTopLevel)
+    jvmArgumentProviders.add(argsProvider)
 }
 
 dependencies {

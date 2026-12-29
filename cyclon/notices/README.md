@@ -64,8 +64,7 @@ legacy notices. Preserve producer notices when updating these inputs.
 AAR: the build of `play-services-cast-mirroring` compiles it from the Open Screen
 and BoringSSL commits in `src/main/cpp/openscreen.pin`. Change the URLs in
 `openscreen.txt` and `openscreen-boringssl.txt` together with them, and check their
-LICENSE files again. BoringSSL is Apache-2.0 there, unlike the older BoringSSL in
-Conscrypt and Cronet that also has the OpenSSL and SSLeay licenses.
+LICENSE files again. BoringSSL is Apache-2.0 there as well as in the Cronet 155 notice bundle.
 
 ## Bundled artwork and fonts
 

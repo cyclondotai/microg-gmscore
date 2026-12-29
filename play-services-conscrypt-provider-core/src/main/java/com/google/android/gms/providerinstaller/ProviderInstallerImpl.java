@@ -19,10 +19,12 @@ import java.lang.reflect.Method;
 import java.security.NoSuchAlgorithmException;
 import java.security.Provider;
 import java.security.Security;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 import javax.net.ssl.SSLContext;
@@ -141,13 +143,22 @@ public class ProviderInstallerImpl {
     }
 
     static final class PlatformDelegatingProvider extends Provider {
+        private static final String ALIAS_PREFIX = "Alg.Alias.";
+
         private final Provider delegate;
         private final Map<Service, Service> wrappedServices = new IdentityHashMap<>();
+        private final Map<String, Map<String, String>> attributesByService;
+        private final Map<String, List<String>> aliasesByService;
 
         PlatformDelegatingProvider(String name, Provider delegate) {
             super(name, delegate.getVersion(),
                     "Platform-delegating security provider backed by " + delegate.getName());
             this.delegate = delegate;
+            Map<String, Map<String, String>> attrs = new HashMap<>();
+            Map<String, List<String>> aliases = new HashMap<>();
+            indexServiceMetadata(delegate, attrs, aliases);
+            this.attributesByService = attrs;
+            this.aliasesByService = aliases;
             for (Service service : delegate.getServices()) {
                 putService(wrap(service));
             }
@@ -162,36 +173,72 @@ public class ProviderInstallerImpl {
         private Service wrap(Service target) {
             Service wrapped = wrappedServices.get(target);
             if (wrapped == null) {
-                wrapped = new DelegatingService(this, target, extractAttributes(delegate, target));
+                String serviceKey = serviceKey(target.getType(), target.getAlgorithm());
+                wrapped = new DelegatingService(
+                        this,
+                        target,
+                        aliasesByService.get(serviceKey),
+                        attributesByService.get(serviceKey));
                 wrappedServices.put(target, wrapped);
             }
             return wrapped;
         }
 
-        private static Map<String, String> extractAttributes(Provider delegate, Service target) {
-            String prefix = target.getType() + "." + target.getAlgorithm() + " ";
-            Map<String, String> attributes = null;
+        private static String serviceKey(String type, String algorithm) {
+            return (type + "." + algorithm).toLowerCase(Locale.US);
+        }
+
+        private static void indexServiceMetadata(
+                Provider delegate,
+                Map<String, Map<String, String>> attributesByService,
+                Map<String, List<String>> aliasesByService) {
             for (String key : delegate.stringPropertyNames()) {
-                if (key.startsWith(prefix)) {
-                    String name = key.substring(prefix.length());
-                    String value = target.getAttribute(name);
-                    if (value != null) {
-                        if (attributes == null) {
-                            attributes = new HashMap<>();
+                if (key.startsWith(ALIAS_PREFIX)) {
+                    String rest = key.substring(ALIAS_PREFIX.length());
+                    int dot = rest.indexOf('.');
+                    if (dot > 0 && dot < rest.length() - 1) {
+                        String type = rest.substring(0, dot);
+                        String alias = rest.substring(dot + 1);
+                        String algorithm = delegate.getProperty(key);
+                        if (algorithm != null && !algorithm.isEmpty()) {
+                            String serviceKey = serviceKey(type, algorithm);
+                            List<String> list = aliasesByService.get(serviceKey);
+                            if (list == null) {
+                                list = new ArrayList<>();
+                                aliasesByService.put(serviceKey, list);
+                            }
+                            list.add(alias);
                         }
-                        attributes.put(name, value);
+                    }
+                    continue;
+                }
+                int space = key.indexOf(' ');
+                if (space > 0 && space < key.length() - 1) {
+                    String serviceKey = key.substring(0, space).toLowerCase(Locale.US);
+                    String attrName = key.substring(space + 1);
+                    String attrValue = delegate.getProperty(key);
+                    if (attrValue != null) {
+                        Map<String, String> attrs = attributesByService.get(serviceKey);
+                        if (attrs == null) {
+                            attrs = new HashMap<>();
+                            attributesByService.put(serviceKey, attrs);
+                        }
+                        attrs.put(attrName, attrValue);
                     }
                 }
             }
-            return attributes;
         }
     }
 
     private static final class DelegatingService extends Provider.Service {
         private final Provider.Service target;
 
-        DelegatingService(Provider provider, Provider.Service target, Map<String, String> attributes) {
-            super(provider, target.getType(), target.getAlgorithm(), target.getClassName(), null, attributes);
+        DelegatingService(
+                Provider provider,
+                Provider.Service target,
+                List<String> aliases,
+                Map<String, String> attributes) {
+            super(provider, target.getType(), target.getAlgorithm(), target.getClassName(), aliases, attributes);
             this.target = target;
         }
 
