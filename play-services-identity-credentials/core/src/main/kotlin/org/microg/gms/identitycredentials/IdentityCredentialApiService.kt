@@ -8,6 +8,7 @@ package org.microg.gms.identitycredentials
 import android.Manifest
 import android.app.ActivityManager
 import android.app.AppOpsManager
+import android.app.KeyguardManager
 import android.app.PendingIntent
 import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
@@ -281,6 +282,10 @@ fun isCallingAppInForeground(context: Context, callingPackage: String): Boolean 
     if (powerManager != null && !powerManager.isInteractive) {
         return false
     }
+    val keyguardManager = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+    if (keyguardManager != null && keyguardManager.isKeyguardLocked) {
+        return false
+    }
 
     if (context.checkSelfPermission("android.permission.REAL_GET_TASKS") == PackageManager.PERMISSION_GRANTED) {
         val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
@@ -313,8 +318,11 @@ fun isCallingAppInForeground(context: Context, callingPackage: String): Boolean 
         }
     }
 
-    // Shipping microG builds without REAL_GET_TASKS or GET_USAGE_STATS cannot query other UIDs' tasks or processes.
-    // Fail open only after checking screen interactivity and any visible process state so foreground callers are not broken.
+    // Intentional divergence from GMS czzw.x: shipping microG privapp-permissions-cyclon-gmscore.xml does not
+    // allowlist REAL_GET_TASKS or PACKAGE_USAGE_STATS (declaring privileged permissions without an OS allowlist
+    // update fails boot under enforced privapp permissions), so Android hides other UIDs' tasks/processes.
+    // After enforcing screen interactivity, unlocked keyguard, and any visible task/usage/process state,
+    // fail open so Chrome conditional passkey creation remains functional on shipping builds.
     return true
 }
 

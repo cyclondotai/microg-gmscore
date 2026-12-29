@@ -43,7 +43,9 @@ class GooglePasswordTransport(
     private val token: () -> String,
     private val endpoint: HttpUrl,
     client: OkHttpClient = OkHttpClient(),
-    private val rejectedToken: ((String) -> Unit)? = null
+    private val rejectedToken: ((String) -> Unit)? = null,
+    private val beforeAttempt: (() -> Unit)? = null,
+    private val remainingMillis: (() -> Long?)? = null,
 ) : PasswordTransport {
     private val client = client.newBuilder().followRedirects(false).followSslRedirects(false)
         .retryOnConnectionFailure(false).connectTimeout(15, TimeUnit.SECONDS)
@@ -54,6 +56,18 @@ class GooglePasswordTransport(
         require(endpoint.scheme == "https" && endpoint.host in PasswordMethod.values().map { it.host }.toSet() && endpoint.port == 443)
     }
 
+    private fun checkBeforeSend(): Long? {
+        try {
+            beforeAttempt?.invoke()
+        } catch (cancelled: java.util.concurrent.CancellationException) {
+            throw if (cancelled is PreLaunchCancelledException) cancelled
+            else PreLaunchCancelledException(cancelled.message ?: "Operation cancelled before launch")
+        }
+        val remaining = remainingMillis?.invoke() ?: return null
+        if (remaining <= 0L) throw PreLaunchCancelledException("Deadline exceeded before launch")
+        return remaining
+    }
+
     override fun invoke(method: PasswordMethod, request: ByteArray): ByteArray {
         if (request.size > Proto.MAX_BYTES) throw ProtocolException()
         // A method cannot redirect the account token to a different service or origin.
@@ -61,8 +75,10 @@ class GooglePasswordTransport(
         val framed = ByteBuffer.allocate(5 + request.size).put(0).putInt(request.size).put(request).array()
         val url = endpoint.newBuilder().encodedPath("/${method.service}/${method.rpc}").build()
         repeat(2) { attempt ->
+            checkBeforeSend()
             val authorization = token()
-            try { return execute(method, url, framed, authorization) }
+            val perCallTimeoutMs = checkBeforeSend()
+            try { return execute(method, url, framed, authorization, perCallTimeoutMs) }
             catch (failure: PasswordRpcException) {
                 // A definite authentication refusal proves that the request had no effect.
                 // Transport failures and uncertain commit results are never replayed here.
@@ -74,12 +90,23 @@ class GooglePasswordTransport(
         throw AssertionError("Unreachable authentication retry")
     }
 
-    private fun execute(method: PasswordMethod, url: HttpUrl, framed: ByteArray, authorization: String): ByteArray {
+    private fun execute(
+        method: PasswordMethod,
+        url: HttpUrl,
+        framed: ByteArray,
+        authorization: String,
+        perCallTimeoutMs: Long? = null,
+    ): ByteArray {
         val call = Request.Builder().url(url).header("Authorization", "Bearer " + authorization)
             .header("TE", "trailers").header("grpc-accept-encoding", "gzip")
             .post(framed.toRequestBody("application/grpc".toMediaType())).build()
+        val activeClient = if (perCallTimeoutMs != null && perCallTimeoutMs < 10_000L) {
+            client.newBuilder().callTimeout(perCallTimeoutMs, TimeUnit.MILLISECONDS).build()
+        } else {
+            client
+        }
         try {
-            client.newCall(call).execute().use { response ->
+            activeClient.newCall(call).execute().use { response ->
                 if (response.code == 401) throw PasswordRpcException(16, false)
                 if (response.code == 403) throw PasswordRpcException(7, false)
                 if (response.code != 200) throw PasswordRpcException(14, method.mutates)

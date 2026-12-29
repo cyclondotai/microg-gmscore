@@ -5,6 +5,7 @@ package org.microg.gms.identitycredentials
 import android.Manifest
 import android.app.ActivityManager
 import android.app.Application
+import android.app.KeyguardManager
 import android.app.PendingIntent
 import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
@@ -195,6 +196,14 @@ class ConditionalCreateCredentialParityTest {
         assertEquals(CommonStatusCodes.API_NOT_CONNECTED, screenOff.status.statusCode)
         assertNull(screenOff.handle)
         shadowOf(pm).setIsInteractive(true)
+
+        // 1b. Locked keyguard blocks conditional create.
+        val km = app.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        shadowOf(km).setKeyguardLocked(true)
+        val keyguardLocked = invokeCreate(createService(providerLookup = { validProvider() }), buildConditionalRequest())
+        assertEquals(CommonStatusCodes.API_NOT_CONNECTED, keyguardLocked.status.statusCode)
+        assertNull(keyguardLocked.handle)
+        shadowOf(km).setKeyguardLocked(false)
 
         // 2. When ActivityManager exposes caller process as background, block with API_NOT_CONNECTED.
         val am = app.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager

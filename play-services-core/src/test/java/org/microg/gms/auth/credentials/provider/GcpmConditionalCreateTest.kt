@@ -55,6 +55,7 @@ import org.microg.gms.identitycredentials.CredentialProviderDiscovery
 import org.microg.gms.identitycredentials.CredentialProviderInfo
 import org.microg.gms.identitycredentials.IdentityCredentialApiServiceImpl
 import org.microg.gms.passwords.AccountCreationHistory
+import org.microg.gms.passwords.ExcludedCredentialExistsException
 import org.microg.gms.passwords.PasskeySecret
 import org.microg.gms.passwords.PasswordData
 import org.microg.gms.passwords.Proto
@@ -92,7 +93,8 @@ class GcpmConditionalCreateTest {
     fun setUp() {
         app = RuntimeEnvironment.getApplication()
         installSignedPackage("com.android.chrome")
-        app.getSharedPreferences(AccountCreationHistory.PREFS_NAME, Context.MODE_PRIVATE).edit().clear().commit()
+        AccountCreationHistory.clearAllForTest(app)
+        AccountCreationHistory.clearCacheForTest()
     }
 
     @Test
@@ -280,6 +282,18 @@ class GcpmConditionalCreateTest {
                 expectedType = ConditionalCreateOperation.TYPE_CREATE_DOM_INVALID_STATE,
                 expectedMessage = "[50157] One of the excluded credentials exists on the local device.",
             ),
+            Case(
+                label = "excluded credential race during authoritative create check (50157)",
+                request = buildRequest(validConditionalJson()),
+                backend = FakeConditionalCreateBackend(
+                    caller = defaultCaller,
+                    lookupResult = ConditionalAccountLookup.Found(validCand),
+                    excludedExists = false,
+                    onCreateSyncedPasskey = { _, _, _, _, _, _, _ -> throw ExcludedCredentialExistsException() },
+                ),
+                expectedType = ConditionalCreateOperation.TYPE_CREATE_DOM_INVALID_STATE,
+                expectedMessage = "[50157] One of the excluded credentials exists on the local device.",
+            ),
         )
 
         for (case in cases) {
@@ -292,49 +306,68 @@ class GcpmConditionalCreateTest {
     }
 
     @Test
-    fun multiAccountRankingPrefersCreationHistoryOverRecencyMatchingGms() {
+    fun multiAccountRankingPrefersCreationHistoryPreservesInputOrderOnTiesAndSurvivesCrossProcessReopen() {
+        val accountZ = Account("z-first-input@example.com", "com.google")
         val accountA = Account("a-newer-fill@example.com", "com.google")
         val accountB = Account("b-preferred-creation@example.com", "com.google")
 
+        val candZ = ConditionalPasswordCandidate(accountZ, "gaia-z", true, recentPasswordTimestampMillis = 800_000L)
         val candA = ConditionalPasswordCandidate(accountA, "gaia-a", true, recentPasswordTimestampMillis = 999_000L)
         val candB = ConditionalPasswordCandidate(accountB, "gaia-b", true, recentPasswordTimestampMillis = 900_000L)
 
-        // Account B has older fill (still within 5-minute cutoff) but newer creation history -> B wins!
+        // 1. Equal creation timestamps (all 0L): preserves input order matching GMS apzv.java:110-123
+        // (neither newer password fill nor alphabetical order overrides input order).
+        val tied = ConditionalCreateOperation.selectPreferredCandidate(listOf(candZ, candA, candB)) { acc ->
+            AccountCreationHistory.getTimestamp(app, acc.name)
+        }
+        assertEquals(accountZ, tied?.account)
+
+        // 2. Account B has older fill (still within 5-minute cutoff) but newer creation history -> B wins!
         AccountCreationHistory.recordCreation(app, accountA.name, 100_000L)
         AccountCreationHistory.recordCreation(app, accountB.name, 500_000L)
-        val selected = ConditionalCreateOperation.selectPreferredCandidate(listOf(candA, candB)) { acc ->
+        // Reopen DB from scratch (simulating default process reading write committed by :ui process).
+        AccountCreationHistory.clearCacheForTest()
+        val selected = ConditionalCreateOperation.selectPreferredCandidate(listOf(candZ, candA, candB)) { acc ->
             AccountCreationHistory.getTimestamp(app, acc.name)
         }
         assertEquals(accountB, selected?.account)
 
-        // After Account A records a newer passkey creation, Account A now wins.
+        // 3. After Account A records a newer passkey creation, reopened DB ranks Account A first.
         AccountCreationHistory.recordCreation(app, accountA.name, 600_000L)
-        val afterUpdate = ConditionalCreateOperation.selectPreferredCandidate(listOf(candA, candB)) { acc ->
+        AccountCreationHistory.clearCacheForTest()
+        val afterUpdate = ConditionalCreateOperation.selectPreferredCandidate(listOf(candZ, candA, candB)) { acc ->
             AccountCreationHistory.getTimestamp(app, acc.name)
         }
         assertEquals(accountA, afterUpdate?.account)
     }
 
     @Test
-    fun strictFiveMinuteBoundaryAcceptsCutoffPlusOneAndRejectsExactCutoff() {
+    fun strictFiveMinuteBoundaryExercisesProductionPredicate() {
         val nowMillis = 1_700_000_300_000L
         val cutoffMillis = nowMillis - TimeUnit.MINUTES.toMillis(5)
 
         val atCutoffFill = PasswordData.create("https://signin.ebay.com/", "https://signin.ebay.com/", "user@example.com", "pw", 1L)
             .withLastFilled(cutoffMillis)
-        assertEquals(cutoffMillis, atCutoffFill.lastFilledMillis)
-        assertFalse("exact cutoff must not satisfy strict > cutoff", maxOf(atCutoffFill.lastUsedMillis, atCutoffFill.lastFilledMillis) > cutoffMillis)
+        assertNull(
+            "exact cutoff must not satisfy strict > cutoff",
+            ConditionalCreateOperation.recentEligibleTimestampMillis(atCutoffFill, cutoffMillis),
+        )
 
         val justInsideFill = atCutoffFill.withLastFilled(cutoffMillis + 1L)
-        assertEquals(cutoffMillis + 1L, justInsideFill.lastFilledMillis)
-        assertTrue("cutoff + 1ms must satisfy strict > cutoff", maxOf(justInsideFill.lastUsedMillis, justInsideFill.lastFilledMillis) > cutoffMillis)
+        assertEquals(
+            cutoffMillis + 1L,
+            ConditionalCreateOperation.recentEligibleTimestampMillis(justInsideFill, cutoffMillis),
+        )
 
         val atCutoffUsed = PasswordData.create("https://signin.ebay.com/", "https://signin.ebay.com/", "user@example.com", "pw", 1L)
             .withLastUsed(cutoffMillis)
-        assertFalse(maxOf(atCutoffUsed.lastUsedMillis, atCutoffUsed.lastFilledMillis) > cutoffMillis)
+        assertNull(ConditionalCreateOperation.recentEligibleTimestampMillis(atCutoffUsed, cutoffMillis))
 
         val justInsideUsed = atCutoffUsed.withLastUsed(cutoffMillis + 1L)
-        assertTrue(maxOf(justInsideUsed.lastUsedMillis, justInsideUsed.lastFilledMillis) > cutoffMillis)
+        assertEquals(
+            cutoffMillis + 1L,
+            ConditionalCreateOperation.recentEligibleTimestampMillis(justInsideUsed, cutoffMillis),
+        )
     }
 
     @Test
@@ -347,7 +380,7 @@ class GcpmConditionalCreateTest {
             lookupResult = ConditionalAccountLookup.Found(
                 ConditionalPasswordCandidate(account, "gaia-1", true, 999_000L),
             ),
-            onCreateSyncedPasskey = { _, _, _, _, _, checkActive ->
+            onCreateSyncedPasskey = { _, _, _, _, _, checkActive, _ ->
                 // Simulate 6-second DroidGuard / device-key delay exceeding 5s monotonic deadline.
                 elapsedMs.addAndGet(6_000L)
                 checkActive()
@@ -396,7 +429,7 @@ class GcpmConditionalCreateTest {
             lookupResult = ConditionalAccountLookup.Found(
                 ConditionalPasswordCandidate(account, "gaia-1", true, 999_000L),
             ),
-            onCreateSyncedPasskey = { _, _, _, _, _, checkActive ->
+            onCreateSyncedPasskey = { _, _, _, _, _, checkActive, _ ->
                 checkActive() // still within deadline right before launch
                 // Simulate remote create RPC taking 6s and returning after deadline.
                 elapsedMs.addAndGet(6_000L)
@@ -445,7 +478,7 @@ class GcpmConditionalCreateTest {
             lookupResult = ConditionalAccountLookup.Found(
                 ConditionalPasswordCandidate(account, "gaia-1", true, 999_000L),
             ),
-            onCreateSyncedPasskey = { _, _, _, _, _, checkActive ->
+            onCreateSyncedPasskey = { _, _, _, _, _, checkActive, _ ->
                 enteredCreate.countDown()
                 assertTrue("test unbind latch timed out", allowResume.await(5, TimeUnit.SECONDS))
                 try {
@@ -666,7 +699,7 @@ class GcpmConditionalCreateTest {
             lookupResult = ConditionalAccountLookup.Found(
                 ConditionalPasswordCandidate(account, "gaia-1", true, System.currentTimeMillis()),
             ),
-            onCreateSyncedPasskey = { _, base, _, reqJson, _, checkActive ->
+            onCreateSyncedPasskey = { _, base, _, reqJson, _, checkActive, _ ->
                 val prfReq = SyncedPasskeyRequestSupport.prf(reqJson, true)
                 val blobCreate = SyncedPasskeyBlobReads.create(reqJson)
                 try {
@@ -718,6 +751,8 @@ class GcpmConditionalCreateTest {
             private val reg = LifecycleRegistry(this).apply { currentState = Lifecycle.State.RESUMED }
             override val lifecycle: Lifecycle get() = reg
         }
+        var boundIntent: Intent? = null
+        val unbindCount = AtomicInteger(0)
         val apiService = IdentityCredentialApiServiceImpl(
             context = app,
             clientPackageName = "com.android.chrome",
@@ -726,11 +761,15 @@ class GcpmConditionalCreateTest {
                 context = app,
                 providerLookup = { gcpmProvider },
                 bindServiceFn = { _, intent, conn, _ ->
+                    boundIntent = intent
                     val binder = eventsService.onBind(intent) ?: return@ConditionalCreateClient false
                     conn.onServiceConnected(gcpmEventsComponent, binder)
                     true
                 },
-                unbindServiceFn = { _, _ -> },
+                unbindServiceFn = { _, _ ->
+                    unbindCount.incrementAndGet()
+                    eventsService.onUnbind(boundIntent)
+                },
             ),
         )
 
@@ -767,6 +806,7 @@ class GcpmConditionalCreateTest {
         assertTrue("Timed out waiting for end-to-end conditional create callback", latch.await(5, TimeUnit.SECONDS))
         assertEquals(CommonStatusCodes.SUCCESS, resultStatus?.statusCode)
         assertEquals(1, persistedCount.get())
+        assertEquals(1, unbindCount.get())
         assertEquals(1, fakeBackend.notifyCount)
         assertEquals(1, fakeBackend.recordHistoryCount)
 
@@ -835,6 +875,155 @@ class GcpmConditionalCreateTest {
         assertTrue(prfExt.getBoolean("enabled"))
         val prfFirst = Base64.getUrlDecoder().decode(prfExt.getJSONObject("results").getString("first"))
         assertEquals(32, prfFirst.size)
+    }
+
+    @Test
+    fun downstreamChromeCallbackFailureOrPriorTimeoutSuppressesNotificationThroughRealClient() {
+        val gcpmEventsComponent = ComponentName(
+            app.packageName,
+            "com.google.android.gms.auth.api.credentials.credman.service.GcpmCredentialProviderEventsService",
+        )
+        val gcpmProvider = CredentialProviderInfo(
+            serviceComponent = ComponentName(
+                app.packageName,
+                "com.google.android.gms.auth.api.credentials.credman.service.PasswordAndPasskeyService",
+            ),
+            capabilities = listOf(CredentialProviderDiscovery.TYPE_PUBLIC_KEY_CREDENTIAL),
+            eventsServiceComponent = gcpmEventsComponent,
+            deviceSetupServiceComponent = null,
+            isPrimary = true,
+        )
+        val owner = object : LifecycleOwner {
+            private val reg = LifecycleRegistry(this).apply { currentState = Lifecycle.State.RESUMED }
+            override val lifecycle: Lifecycle get() = reg
+        }
+
+        // 1. Chrome's IIdentityCredentialCallbacks.onCreateCredential throws RemoteException ->
+        // ConditionalCreateClient rejects onSuccessV2 so GcpmCredentialProviderEventsService skips notify & history.
+        val backend1 = FakeConditionalCreateBackend(
+            caller = defaultCaller,
+            lookupResult = ConditionalAccountLookup.Found(
+                ConditionalPasswordCandidate(account, "gaia-1", true, System.currentTimeMillis()),
+            ),
+        )
+        val service1 = Robolectric.buildService(TestGcpmEventsService::class.java).create().get()
+        service1.injectedBackend = backend1
+        var boundIntent1: Intent? = null
+        val api1 = IdentityCredentialApiServiceImpl(
+            context = app,
+            clientPackageName = "com.android.chrome",
+            lifecycle = owner.lifecycle,
+            conditionalCreateClient = ConditionalCreateClient(
+                context = app,
+                providerLookup = { gcpmProvider },
+                bindServiceFn = { _, intent, conn, _ ->
+                    boundIntent1 = intent
+                    val binder = service1.onBind(intent) ?: return@ConditionalCreateClient false
+                    conn.onServiceConnected(gcpmEventsComponent, binder)
+                    true
+                },
+                unbindServiceFn = { _, _ -> service1.onUnbind(boundIntent1) },
+            ),
+        )
+        api1.createCredential(
+            object : IIdentityCredentialCallbacks.Stub() {
+                override fun onCreateCredential(status: Status, handle: CreateCredentialHandle?, apiMetadata: ApiMetadata?) {
+                    throw RemoteException("Chrome process died before receiving passkey")
+                }
+                override fun onGetCredential(status: Status?, handle: com.google.android.gms.identitycredentials.PendingGetCredentialHandle?, apiMetadata: ApiMetadata?) = Unit
+                override fun onRegister(status: Status?, response: com.google.android.gms.identitycredentials.RegistrationResponse?, apiMetadata: ApiMetadata?) = Unit
+                override fun onClearRegistry(status: Status?, response: com.google.android.gms.identitycredentials.ClearRegistryResponse?, apiMetadata: ApiMetadata?) = Unit
+                override fun onImportCredentials(status: Status?, handle: com.google.android.gms.identitycredentials.PendingImportCredentialsHandle?, apiMetadata: ApiMetadata?) = Unit
+                override fun onRegisterExport(status: Status?, response: com.google.android.gms.identitycredentials.RegisterExportResponse?, apiMetadata: ApiMetadata?) = Unit
+                override fun onCreateCredentialLegacy(status: Status?, response: CreateCredentialResponse?, apiMetadata: ApiMetadata?) = Unit
+                override fun onRegisterCreationOptions(status: Status?, response: com.google.android.gms.identitycredentials.RegisterCreationOptionsResponse?, apiMetadata: ApiMetadata?) = Unit
+                override fun onClearCredentialState(status: Status?, response: com.google.android.gms.identitycredentials.ClearCredentialStateResponse?, apiMetadata: ApiMetadata?) = Unit
+                override fun onSignalCredentialState(status: Status?, response: com.google.android.gms.identitycredentials.SignalCredentialStateResponse?, apiMetadata: ApiMetadata?) = Unit
+                override fun onClearExport(status: Status?, response: com.google.android.gms.identitycredentials.ClearExportResponse?, apiMetadata: ApiMetadata?) = Unit
+                override fun onImportCredentialsForDeviceSetup(status: Status?, response: com.google.android.gms.identitycredentials.ImportCredentialsForDeviceSetupResponse?, apiMetadata: ApiMetadata?) = Unit
+                override fun onExportCredentialsToDeviceSetup(status: Status?, response: com.google.android.gms.identitycredentials.ExportCredentialsToDeviceSetupResponse?, apiMetadata: ApiMetadata?) = Unit
+                override fun onGetCredentialTransferCapabilities(status: Status?, capabilities: com.google.android.gms.identitycredentials.CredentialTransferCapabilities?, apiMetadata: ApiMetadata?) = Unit
+                override fun onClearCreationOptions(status: Status?, response: com.google.android.gms.identitycredentials.ClearCreationOptionsResponse?, apiMetadata: ApiMetadata?) = Unit
+                override fun onGetCredentialInformation(status: Status?, response: com.google.android.gms.identitycredentials.CredentialInformationResponse?) = Unit
+            },
+            buildRequest(validConditionalJson()),
+            ApiMetadata.SKIP,
+        )
+        assertEquals("Failed downstream Chrome callback must suppress notification", 0, backend1.notifyCount)
+        assertEquals("Failed downstream Chrome callback must not record creation history", 0, backend1.recordHistoryCount)
+
+        // 2. Client already settled via timeout before provider calls onSuccessV2 -> rejected -> no false notification.
+        val allowFinish = CountDownLatch(1)
+        val workerDone = CountDownLatch(1)
+        val backend2 = FakeConditionalCreateBackend(
+            caller = defaultCaller,
+            lookupResult = ConditionalAccountLookup.Found(
+                ConditionalPasswordCandidate(account, "gaia-1", true, System.currentTimeMillis()),
+            ),
+            onCreateSyncedPasskey = { _, _, _, _, _, _, _ ->
+                // Simulate late completion that did not observe checkActive before returning.
+                assertTrue(allowFinish.await(5, TimeUnit.SECONDS))
+                """{"id":"late"}"""
+            },
+        )
+        val service2 = Robolectric.buildService(TestGcpmEventsService::class.java).create().get()
+        service2.injectedBackend = backend2
+        service2.dispatcherOverride = Dispatchers.IO
+        // Keep service clock behind deadline so onSuccessV2 is actually attempted against the already-settled client.
+        service2.elapsedClock = { 0L }
+        val timeoutDelivered = CountDownLatch(1)
+        var capturedStatus: Status? = null
+        val api2 = IdentityCredentialApiServiceImpl(
+            context = app,
+            clientPackageName = "com.android.chrome",
+            lifecycle = owner.lifecycle,
+            conditionalCreateClient = ConditionalCreateClient(
+                context = app,
+                providerLookup = { gcpmProvider },
+                bindServiceFn = { _, intent, conn, _ ->
+                    val binder = service2.onBind(intent) ?: return@ConditionalCreateClient false
+                    conn.onServiceConnected(gcpmEventsComponent, binder)
+                    true
+                },
+                // Deliberately skip onUnbind here to verify ConditionalCreateClient's settled check rejects late onSuccessV2.
+                unbindServiceFn = { _, _ -> },
+                timeoutMs = 30L,
+            ),
+        )
+        api2.createCredential(
+            object : IIdentityCredentialCallbacks.Stub() {
+                override fun onCreateCredential(status: Status, handle: CreateCredentialHandle?, apiMetadata: ApiMetadata?) {
+                    capturedStatus = status
+                    timeoutDelivered.countDown()
+                }
+                override fun onGetCredential(status: Status?, handle: com.google.android.gms.identitycredentials.PendingGetCredentialHandle?, apiMetadata: ApiMetadata?) = Unit
+                override fun onRegister(status: Status?, response: com.google.android.gms.identitycredentials.RegistrationResponse?, apiMetadata: ApiMetadata?) = Unit
+                override fun onClearRegistry(status: Status?, response: com.google.android.gms.identitycredentials.ClearRegistryResponse?, apiMetadata: ApiMetadata?) = Unit
+                override fun onImportCredentials(status: Status?, handle: com.google.android.gms.identitycredentials.PendingImportCredentialsHandle?, apiMetadata: ApiMetadata?) = Unit
+                override fun onRegisterExport(status: Status?, response: com.google.android.gms.identitycredentials.RegisterExportResponse?, apiMetadata: ApiMetadata?) = Unit
+                override fun onCreateCredentialLegacy(status: Status?, response: CreateCredentialResponse?, apiMetadata: ApiMetadata?) = Unit
+                override fun onRegisterCreationOptions(status: Status?, response: com.google.android.gms.identitycredentials.RegisterCreationOptionsResponse?, apiMetadata: ApiMetadata?) = Unit
+                override fun onClearCredentialState(status: Status?, response: com.google.android.gms.identitycredentials.ClearCredentialStateResponse?, apiMetadata: ApiMetadata?) = Unit
+                override fun onSignalCredentialState(status: Status?, response: com.google.android.gms.identitycredentials.SignalCredentialStateResponse?, apiMetadata: ApiMetadata?) = Unit
+                override fun onClearExport(status: Status?, response: com.google.android.gms.identitycredentials.ClearExportResponse?, apiMetadata: ApiMetadata?) = Unit
+                override fun onImportCredentialsForDeviceSetup(status: Status?, response: com.google.android.gms.identitycredentials.ImportCredentialsForDeviceSetupResponse?, apiMetadata: ApiMetadata?) = Unit
+                override fun onExportCredentialsToDeviceSetup(status: Status?, response: com.google.android.gms.identitycredentials.ExportCredentialsToDeviceSetupResponse?, apiMetadata: ApiMetadata?) = Unit
+                override fun onGetCredentialTransferCapabilities(status: Status?, capabilities: com.google.android.gms.identitycredentials.CredentialTransferCapabilities?, apiMetadata: ApiMetadata?) = Unit
+                override fun onClearCreationOptions(status: Status?, response: com.google.android.gms.identitycredentials.ClearCreationOptionsResponse?, apiMetadata: ApiMetadata?) = Unit
+                override fun onGetCredentialInformation(status: Status?, response: com.google.android.gms.identitycredentials.CredentialInformationResponse?) = Unit
+            },
+            buildRequest(validConditionalJson()),
+            ApiMetadata.SKIP,
+        )
+        Thread.sleep(80L)
+        org.robolectric.shadows.ShadowLooper.idleMainLooper(100L, TimeUnit.MILLISECONDS)
+        assertTrue("Expected timeout callback", timeoutDelivered.await(5, TimeUnit.SECONDS))
+        assertEquals(CommonStatusCodes.INTERNAL_ERROR, capturedStatus?.statusCode)
+        allowFinish.countDown()
+        Thread.sleep(100L)
+        workerDone.countDown()
+        assertEquals("Already-settled client must reject late onSuccessV2 and suppress notification", 0, backend2.notifyCount)
+        assertEquals("Already-settled client must not record creation history", 0, backend2.recordHistoryCount)
     }
 
     private fun assertFailure(outcome: ConditionalCreateOutcome, expectedType: String, expectedMessage: String) {
@@ -989,6 +1178,7 @@ class GcpmConditionalCreateTest {
                 String,
                 ConditionalCallerContext,
                 () -> Unit,
+                () -> Long?,
             ) -> String
         )? = null,
         private val onNotify: (() -> Unit)? = null,
@@ -1036,9 +1226,10 @@ class GcpmConditionalCreateTest {
             requestJson: String,
             caller: ConditionalCallerContext,
             checkActive: () -> Unit,
+            remainingMillis: () -> Long?,
         ): String {
             onCreateSyncedPasskey?.let {
-                return it(candidate, base, requestOptions, requestJson, caller, checkActive)
+                return it(candidate, base, requestOptions, requestJson, caller, checkActive, remainingMillis)
             }
             checkActive()
             return createdJson

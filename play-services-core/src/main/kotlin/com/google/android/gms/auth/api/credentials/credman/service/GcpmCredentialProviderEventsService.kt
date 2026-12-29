@@ -129,11 +129,13 @@ open class GcpmCredentialProviderEventsService : Service() {
                 }
             }
 
+            fun remainingMillis(): Long = deadlineElapsedMs - elapsedRealtimeMs()
+
             val job = serviceScope.launch(workerDispatcher, start = CoroutineStart.LAZY) {
                 try {
                     val outcome = try {
                         ConditionalCreateOperation(backend, clockMillis = ::currentTimeMillis)
-                            .execute(request, ::checkActive)
+                            .execute(request, ::checkActive, ::remainingMillis)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -156,10 +158,12 @@ open class GcpmCredentialProviderEventsService : Service() {
                                 callback.onSuccessV2(outcome.response, pendingIntent)
                                 true
                             }.onFailure {
-                                Log.w(TAG, "Failed to send onSuccessV2 callback", it)
+                                Log.w(TAG, "Failed to deliver onSuccessV2 callback to caller", it)
                             }.getOrDefault(false)
                             if (delivered) {
-                                checkActive()
+                                // onSuccessV2 synchronously confirms downstream delivery to Chrome before
+                                // ConditionalCreateClient unbinds, so do not let post-delivery onUnbind suppress
+                                // a legitimately delivered passkey's history update and notification.
                                 outcome.onDelivered()
                             }
                         }

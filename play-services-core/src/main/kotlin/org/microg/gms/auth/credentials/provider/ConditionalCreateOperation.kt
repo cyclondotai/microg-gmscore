@@ -47,6 +47,7 @@ import org.microg.gms.fido.core.protocol.CoseKey
 import org.microg.gms.fido.core.protocol.NoneAttestationObject
 import org.microg.gms.fido.core.protocol.encodeCredBlobCreationExtension
 import org.microg.gms.passwords.AccountCreationHistory
+import org.microg.gms.passwords.ExcludedCredentialExistsException
 import org.microg.gms.passwords.NetworkBudget
 import org.microg.gms.passwords.PasskeyBlobCreateRequest
 import org.microg.gms.passwords.PasskeyExclusions
@@ -55,6 +56,7 @@ import org.microg.gms.passwords.PasskeySecret
 import org.microg.gms.passwords.PasswordAffiliationMatcher
 import org.microg.gms.passwords.PasswordAssetLinks
 import org.microg.gms.passwords.PasswordCaller
+import org.microg.gms.passwords.PasswordData
 import org.microg.gms.passwords.PasswordRepository
 import org.microg.gms.passwords.SyncedPasskey
 import org.microg.gms.passwords.SyncedPasskeyManagerActivity
@@ -206,6 +208,7 @@ internal interface ConditionalCreateBackend {
         requestJson: String,
         caller: ConditionalCallerContext,
         checkActive: () -> Unit = {},
+        remainingMillis: () -> Long? = { null },
     ): String
     fun recordPasskeyCreated(candidate: ConditionalPasswordCandidate, nowMillis: Long) = Unit
     fun notifyPasskeyCreated(
@@ -228,6 +231,7 @@ internal class ConditionalCreateOperation(
     suspend fun execute(
         request: CreateCredentialRequest,
         checkActive: () -> Unit = {},
+        remainingMillis: () -> Long? = { null },
     ): ConditionalCreateOutcome {
         checkActive()
         if (request.type != TYPE_PUBLIC_KEY_CREDENTIAL) {
@@ -328,9 +332,19 @@ internal class ConditionalCreateOperation(
 
         checkActive()
         val registrationResponseJson = try {
-            backend.createSyncedPasskey(candidate, options, requestOptions, requestJson, caller, checkActive)
+            backend.createSyncedPasskey(
+                candidate = candidate,
+                base = options,
+                requestOptions = requestOptions,
+                requestJson = requestJson,
+                caller = caller,
+                checkActive = checkActive,
+                remainingMillis = remainingMillis,
+            )
         } catch (e: CancellationException) {
             throw e
+        } catch (_: ExcludedCredentialExistsException) {
+            return ConditionalCreateErrors.failure(ConditionalCreateErrors.CODE_EXCLUDED_CREDENTIAL_EXISTS)
         } catch (e: Exception) {
             Log.w(COND_OP_TAG, "Silent synced passkey creation failed", e)
             return ConditionalCreateErrors.failure(
@@ -379,18 +393,23 @@ internal class ConditionalCreateOperation(
         const val TYPE_CREATE_DOM_INVALID_STATE = ConditionalCreateErrors.TYPE_CREATE_DOM_INVALID_STATE
 
         /**
+         * Matches GMS `apkf.java:151-152`: a password satisfies the 5-minute recency condition iff
+         * `lastUsedMillis > cutoffMillis || lastFilledMillis > cutoffMillis` (strict inequality).
+         */
+        internal fun recentEligibleTimestampMillis(data: PasswordData, cutoffMillis: Long): Long? {
+            val latest = maxOf(data.lastUsedMillis, data.lastFilledMillis)
+            return latest.takeIf { it > cutoffMillis }
+        }
+
+        /**
          * Matches GMS `apzv.java:110` / `aqas.java:18`: among accounts with a matching password used/filled
-         * strictly after the 5-minute cutoff, rank by most-recent password/passkey creation timestamp descending,
-         * breaking ties deterministically by most-recent password activity then account name.
+         * strictly after the 5-minute cutoff, rank strictly by most-recent password/passkey creation timestamp
+         * descending, preserving input order on equal timestamps (matching Guava's stable descending sort).
          */
         internal fun selectPreferredCandidate(
             candidates: List<ConditionalPasswordCandidate>,
             creationTimestampMillis: (Account) -> Long,
-        ): ConditionalPasswordCandidate? = candidates.maxWithOrNull(
-            compareBy<ConditionalPasswordCandidate> { creationTimestampMillis(it.account) }
-                .thenBy { it.recentPasswordTimestampMillis }
-                .thenByDescending { it.account.name },
-        )
+        ): ConditionalPasswordCandidate? = candidates.maxByOrNull { creationTimestampMillis(it.account) }
 
         /** Matches GMS apcu.g: conditional passkey creation requires discoverable (resident) key selection. */
         internal fun isEligibleForConditionalPasskey(
@@ -556,8 +575,7 @@ internal class AndroidConditionalCreateBackend(context: Context) : ConditionalCr
                 if (usernameMatches.isEmpty()) return@runCatching
                 sawMatchingUsername = true
                 val mostRecent = usernameMatches.asSequence()
-                    .map { data -> maxOf(data.lastUsedMillis, data.lastFilledMillis) }
-                    .filter { ts -> ts > cutoffMillis }
+                    .mapNotNull { data -> ConditionalCreateOperation.recentEligibleTimestampMillis(data, cutoffMillis) }
                     .maxOrNull() ?: return@runCatching
 
                 val pref = runCatching {
@@ -634,6 +652,7 @@ internal class AndroidConditionalCreateBackend(context: Context) : ConditionalCr
         requestJson: String,
         caller: ConditionalCallerContext,
         checkActive: () -> Unit,
+        remainingMillis: () -> Long?,
     ): String {
         val vault = SyncedPasskeyVault(context, candidate.account, candidate.accountId)
         val verifyBeforeLaunch = {
@@ -661,6 +680,7 @@ internal class AndroidConditionalCreateBackend(context: Context) : ConditionalCr
                     pkcs8 = pkcs8,
                     verifyOwner = verifyBeforeLaunch,
                     secretDecorator = blobCreate?.let { blob -> { raw -> blob.apply(raw) } },
+                    remainingMillis = remainingMillis,
                 ) { preparedSpecifics, passkeySecret ->
                     checkActive()
                     ConditionalCreateOperation.buildConditionalRegistrationResponseJson(
@@ -680,12 +700,14 @@ internal class AndroidConditionalCreateBackend(context: Context) : ConditionalCr
             }
 
             // Persist only after the full registration response (including PRF/extensions) is prepared.
-            // Pre-launch checks honor deadline/cancellation; post-launch commit reconciles cleanly if already sent.
+            // Pre-launch checks and remainingMillis propagate into every network attempt and 401 retry;
+            // post-launch writes with unknown outcome still retain pending state for reconciliation.
             vault.create(
                 specifics = specifics,
                 verifyOwner = { vault.check() },
                 excluded = base.excludeList.orEmpty().map { it.id },
                 checkBeforeLaunch = verifyBeforeLaunch,
+                remainingMillis = remainingMillis,
             )
             checkActive()
             return registrationResponseJson

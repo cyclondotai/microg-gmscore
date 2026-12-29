@@ -78,6 +78,58 @@ class PasswordAuthenticationTest {
         assertEquals(1, f.server.requestCount); assertTrue(f.rejected.isEmpty())
     }
 
+    @Test fun unauthorizedRetryAbortsBeforeSecondSendWhenDeadlineExpires() = Fixture().use { f ->
+        var remaining = 2_000L
+        val session = PasswordOAuthSession(
+            load = {
+                val n = ++f.loads
+                if (n == 2) remaining = 0L // Simulate slow OAuth refresh pushing past deadline before retry send.
+                "synthetic-bearer-$n"
+            },
+            invalidate = { f.rejected.add(it) },
+        )
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            chain.proceed(chain.request().newBuilder().url(f.server.url(chain.request().url.encodedPath)).build())
+        }.build()
+        val transport = GooglePasswordTransport(
+            token = session::token,
+            endpoint = "https://${PasswordMethod.CREATE_WEBAUTHN.host}/".toHttpUrl(),
+            client = client,
+            rejectedToken = session::reject,
+            beforeAttempt = { if (remaining <= 0L) throw PreLaunchCancelledException("expired") },
+            remainingMillis = { remaining },
+        )
+        f.server.enqueue(MockResponse().setResponseCode(401))
+        f.server.enqueue(success())
+
+        assertThrows(PreLaunchCancelledException::class.java) {
+            transport.invoke(PasswordMethod.CREATE_WEBAUTHN, Proto.field(1, "synthetic-parent"))
+        }
+        assertEquals("Expired retry must never be sent over the network", 1, f.server.requestCount)
+        assertEquals(listOf("synthetic-bearer-1"), f.rejected)
+    }
+
+    @Test fun mutatingRequestTimingOutAfterSendPreservesOutcomeUnknownForReconciliation() = Fixture().use { f ->
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            chain.proceed(chain.request().newBuilder().url(f.server.url(chain.request().url.encodedPath)).build())
+        }.build()
+        val transport = GooglePasswordTransport(
+            token = f.session::token,
+            endpoint = "https://${PasswordMethod.CREATE_WEBAUTHN.host}/".toHttpUrl(),
+            client = client,
+            rejectedToken = f.session::reject,
+            remainingMillis = { 100L },
+        )
+        f.server.enqueue(MockResponse().setHeadersDelay(500, TimeUnit.MILLISECONDS).setBody(Buffer().write(frame(byteArrayOf()))).setHeader("grpc-status", "0"))
+
+        val failure = assertThrows(PasswordRpcException::class.java) {
+            transport.invoke(PasswordMethod.CREATE_WEBAUTHN, Proto.field(1, "synthetic-parent"))
+        }
+        assertEquals(14, failure.code)
+        assertTrue("Already-sent mutating call must remain outcomeUnknown=true for reconciliation", failure.outcomeUnknown)
+        assertEquals(1, f.server.requestCount)
+    }
+
     @Test fun disconnectedMutationHasAnUnknownOutcomeAndIsNotRetried() = Fixture().use { f ->
         f.server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
         val failure = assertThrows(PasswordRpcException::class.java) {

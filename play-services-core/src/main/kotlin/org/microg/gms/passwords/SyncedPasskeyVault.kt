@@ -146,6 +146,7 @@ class SyncedPasskeyVault(context: Context, val account: Account, val accountId: 
         verifyOwner: () -> Unit,
         excluded: List<ByteArray> = emptyList(),
         checkBeforeLaunch: () -> Unit = verifyOwner,
+        remainingMillis: (() -> Long?)? = null,
     ) =
         LocalKeyManager.getInstance(context).withRecoveryAuthority(account.name, accountId) {
         checkBeforeLaunch(); verifyOwner(); checkRecoveryAuthority()
@@ -159,11 +160,16 @@ class SyncedPasskeyVault(context: Context, val account: Account, val accountId: 
             val old = session.state()
             val parent = PasswordApi.checkedParent(Proto.decode(metadata).string(1))
             if (old.pending != null || old.ownerMutation != null) throw PendingMutationException()
-            val api = PasskeyApi(repository.sharingTransport())
+            val api = PasskeyApi(
+                repository.sharingTransport(
+                    beforeAttempt = { checkBeforeLaunch(); verifyOwner(); check() },
+                    remainingMillis = remainingMillis,
+                ),
+            )
             val snapshot = api.snapshot(parent)
             val state = PasskeySnapshots.reconcile(old, parent, snapshot, keys, System.currentTimeMillis())
             val previous = state.records.map { PasskeyResourceCodec.read(it, keys) }
-            if (PasskeyExclusions.contains(specifics.rpId, excluded, previous)) throw ConflictException()
+            if (PasskeyExclusions.contains(specifics.rpId, excluded, previous)) throw ExcludedCredentialExistsException()
             val actual = specifics.withShadows(previous.filter { it.rpId == specifics.rpId &&
                 MessageDigest.isEqual(it.userId, specifics.userId) }.map { it.credentialId })
             val resource = PasskeyResourceCodec.write(actual, keys)
@@ -184,7 +190,9 @@ class SyncedPasskeyVault(context: Context, val account: Account, val accountId: 
                 session.saveState(PasskeyState(parent, state.records + listOf(result), System.currentTimeMillis(), abandoned = state.abandoned,
                     ownerHistory = state.ownerHistory))
             } catch (failure: Exception) {
-                if (!launched || failure is PasswordRpcException && !failure.outcomeUnknown)
+                // Clear pending if the write never launched, was aborted before sending an attempt (including
+                // before a 401 auth retry), or received a definite non-ambiguous rejection.
+                if (!launched || failure is PreLaunchCancelledException || failure is PasswordRpcException && !failure.outcomeUnknown)
                     session.saveState(PasskeyState(parent, state.records, state.fetchedMillis, abandoned = state.abandoned,
                         ownerHistory = state.ownerHistory))
                 throw failure
@@ -256,6 +264,7 @@ class SyncedPasskeyVault(context: Context, val account: Account, val accountId: 
         verifyOwner: () -> Unit,
         rapt: String? = null,
         secretDecorator: ((ByteArray) -> ByteArray)? = null,
+        remainingMillis: (() -> Long?)? = null,
         onPrepared: (SyncedPasskey, PasskeySecret) -> T,
     ): Pair<SyncedPasskey, T> {
         val domains = domainKeys()
@@ -263,7 +272,11 @@ class SyncedPasskeyVault(context: Context, val account: Account, val accountId: 
         try {
             val key = domains.maxByOrNull { it.version } ?: throw VaultLockedException()
             if (key.version <= 0) throw VaultLockedException()
-            devices = PasskeyDeviceKeyClient(context, repository.sharingTransport()) { verifyOwner(); check() }
+            val transport = repository.sharingTransport(
+                beforeAttempt = { verifyOwner(); check() },
+                remainingMillis = remainingMillis,
+            )
+            devices = PasskeyDeviceKeyClient(context, transport, remainingMillis) { verifyOwner(); check() }
                 .get(emptySet(), true, rapt)
             val device = devices.maxByOrNull { it.version } ?: throw VaultLockedException()
             val generated = Proto.field(1, pkcs8) + Proto.field(2, ByteArray(32).also(java.security.SecureRandom()::nextBytes))

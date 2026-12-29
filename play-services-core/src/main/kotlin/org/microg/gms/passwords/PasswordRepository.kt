@@ -584,13 +584,26 @@ class PasswordRepository private constructor(context: Context, val account: Acco
         return DeviceRegistrationSync(transport, { info })
     }
 
-    private fun authenticatedTransport(scope: String = CHROMESYNC_SCOPE,
-        host: String = "chromesyncpasswords-pa.googleapis.com"): PasswordTransport {
+    private fun authenticatedTransport(
+        scope: String = CHROMESYNC_SCOPE,
+        host: String = "chromesyncpasswords-pa.googleapis.com",
+        beforeAttempt: (() -> Unit)? = null,
+        remainingMillis: (() -> Long?)? = null,
+    ): PasswordTransport {
         val auth = authManager(scope)
         val session = PasswordOAuthSession({ checkEnabled(); auth.requestAuthWithBackgroundResolution(false).auth }, auth::invalidateAuthToken)
-        return GooglePasswordTransport({ checkEnabled(); session.token() }, "https://$host/".toHttpUrl(), rejectedToken = session::reject)
+        return GooglePasswordTransport(
+            token = { checkEnabled(); session.token() },
+            endpoint = "https://$host/".toHttpUrl(),
+            rejectedToken = session::reject,
+            beforeAttempt = beforeAttempt,
+            remainingMillis = remainingMillis,
+        )
     }
-    internal fun sharingTransport(): PasswordTransport = authenticatedTransport()
+    internal fun sharingTransport(
+        beforeAttempt: (() -> Unit)? = null,
+        remainingMillis: (() -> Long?)? = null,
+    ): PasswordTransport = authenticatedTransport(beforeAttempt = beforeAttempt, remainingMillis = remainingMillis)
     internal fun sharingKeys(metadata: ByteArray, state: VaultState): VaultKeys = unlock(metadata, state.customKey, state.trustedVaultKeys)
     internal fun verifyWifiAccess() = checkEnabled()
     internal fun wifiDeviceRegistration(): DeviceTokenProvider = registration()

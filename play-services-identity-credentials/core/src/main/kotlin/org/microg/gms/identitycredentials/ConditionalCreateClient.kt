@@ -34,6 +34,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 private const val CONDITIONAL_TAG = "IdentityCondCreate"
 private const val CONDITIONAL_CREATE_TIMEOUT_MS = 5_000L
@@ -109,19 +110,30 @@ class ConditionalCreateClient(
 
         val settled = AtomicBoolean(false)
         val boundFlag = AtomicBoolean(false)
+        val isInternalProvider = eventsServiceComponent.packageName == context.packageName
         var timeoutJob: Job? = null
 
         lateinit var connection: ServiceConnection
+        val callerBinder = callback.asBinder()
+        val callerDeathRecipient = AtomicReference<IBinder.DeathRecipient?>(null)
 
-        fun settle(status: Status, handle: CreateCredentialHandle?) {
-            if (!settled.compareAndSet(false, true)) return
+        fun settle(status: Status, handle: CreateCredentialHandle?): Boolean {
+            if (!settled.compareAndSet(false, true)) return false
             timeoutJob?.cancel()
+            callerDeathRecipient.getAndSet(null)?.let { recipient ->
+                runCatching { callerBinder.unlinkToDeath(recipient, 0) }
+            }
+            val deliveredToCaller = runCatching {
+                callback.onCreateCredential(status, handle, ApiMetadata.SKIP)
+                true
+            }.onFailure {
+                Log.w(CONDITIONAL_TAG, "Failed to deliver conditional create callback", it)
+            }.getOrDefault(false)
             if (boundFlag.compareAndSet(true, false)) {
                 runCatching { unbindServiceFn(context, connection) }
                     .onFailure { Log.d(CONDITIONAL_TAG, "Unbind failed for $eventsServiceComponent", it) }
             }
-            runCatching { callback.onCreateCredential(status, handle, ApiMetadata.SKIP) }
-                .onFailure { Log.w(CONDITIONAL_TAG, "Failed to deliver conditional create callback", it) }
+            return deliveredToCaller
         }
 
         connection = object : ServiceConnection {
@@ -165,7 +177,10 @@ class ConditionalCreateClient(
                         if (response == null || pendingIntent == null) {
                             settle(internalError("CreateCredentialResponse is null"), null)
                         } else {
-                            settle(Status.SUCCESS, CreateCredentialHandle(null, response))
+                            val delivered = settle(Status.SUCCESS, CreateCredentialHandle(null, response))
+                            if (isInternalProvider && !delivered) {
+                                throw IllegalStateException("Conditional create response not delivered to caller")
+                            }
                         }
                     }
                 }
@@ -202,6 +217,15 @@ class ConditionalCreateClient(
                 }
             }
         }
+
+        val deathRecipient = IBinder.DeathRecipient {
+            Log.w(CONDITIONAL_TAG, "Caller binder died while conditional create pending for $eventsServiceComponent")
+            settle(internalError("Caller process disconnected"), null)
+        }
+        if (runCatching { callerBinder.linkToDeath(deathRecipient, 0); true }.getOrDefault(false)) {
+            callerDeathRecipient.set(deathRecipient)
+        }
+        if (settled.get()) return
 
         Log.d(CONDITIONAL_TAG, "Binding to conditional create events service: $eventsServiceComponent")
         val bound = try {
