@@ -4,6 +4,7 @@
  */
 package org.microg.gms.cyclon
 
+import android.accounts.Account
 import android.accounts.AccountManager
 import android.app.Notification
 import android.app.NotificationChannel
@@ -11,6 +12,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Presentation
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
@@ -116,8 +118,10 @@ class BackgroundEnrollmentService : Service(), EnrollmentChallengeHost {
                 }
                 require(info.androidId > 0) // never Settings.Secure.ANDROID_ID or a guessed ID
                 id = info.androidId.toString().padStart(19, '0')
-                val account = AccountManager.get(this@BackgroundEnrollmentService).getAccountsByType(AuthConstants.DEFAULT_ACCOUNT_TYPE)
-                    .singleOrNull() ?: return@launch end("account")
+                val account = selectAccount(
+                    this@BackgroundEnrollmentService,
+                    AccountManager.get(this@BackgroundEnrollmentService).getAccountsByType(AuthConstants.DEFAULT_ACCOUNT_TYPE),
+                ) ?: return@launch end("account")
                 accountName = account.name
                 session = EnrollmentSession(this@BackgroundEnrollmentService, account.name, id.toLong())
                 if (session!!.accepted) { completed = true; return@launch end("accepted") }
@@ -253,7 +257,12 @@ class BackgroundEnrollmentService : Service(), EnrollmentChallengeHost {
         Log.i(TAG, "Background enrollment ended: ${if (completed) "accepted" else reason}${if (!completed && !online()) " (offline)" else ""}")
         job?.cancel(); puzzle.reset()
         if (EnrollmentChallengeProvider.current.get() === this) EnrollmentChallengeProvider.current = WeakReference(null)
+        val hadBrowser = browser != null
         browser?.let { it.stopLoading(); it.destroy() }; browser = null
+        if (hadBrowser && !shouldNotifyHelp(this, accountName)) {
+            // Avoid leaving Cyclon's hidden device account web session in :ui's shared CookieManager.
+            runCatching { CookieManager.getInstance().apply { removeAllCookies(null); flush() } }
+        }
         runCatching { presentation?.dismiss() }; presentation = null
         display?.release(); display = null
         reader?.close(); reader = null
@@ -263,10 +272,16 @@ class BackgroundEnrollmentService : Service(), EnrollmentChallengeHost {
         val outcome = when { completed -> "accepted"; reason !in PERMANENT && offline -> "network"; else -> reason }
         reportToCore(outcome)
         // Core stops after its final attempt, whatever the outcome; only a phone that is offline right now waits instead.
-        if (!completed && !offline && (finalAttempt || reason in PERMANENT)) {
+        // Never surface a customer-facing help notification for Cyclon's hidden device account.
+        val notificationManager = getSystemService(NotificationManager::class.java)
+        val notifyHelp = shouldNotifyHelp(this, accountName)
+        if (completed || !notifyHelp) {
+            runCatching { notificationManager?.cancel(NOTIFICATION_HELP) }
+        }
+        if (!completed && !offline && (finalAttempt || reason in PERMANENT) && notifyHelp) {
             val open = PendingIntent.getActivity(this, 0, Intent(this, EnrollmentActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-            getSystemService(NotificationManager::class.java)
+            notificationManager
                 .notify(NOTIFICATION_HELP, notification(getString(R.string.cyclon_enrollment_background_help), open, ongoing = false))
         }
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -300,12 +315,25 @@ class BackgroundEnrollmentService : Service(), EnrollmentChallengeHost {
 
     override fun onDestroy() { if (!ended) end("destroyed"); scope.cancel(); super.onDestroy() }
 
-    private companion object {
+    internal companion object {
         const val TAG = "CyclonEnrollment"
         const val CHANNEL = "cyclon_enrollment"
         const val NOTIFICATION_RUNNING = 0x7e56
         const val NOTIFICATION_HELP = 0x7e57
         /** Outcomes another attempt cannot change. */
         val PERMANENT = setOf("account")
+
+        internal fun selectAccount(context: Context, accounts: Array<Account>): Account? =
+            accounts.firstOrNull { DeviceAccount.isDevice(context, it) }
+                ?: DeviceAccount.visible(context, accounts).singleOrNull()
+
+        @Suppress("MissingPermission")
+        internal fun shouldNotifyHelp(context: Context, accountName: String): Boolean {
+            if (accountName.isNotEmpty()) {
+                return DeviceAccount.mayShow(context, Account(accountName, AuthConstants.DEFAULT_ACCOUNT_TYPE))
+            }
+            val accounts = AccountManager.get(context).getAccountsByType(AuthConstants.DEFAULT_ACCOUNT_TYPE)
+            return accounts.none { !DeviceAccount.mayShow(context, it) }
+        }
     }
 }

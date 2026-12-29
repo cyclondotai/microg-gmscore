@@ -39,7 +39,6 @@ import org.microg.gms.auth.AuthConstants;
 import org.microg.gms.common.ForegroundServiceInfo;
 import org.microg.gms.common.ForegroundServiceContext;
 import org.microg.gms.gcm.McsService;
-import org.microg.gms.people.PeopleManager;
 
 @ForegroundServiceInfo(value = "Google device registration", resName = "service_name_checkin", resPackage = "com.google.android.gms")
 public class CheckinService extends IntentService {
@@ -82,13 +81,8 @@ public class CheckinService extends IntentService {
                 LastCheckinInfo info = CheckinManager.checkin(this, intent.getBooleanExtra(EXTRA_FORCE_CHECKIN, false));
                 if (info != null) {
                     Log.d(TAG, "Checked in as " + Long.toHexString(info.getAndroidId()));
-                    String accountType = AuthConstants.DEFAULT_ACCOUNT_TYPE;
-                    for (Account account : AccountManager.get(this).getAccountsByType(accountType)) {
-                        if (org.microg.gms.cyclon.DeviceAccount.INSTANCE.mayShow(this, account)) {
-                            org.microg.gms.mdisync.MdiProfileSyncManager.syncAccountAsync(this, account);
-                        } else {
-                            PeopleManager.loadUserInfo(this, account);
-                        }
+                    for (Account account : accountsToSync(this)) {
+                        org.microg.gms.mdisync.MdiProfileSyncManager.syncAccountAsync(this, account);
                     }
                     org.microg.gms.mdisync.MdiProfilePeriodicSyncWorker.schedule(this);
                     McsService.scheduleReconnect(this);
@@ -120,6 +114,12 @@ public class CheckinService extends IntentService {
         } else {
             return super.onBind(intent);
         }
+    }
+
+    @SuppressWarnings("MissingPermission")
+    static Account[] accountsToSync(Context context) {
+        return org.microg.gms.cyclon.DeviceAccount.INSTANCE.visible(
+                context, AccountManager.get(context).getAccountsByType(AuthConstants.DEFAULT_ACCOUNT_TYPE));
     }
 
     static void schedule(Context context) {

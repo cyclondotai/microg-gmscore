@@ -27,7 +27,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.google.android.gms.R
+import org.microg.gms.auth.AuthConstants
 import org.microg.gms.cyclon.CyclonMaterialTheme
+import org.microg.gms.cyclon.DeviceAccount
 import org.microg.gms.cyclon.cyclonPrimaryButtonColors
 
 internal const val INTENT_KEY_USER_ACTION = "userAction"
@@ -42,12 +44,18 @@ class AccountActionActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        val rawAccountName = intent.getStringExtra(INTENT_KEY_ACCOUNT_NAME)
+        if (rawAccountName != null && !DeviceAccount.mayShow(this, Account(rawAccountName, AuthConstants.DEFAULT_ACCOUNT_TYPE))) {
+            finish()
+            return
+        }
+
         if (savedInstanceState == null) {
             val requirements = intent.getSerializableExtra(INTENT_KEY_USER_ACTION) as Array<Requirement>
             taskMap.addAll(requirements.map { it to false })
         }
 
-        val accountName = intent.getStringExtra(INTENT_KEY_ACCOUNT_NAME) ?: "<?>"
+        val accountName = rawAccountName ?: "<?>"
 
         setContent {
             CyclonMaterialTheme {

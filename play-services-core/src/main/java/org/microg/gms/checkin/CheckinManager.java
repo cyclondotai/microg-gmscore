@@ -24,9 +24,12 @@ import android.util.Log;
 
 import org.microg.gms.auth.AuthConstants;
 import org.microg.gms.auth.AuthRequest;
+import org.microg.gms.auth.AuthResponse;
 import org.microg.gms.common.Constants;
 import org.microg.gms.common.DeviceConfiguration;
+import org.microg.gms.common.NotOkayException;
 import org.microg.gms.common.Utils;
+import org.microg.gms.cyclon.DeviceAccount;
 import org.microg.gms.cyclon.FactoryBaseline;
 import org.microg.gms.gservices.DatabaseHelper;
 import org.microg.gms.gservices.GServices;
@@ -49,24 +52,59 @@ public class CheckinManager {
             return null;
         if (!CheckinPreferences.isEnabled(context))
             return null;
-        List<CheckinClient.Account> accounts = new ArrayList<CheckinClient.Account>();
         AccountManager accountManager = AccountManager.get(context);
         String accountType = AuthConstants.DEFAULT_ACCOUNT_TYPE;
-        for (Account account : accountManager.getAccountsByType(accountType)) {
-            String token = new AuthRequest()
-                    .email(account.name).token(accountManager.getPassword(account))
-                    .hasPermission(true).service("ac2dm")
-                    .app("com.google.android.gsf", Constants.GMS_PACKAGE_SIGNATURE_SHA1)
-                    .getResponse().LSid;
-            if (token != null) {
-                accounts.add(new CheckinClient.Account(account.name, token));
-            }
-        }
+        List<CheckinClient.Account> accounts = collectCheckinAccounts(
+                context,
+                accountManager.getAccountsByType(accountType),
+                accountManager,
+                (account, masterToken) -> {
+                    AuthResponse response = new AuthRequest()
+                            .email(account.name).token(masterToken)
+                            .hasPermission(true).service("ac2dm")
+                            .app("com.google.android.gsf", Constants.GMS_PACKAGE_SIGNATURE_SHA1)
+                            .getResponse();
+                    return response != null ? response.LSid : null;
+                });
         LastCheckinInfo requestInfo = forRequest(context, info);
         CheckinRequest request = CheckinClient.makeRequest(context,
                 new DeviceConfiguration(context), Utils.getDeviceIdentifier(context),
                 Utils.getPhoneInfo(context), requestInfo, Utils.getLocale(context), accounts);
         return handleResponse(context, CheckinClient.request(request), info, requestInfo.getDigest());
+    }
+
+    interface AccountTokenFetcher {
+        String fetchAc2dmToken(Account account, String masterToken) throws IOException;
+    }
+
+    static List<CheckinClient.Account> collectCheckinAccounts(
+            Context context,
+            Account[] accounts,
+            AccountManager accountManager,
+            AccountTokenFetcher fetcher) throws IOException {
+        List<CheckinClient.Account> result = new ArrayList<>();
+        if (accounts == null) return result;
+        for (Account account : accounts) {
+            String masterToken = accountManager.getPassword(account);
+            if (masterToken == null || masterToken.isEmpty()) continue;
+            try {
+                String token = fetcher.fetchAc2dmToken(account, masterToken);
+                if (token != null) {
+                    result.add(new CheckinClient.Account(account.name, token));
+                }
+            } catch (NotOkayException e) {
+                int status = e.getHttpStatus();
+                boolean hiddenDevice = !DeviceAccount.INSTANCE.mayShow(context, account);
+                boolean permanentRejection = status >= 400 && status < 500 && status != 408 && status != 429;
+                if (!hiddenDevice && !permanentRejection) {
+                    throw e;
+                }
+                // A hidden device account (any HTTP failure) or a permanently rejected account token
+                // must not abort periodic check-in for the rest of the phone.
+                Log.w(TAG, "Skipping check-in account cookie after HTTP " + status + " (device=" + hiddenDevice + ")");
+            }
+        }
+        return result;
     }
 
     private static LastCheckinInfo createLastCheckinInfo(CheckinResponse r) {

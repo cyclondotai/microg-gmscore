@@ -153,4 +153,55 @@ class UpdateCredentialsTest {
         manager.setUserData(account, DeviceAccount.MARKER, "1")
         assertNull("never Cyclon's device account (CYC-927)", LoginActivity.reAuthTarget(context, "com.google", account))
     }
+
+    @Test fun getAuthTokenNeverReturnsConsentOrReAuthIntentForHiddenDeviceAccount() {
+        val device = Account(DeviceAccount.ADDRESSES.first(), "com.google")
+        manager.addAccountExplicitly(device, "device-token", null)
+        manager.addAccountExplicitly(account, "owner-token", null)
+        val uid = 10042
+        shadowOf(context.packageManager).setPackagesForUid(uid, context.packageName)
+        val options = android.os.Bundle().apply {
+            putString(AccountManager.KEY_ANDROID_PACKAGE_NAME, context.packageName)
+            putInt("callerUid", uid)
+            putInt("callerPid", 1234)
+        }
+
+        // Branch 1: res.auth == null (would otherwise return AskPermissionActivity KEY_INTENT).
+        val consentAuth = object : AccountAuthenticator(context) {
+            override fun requestAuthForAccountManager(
+                authManager: org.microg.gms.auth.AuthManager,
+                account: Account,
+                legacy: Boolean,
+            ): AuthResponse = AuthResponse()
+        }
+        val hiddenConsent = consentAuth.getAuthToken(null, device, "ac2dm", options)
+        assertEquals(AccountManager.ERROR_CODE_BAD_ARGUMENTS, hiddenConsent.getInt(AccountManager.KEY_ERROR_CODE))
+        assertEquals("Account unavailable", hiddenConsent.getString(AccountManager.KEY_ERROR_MESSAGE))
+        assertNull(hiddenConsent.getParcelable<Intent>(AccountManager.KEY_INTENT))
+
+        val ownerConsent = consentAuth.getAuthToken(null, account, "ac2dm", options)
+        assertEquals(
+            UnpackingRedirectActivity::class.java.name,
+            ownerConsent.getParcelable<Intent>(AccountManager.KEY_INTENT)?.component?.className,
+        )
+
+        // Branch 2: ReauthenticationRequiredException (would otherwise return LoginActivity KEY_INTENT).
+        val reAuth = object : AccountAuthenticator(context) {
+            override fun requestAuthForAccountManager(
+                authManager: org.microg.gms.auth.AuthManager,
+                account: Account,
+                legacy: Boolean,
+            ): AuthResponse = throw ReauthenticationRequiredException(java.io.IOException("BadAuthentication"))
+        }
+        val hiddenReAuth = reAuth.getAuthToken(null, device, "ac2dm", options)
+        assertEquals(AccountManager.ERROR_CODE_BAD_ARGUMENTS, hiddenReAuth.getInt(AccountManager.KEY_ERROR_CODE))
+        assertEquals("Account unavailable", hiddenReAuth.getString(AccountManager.KEY_ERROR_MESSAGE))
+        assertNull(hiddenReAuth.getParcelable<Intent>(AccountManager.KEY_INTENT))
+
+        val ownerReAuth = reAuth.getAuthToken(null, account, "ac2dm", options)
+        assertEquals(
+            LoginActivity::class.java.name,
+            ownerReAuth.getParcelable<Intent>(AccountManager.KEY_INTENT)?.component?.className,
+        )
+    }
 }

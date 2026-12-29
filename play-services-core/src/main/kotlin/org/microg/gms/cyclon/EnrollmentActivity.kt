@@ -3,6 +3,7 @@ package org.microg.gms.cyclon
 
 import android.accounts.Account
 import android.accounts.AccountManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
@@ -76,6 +77,7 @@ class EnrollmentActivity : ComponentActivity(), EnrollmentChallengeHost {
     private var script = ""
     private var challengeScript = ""
     private var helper by mutableStateOf(false)
+    private var allowHiddenDevice = false
     private var resumed = false
     private var manualReloads = 0
     private var expiryReloads = 0
@@ -96,6 +98,7 @@ class EnrollmentActivity : ComponentActivity(), EnrollmentChallengeHost {
         script = assets.open("cyclon-enrollment.js").bufferedReader().use { it.readText() }
         challengeScript = assets.open("cyclon-challenge.js").bufferedReader().use { it.readText() }
         val fromCore = callingPackage == "ai.cyclon.core" && intent.component?.className == "org.microg.gms.cyclon.SetupEnrollment"
+        allowHiddenDevice = fromCore
         helper = intent.getBooleanExtra("cyclon.assist_verification", false) && fromCore
         setContent {
             EnrollmentTheme {
@@ -199,7 +202,8 @@ class EnrollmentActivity : ComponentActivity(), EnrollmentChallengeHost {
                 require(info.androidId > 0) // never Settings.Secure.ANDROID_ID or a guessed ID
                 // Google's current UI requires exactly 19 decimal digits. Keep all 64 bits.
                 id = info.androidId.toString().padStart(19, '0')
-                val existing = AccountManager.get(this@EnrollmentActivity).getAccountsByType(AuthConstants.DEFAULT_ACCOUNT_TYPE).toList()
+                val allExisting = AccountManager.get(this@EnrollmentActivity).getAccountsByType(AuthConstants.DEFAULT_ACCOUNT_TYPE).toList()
+                val existing = selectAccountsForUi(this@EnrollmentActivity, allExisting, allowHiddenDevice)
                 busy = false
                 when (existing.size) {
                     0 -> addAccount()
@@ -219,13 +223,17 @@ class EnrollmentActivity : ComponentActivity(), EnrollmentChallengeHost {
             val name = runCatching { future.result.getString(AccountManager.KEY_ACCOUNT_NAME) }.getOrNull()
             busy = false
             val account = AccountManager.get(this).getAccountsByType(AuthConstants.DEFAULT_ACCOUNT_TYPE).singleOrNull { it.name == name }
-            if (account == null) status = R.string.cyclon_enrollment_signin_cancelled
+            if (account == null || !mayUseAccount(this, account, allowHiddenDevice)) status = R.string.cyclon_enrollment_signin_cancelled
             else openRegistration(account)
         }, null)
     }
 
     private fun openRegistration(account: Account) {
         accounts = emptyList()
+        if (!mayUseAccount(this, account, allowHiddenDevice)) {
+            status = R.string.cyclon_enrollment_signin_cancelled
+            return
+        }
         val currentId = LastCheckinInfo.read(this).androidId
         if (currentId <= 0) { status = R.string.cyclon_enrollment_network_error; return }
         id = currentId.toString().padStart(19, '0')
@@ -321,13 +329,18 @@ class EnrollmentActivity : ComponentActivity(), EnrollmentChallengeHost {
                 failBrowser()
             }
         }
-        // Do not clear all microG cookies: other account flows can use the same cookie store.
-        CookieManager.getInstance().setAcceptCookie(true)
-        CookieManager.getInstance().setAcceptThirdPartyCookies(view, true)
         browser = view
         transientRetries = 0
-        view.loadUrl(authUrl)
-        resumeRegistration()
+        // Clear any prior Google web session (such as BackgroundEnrollmentService's hidden device account)
+        // before loading this account's registration page, matching LoginActivity and WebViewHelper.
+        val cookies = CookieManager.getInstance()
+        cookies.removeAllCookies {
+            if (browser !== view) return@removeAllCookies
+            cookies.setAcceptCookie(true)
+            cookies.setAcceptThirdPartyCookies(view, true)
+            view.loadUrl(authUrl)
+            resumeRegistration()
+        }
     }
 
     private fun failBrowser() {
@@ -463,6 +476,14 @@ class EnrollmentActivity : ComponentActivity(), EnrollmentChallengeHost {
         internal fun isRegistration(url: String?): Boolean = url?.let { Uri.parse(it) }?.let {
             allowed(it) && it.host == "www.google.com" && it.path == "/android/uncertified/"
         } == true
+
+        /** Only Core's first-run setup (or debug show override) may open visible enrollment for a hidden device account. */
+        internal fun mayUseAccount(context: Context, account: Account, allowHiddenDevice: Boolean): Boolean =
+            allowHiddenDevice || DeviceAccount.mayShow(context, account)
+
+        /** Never include Cyclon's hidden device account in a multi-account chooser or any non-Core Settings entry. */
+        internal fun selectAccountsForUi(context: Context, existing: List<Account>, allowHiddenDevice: Boolean): List<Account> =
+            if (allowHiddenDevice && existing.size <= 1) existing else DeviceAccount.visible(context, existing)
     }
 }
 
