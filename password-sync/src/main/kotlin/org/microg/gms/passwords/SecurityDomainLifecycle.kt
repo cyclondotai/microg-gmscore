@@ -279,17 +279,14 @@ object DomainLifecycleWire {
             val rawProto = Proto.decode(raw)
             if (rawProto.bytes(3).map(Proto::decode).count { it.string(1) == domainName } != 1) throw ProtocolException()
             val name = rawProto.string(1)
-            if (hasCompleteMemberKeys(raw, domain, currentEpoch)) {
-                result.add(raw)
+            val fromRecipient = recipientByName[name]
+            val mergedBase = if (fromRecipient != null) mergeMemberKeyView(raw, fromRecipient, domain) else raw
+            if (hasCompleteMemberKeys(mergedBase, domain, currentEpoch)) {
+                result.add(mergedBase)
                 continue
             }
-            val fromRecipient = recipientByName[name]
-            val keySource = if (fromRecipient != null && hasCompleteMemberKeys(fromRecipient, domain, currentEpoch)) {
-                fromRecipient
-            } else {
-                fetchMemberByName(name) ?: throw ConflictException()
-            }
-            result.add(mergeMemberKeyView(raw, keySource, domain))
+            val direct = fetchMemberByName(name) ?: throw ConflictException()
+            result.add(mergeMemberKeyView(mergedBase, direct, domain))
         }
         return result
     }

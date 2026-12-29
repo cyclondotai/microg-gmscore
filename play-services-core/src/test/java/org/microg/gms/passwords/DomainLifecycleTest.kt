@@ -518,6 +518,29 @@ class DomainLifecycleTest {
             ),
         )
 
+        // 1b. enrichMembers preserves historical epoch 6 from view=2 recipients when falling back to direct Get returning only epoch 7.
+        val metadataOnly = Proto.decode(initialMember()).replaceRepeated(3, listOf(Proto.field(1, domainName))).encode()
+        var splitDirectGets = 0
+        val enrichedSplit = DomainLifecycleWire.enrichMembers(
+            all = listOf(metadataOnly),
+            recipients = listOf(onlyEpoch6),
+            domain = domain,
+            currentEpoch = 7,
+        ) {
+            splitDirectGets++
+            onlyEpoch7
+        }
+        assertEquals(1, splitDirectGets)
+        assertTrue(
+            DomainLifecycleWire.memberHas(
+                enrichedSplit.single(),
+                domain,
+                pair,
+                listOf(DomainLifecycleKey(6, epoch6Raw), DomainLifecycleKey(7, epoch7Raw)),
+                Fixture().crypto,
+            ),
+        )
+
         // 2. End-to-end two-epoch ENROLL when view=3 has metadata-only and view=2 returns only current epoch 7:
         // reconcile() fetches exact-member readback containing epochs 6 & 7 and commits instead of staying indeterminate.
         val f = Fixture().apply {
