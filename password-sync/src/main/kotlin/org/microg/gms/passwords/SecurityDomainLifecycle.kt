@@ -260,6 +260,60 @@ object DomainLifecycleWire {
         }
         return merged.encode()
     }
+    /**
+     * Narrowly scoped compatibility check for upgrading an existing pre-enrichment `origin/main` RESET
+     * baseline whose member records came from an incomplete list view that `enrichMembers()` now fills
+     * via direct Get. Returns true iff domain, recipients, member identities, all metadata/other-domain
+     * fields, and all previously present complete keys/proofs are identical, and enriching each incomplete
+     * baseline member with the current member's key view reproduces the current member byte-for-byte.
+     */
+    fun isEnrichedUpgradeBaseline(
+        baseline: DomainLifecycleSnapshot,
+        current: DomainLifecycleSnapshot,
+        domain: String,
+    ): Boolean {
+        if ((baseline.domain == null) != (current.domain == null)) return false
+        if (baseline.domain != null && !MessageDigest.isEqual(baseline.domain, current.domain)) return false
+        val currentEpoch = epoch(current, domain)
+        val baseRecipients = baseline.recipients.sortedBy { Proto.decode(it).string(1) }
+        val currRecipients = current.recipients.sortedBy { Proto.decode(it).string(1) }
+        if (baseRecipients.size != currRecipients.size) return false
+        for (i in baseRecipients.indices) {
+            if (!MessageDigest.isEqual(baseRecipients[i], currRecipients[i])) return false
+        }
+        if (baseline.members.size != current.members.size) return false
+        val domainName = name(domain)
+        val currByName = current.members.associateBy { Proto.decode(it).string(1) }
+        for (oldMember in baseline.members) {
+            val memberName = Proto.decode(oldMember).string(1)
+            val currMember = currByName[memberName] ?: return false
+            if (MessageDigest.isEqual(oldMember, currMember)) continue
+            if (hasCompleteMemberKeys(oldMember, domain, currentEpoch)) return false
+            val oldMembership = Proto.decode(oldMember).bytes(3).map(Proto::decode)
+                .singleOrNull { it.string(1) == domainName } ?: return false
+            val currMembership = Proto.decode(currMember).bytes(3).map(Proto::decode)
+                .singleOrNull { it.string(1) == domainName } ?: return false
+            val currKeysByEpoch = currMembership.bytes(3).associateBy { Proto.decode(it).integer(1) ?: 0L }
+            for (oldKey in oldMembership.bytes(3)) {
+                val decoded = Proto.decode(oldKey)
+                if (isCompleteKey(decoded)) {
+                    val epochKey = decoded.integer(1) ?: 0L
+                    val currKey = currKeysByEpoch[epochKey] ?: return false
+                    if (!MessageDigest.isEqual(oldKey, currKey)) return false
+                }
+            }
+            val currProofsByEpoch = currMembership.bytes(4).associateBy { Proto.decode(it).integer(1) ?: 0L }
+            for (oldProof in oldMembership.bytes(4)) {
+                val epochKey = Proto.decode(oldProof).integer(1) ?: 0L
+                val currProof = currProofsByEpoch[epochKey] ?: return false
+                if (!MessageDigest.isEqual(oldProof, currProof)) return false
+            }
+            val reEnriched = runCatching { mergeMemberKeyView(oldMember, currMember, domain) }.getOrNull() ?: return false
+            if (!MessageDigest.isEqual(reEnriched, currMember)) return false
+        }
+        return true
+    }
+
     fun collectSnapshotWithRetry(
         domain: String,
         maxAttempts: Int = 2,
@@ -479,10 +533,15 @@ class DomainLifecycleManager(private val accountId: String, private val domain: 
                             } else {
                                 val after = review()
                                 val afterOwn = after.members.singleOrNull { Proto.decode(it).string(1) == memberName }
+                                val afterHasFutureEpoch = after.members.any { member ->
+                                    DomainLifecycleWire.validateMemberKeys(member, domain)
+                                        .any { (it.integer(1) ?: 0L) > currentEpoch.toLong() }
+                                }
                                 if (after.domain == null ||
                                     DomainLifecycleWire.epoch(after, domain) != currentEpoch ||
                                     afterOwn == null ||
-                                    !MessageDigest.isEqual(Proto.decode(afterOwn).one(2), public)
+                                    !MessageDigest.isEqual(Proto.decode(afterOwn).one(2), public) ||
+                                    afterHasFutureEpoch
                                 ) {
                                     epochStable = false
                                 }
@@ -557,13 +616,20 @@ class DomainLifecycleManager(private val accountId: String, private val domain: 
         if (old.id != id) throw ConflictException()
         if (old.phase == DomainLifecyclePhase.COMMITTED) return
         val current = review()
+        val oldBaseline = DomainLifecycleSnapshot.decode(old.baseline)
+        val exactBaselineMatch = MessageDigest.isEqual(current.digest(), oldBaseline.digest())
+        val compatibleResetUpgrade = !exactBaselineMatch &&
+            old.kind == DomainLifecycleKind.RESET &&
+            DomainLifecycleWire.isEnrichedUpgradeBaseline(oldBaseline, current, domain)
         if (!MessageDigest.isEqual(current.digest(), reviewedDigest) ||
-            !MessageDigest.isEqual(current.digest(), DomainLifecycleSnapshot.decode(old.baseline).digest())) throw ConflictException()
+            (!exactBaselineMatch && !compatibleResetUpgrade)
+        ) throw ConflictException()
         if (state.history.size >= 999) throw ProtocolException()
         val nextId = UUID.randomUUID().toString()
         val body = Proto.decode(old.request).replace(if (old.kind == DomainLifecycleKind.RESET) 3 else 6,
             nextId.toByteArray(Charsets.UTF_8)).encode()
-        val next = DomainLifecycleAttempt(nextId, accountId, domain, old.kind, old.baseline, body, old.knownKeys,
+        val nextBaseline = if (exactBaselineMatch) old.baseline else current.encode()
+        val next = DomainLifecycleAttempt(nextId, accountId, domain, old.kind, nextBaseline, body, old.knownKeys,
             old.proposedKey, DomainLifecyclePhase.PREPARED)
         val prepared = DomainLifecycleState(state.pair, next, state.history + listOf(old.encode()))
         verifyOwner(); save(prepared); dispatch(prepared)

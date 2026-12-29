@@ -604,7 +604,7 @@ class DomainLifecycleTest {
         val key8Proto = Proto.integer(1, 8) + Proto.field(2, SecureBox.wrapKey(public, epoch8Raw)) + Proto.field(3, hmac(epoch8Raw, public))
         val phoneName = EnrollmentWire.memberName(public)
 
-        fun runRotationDuringFallback(includeEpoch8InDirect: Boolean) {
+        fun runRotationDuringFallback(includeEpoch8InDirect: Boolean, postFallbackDomainEpoch: Int = 8) {
             val f = Fixture().apply {
                 epoch = 7
                 members = emptyList()
@@ -621,7 +621,7 @@ class DomainLifecycleTest {
                 .encode()
 
             val baseline = DomainLifecycleSnapshot(Proto.field(1, domainName) + Proto.integer(2, 7), emptyList(), emptyList())
-            val enrollId = "enroll-race-${includeEpoch8InDirect}"
+            val enrollId = "enroll-race-${includeEpoch8InDirect}-${postFallbackDomainEpoch}"
             val enrollKeys = listOf(DomainLifecycleKey(6, epoch6Raw), DomainLifecycleKey(7, epoch7Raw))
             val enrollReq = DomainLifecycleWire.join(domain, pair, enrollKeys, enrollId, f.crypto)
             val launchedAttempt = DomainLifecycleAttempt(
@@ -653,8 +653,8 @@ class DomainLifecycleTest {
                     override fun member(name: String, requestId: String): ByteArray {
                         assertEquals(phoneName, name)
                         directCalls++
-                        // Simulate another device rotating the domain from epoch 7 to epoch 8 during the fallback read.
-                        serverEpoch = 8
+                        // Simulate another device rotating the domain during the fallback read.
+                        serverEpoch = postFallbackDomainEpoch
                         serverMember = epochs678Member
                         return if (includeEpoch8InDirect) epochs678Member.copyOf() else epochs67Member.copyOf()
                     }
@@ -676,9 +676,12 @@ class DomainLifecycleTest {
         }
 
         // Case A: direct Get itself already returns epochs 6, 7, and 8 after concurrent rotation.
-        runRotationDuringFallback(includeEpoch8InDirect = true)
+        runRotationDuringFallback(includeEpoch8InDirect = true, postFallbackDomainEpoch = 8)
         // Case B: direct Get returns epochs 6 and 7 right before concurrent rotation settles at epoch 8.
-        runRotationDuringFallback(includeEpoch8InDirect = false)
+        runRotationDuringFallback(includeEpoch8InDirect = false, postFallbackDomainEpoch = 8)
+        // Case C: direct Get returns epochs 6 and 7 while post-fallback domain still reports epoch 7
+        // but afterOwn already contains epoch 8 -> must still reject stale commit at epoch 7.
+        runRotationDuringFallback(includeEpoch8InDirect = false, postFallbackDomainEpoch = 7)
     }
     @Test fun upgradeFromOriginMainIndeterminateResetBaselinePreservesDigestAndCanRetry() {
         // origin/main produced members in Wire's canonical tag order (1, 2, 3, 4) where view=3 and view=2 matched.
@@ -754,6 +757,83 @@ class DomainLifecycleTest {
         assertEquals(DomainLifecyclePhase.COMMITTED, f.state().attempt!!.phase)
         assertEquals(0, f.epoch)
         assertTrue(f.members.isEmpty())
+
+        // Variant 2: origin/main accepted identical but incomplete list views (missing wrapped keys)
+        // which now require direct enrichment. Retry must succeed when only missing keys were enriched,
+        // and must STILL reject with ConflictException if metadata changed on the server.
+        val incompleteMember = Proto.decode(canonicalMember)
+            .replace(6, Proto.integer(1, 1))
+            .replaceRepeated(3, listOf(Proto.field(1, domainName)))
+            .encode()
+        val fIncomplete = Fixture().apply {
+            epoch = 7
+            members = listOf(incompleteMember)
+            recipients = listOf(incompleteMember)
+        }
+        val legacyIncompleteBaseline = DomainLifecycleSnapshot(domainBytes, listOf(incompleteMember), listOf(incompleteMember))
+        val legacyResetId = "pre-upgrade-incomplete-reset"
+        val legacyResetAttempt = DomainLifecycleAttempt(
+            id = legacyResetId,
+            accountId = owner,
+            domain = domain,
+            kind = DomainLifecycleKind.RESET,
+            baseline = legacyIncompleteBaseline.encode(),
+            request = DomainLifecycleWire.reset(domain, legacyResetId),
+            knownKeys = emptyList(),
+            proposedKey = null,
+            phase = DomainLifecyclePhase.INDETERMINATE,
+        )
+        fIncomplete.disk = DomainLifecycleState(pair.copyOf(), legacyResetAttempt).encode()
+
+        var listMemberForUpgrade = incompleteMember
+        var directEnrichCalls = 0
+        val upgradedIncompleteManager = DomainLifecycleManager(
+            owner,
+            domain,
+            fIncomplete.crypto,
+            object : DomainLifecycleRemote {
+                override fun snapshot(domain: String, requestId: String): DomainLifecycleSnapshot {
+                    val dBytes = if (fIncomplete.epoch == 0) null else Proto.field(1, domainName) + Proto.integer(2, fIncomplete.epoch.toLong())
+                    val all = if (fIncomplete.epoch == 0) emptyList() else listOf(listMemberForUpgrade.copyOf())
+                    val recipients = if (fIncomplete.epoch == 0) emptyList() else listOf(incompleteMember.copyOf())
+                    val enriched = DomainLifecycleWire.enrichMembers(all, recipients, domain, fIncomplete.epoch) {
+                        directEnrichCalls++
+                        canonicalMember.copyOf()
+                    }
+                    return DomainLifecycleSnapshot(dBytes, enriched, recipients)
+                }
+
+                override fun invoke(kind: DomainLifecycleKind, request: ByteArray): ByteArray {
+                    fIncomplete.apply(kind, request)
+                    return byteArrayOf()
+                }
+            },
+            fIncomplete::state,
+            { value -> fIncomplete.verify(); fIncomplete.disk = value.encode() },
+            { fIncomplete.verify(); listOf(DomainLifecycleKey(7, old)) },
+            fIncomplete::verify,
+            { pair.copyOf() },
+        )
+
+        // If server metadata changed (field 6 flipped), compatibility check must still reject retry.
+        listMemberForUpgrade = Proto.decode(incompleteMember).replace(6, Proto.integer(1, 0)).encode()
+        val changedReview = upgradedIncompleteManager.review()
+        assertThrows(ConflictException::class.java) {
+            upgradedIncompleteManager.retry(legacyResetId, changedReview.digest())
+        }
+
+        // With unchanged server metadata, direct enrichment adds keys (changing raw digest) yet retry succeeds!
+        listMemberForUpgrade = incompleteMember
+        val unchangedReview = upgradedIncompleteManager.review()
+        assertFalse(
+            "Direct enrichment changes raw digest relative to incomplete origin/main baseline",
+            legacyIncompleteBaseline.digest().contentEquals(unchangedReview.digest()),
+        )
+        assertTrue(directEnrichCalls >= 1)
+        upgradedIncompleteManager.retry(legacyResetId, unchangedReview.digest())
+        assertEquals(DomainLifecyclePhase.COMMITTED, fIncomplete.state().attempt!!.phase)
+        assertEquals(0, fIncomplete.epoch)
+        assertTrue(fIncomplete.members.isEmpty())
     }
     @Test fun directGetFallbackRejectsDuplicateEpochsAndOverlongKeyLists() {
         val fullMember = initialMember()
