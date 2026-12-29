@@ -589,6 +589,7 @@ class PasswordRepository private constructor(context: Context, val account: Acco
         host: String = "chromesyncpasswords-pa.googleapis.com",
         beforeAttempt: (() -> Unit)? = null,
         remainingMillis: (() -> Long?)? = null,
+        onAttemptLaunch: ((Boolean) -> Unit)? = null,
     ): PasswordTransport {
         val auth = authManager(scope)
         val session = PasswordOAuthSession({ checkEnabled(); auth.requestAuthWithBackgroundResolution(false).auth }, auth::invalidateAuthToken)
@@ -598,12 +599,18 @@ class PasswordRepository private constructor(context: Context, val account: Acco
             rejectedToken = session::reject,
             beforeAttempt = beforeAttempt,
             remainingMillis = remainingMillis,
+            onAttemptLaunch = onAttemptLaunch,
         )
     }
     internal fun sharingTransport(
         beforeAttempt: (() -> Unit)? = null,
         remainingMillis: (() -> Long?)? = null,
-    ): PasswordTransport = authenticatedTransport(beforeAttempt = beforeAttempt, remainingMillis = remainingMillis)
+        onAttemptLaunch: ((Boolean) -> Unit)? = null,
+    ): PasswordTransport = authenticatedTransport(
+        beforeAttempt = beforeAttempt,
+        remainingMillis = remainingMillis,
+        onAttemptLaunch = onAttemptLaunch,
+    )
     internal fun sharingKeys(metadata: ByteArray, state: VaultState): VaultKeys = unlock(metadata, state.customKey, state.trustedVaultKeys)
     internal fun verifyWifiAccess() = checkEnabled()
     internal fun wifiDeviceRegistration(): DeviceTokenProvider = registration()

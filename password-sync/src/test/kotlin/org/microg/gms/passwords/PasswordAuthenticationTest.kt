@@ -19,12 +19,12 @@ class PasswordAuthenticationTest {
         val rejected = ArrayList<String>()
         var loads = 0
         val session = PasswordOAuthSession({ "synthetic-bearer-${++loads}" }, { rejected.add(it) })
+        fun client(): OkHttpClient = OkHttpClient.Builder().addInterceptor { chain ->
+            chain.proceed(chain.request().newBuilder().url(server.url(chain.request().url.encodedPath)).build())
+        }.build()
         fun transport(method: PasswordMethod = PasswordMethod.CREATE, refresh: Boolean = true): GooglePasswordTransport {
             // Only synthetic tokens are sent to a loopback HTTP server. Product host validation still runs.
-            val client = OkHttpClient.Builder().addInterceptor { chain ->
-                chain.proceed(chain.request().newBuilder().url(server.url(chain.request().url.encodedPath)).build())
-            }.build()
-            return GooglePasswordTransport(session::token, "https://${method.host}/".toHttpUrl(), client,
+            return GooglePasswordTransport(session::token, "https://${method.host}/".toHttpUrl(), client(),
                 if (refresh) session::reject else null)
         }
         fun request() = server.takeRequest(2, TimeUnit.SECONDS) ?: throw AssertionError("Missing request")
@@ -155,6 +155,85 @@ class PasswordAuthenticationTest {
             PasskeyApi(transport).snapshot("users/me/birthdays/synthetic-b1")
         }
         assertEquals("Expired exclusion snapshot must abort before fetching page 2", 1, f.server.requestCount)
+    }
+
+    @Test fun attemptLaunchTracksDefinitelyUnsentFailuresAcrossOwnerChecksAndAuthRetry() = Fixture().use { f ->
+        // 1. Owner check throwing VaultLockedException before attempt 0 never marks the attempt launched.
+        var launchedState = true
+        val lockedTransport = GooglePasswordTransport(
+            token = f.session::token,
+            endpoint = "https://${PasswordMethod.CREATE_WEBAUTHN.host}/".toHttpUrl(),
+            client = f.client(),
+            rejectedToken = f.session::reject,
+            beforeAttempt = { throw VaultLockedException() },
+            onAttemptLaunch = { launchedState = it },
+        )
+        assertThrows(VaultLockedException::class.java) {
+            lockedTransport.invoke(PasswordMethod.CREATE_WEBAUTHN, byteArrayOf())
+        }
+        assertFalse("Owner failure before send must report launched=false", launchedState)
+        assertEquals(0, f.server.requestCount)
+
+        // 2. Definite 401 on attempt 0 followed by AuthTokenUnavailableException on attempt 1 resets launched=false.
+        f.server.enqueue(MockResponse().setResponseCode(401))
+        var tokenCalls = 0
+        val retryTransitions = ArrayList<Boolean>()
+        val retryTokenFailSession = PasswordOAuthSession(
+            {
+                tokenCalls++
+                if (tokenCalls == 1) "synthetic-token-1" else throw AuthTokenUnavailableException()
+            },
+            { f.rejected.add(it) },
+        )
+        val retryTokenFailTransport = GooglePasswordTransport(
+            token = retryTokenFailSession::token,
+            endpoint = "https://${PasswordMethod.CREATE_WEBAUTHN.host}/".toHttpUrl(),
+            client = f.client(),
+            rejectedToken = retryTokenFailSession::reject,
+            onAttemptLaunch = { retryTransitions.add(it) },
+        )
+        assertThrows(AuthTokenUnavailableException::class.java) {
+            retryTokenFailTransport.invoke(PasswordMethod.CREATE_WEBAUTHN, byteArrayOf())
+        }
+        assertEquals(1, f.server.requestCount)
+        assertFalse("Token failure after definite 401 must end with launched=false", retryTransitions.last())
+
+        // 3. Definite 401 on attempt 0 followed by VaultLockedException in beforeAttempt on attempt 1 resets launched=false.
+        f.server.enqueue(MockResponse().setResponseCode(401))
+        var beforeCalls = 0
+        var lastLaunched = true
+        val retryLockTransport = GooglePasswordTransport(
+            token = f.session::token,
+            endpoint = "https://${PasswordMethod.CREATE_WEBAUTHN.host}/".toHttpUrl(),
+            client = f.client(),
+            rejectedToken = f.session::reject,
+            beforeAttempt = {
+                beforeCalls++
+                if (beforeCalls >= 3) throw VaultLockedException()
+            },
+            onAttemptLaunch = { lastLaunched = it },
+        )
+        assertThrows(VaultLockedException::class.java) {
+            retryLockTransport.invoke(PasswordMethod.CREATE_WEBAUTHN, byteArrayOf())
+        }
+        assertEquals(2, f.server.requestCount)
+        assertFalse("Owner check failure after definite 401 must end with launched=false", lastLaunched)
+
+        // 4. Ambiguous network disconnect after sending preserves launched=true for pending reconciliation.
+        f.server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
+        var disconnectLaunched = false
+        val disconnectTransport = GooglePasswordTransport(
+            token = f.session::token,
+            endpoint = "https://${PasswordMethod.CREATE_WEBAUTHN.host}/".toHttpUrl(),
+            client = f.client(),
+            rejectedToken = f.session::reject,
+            onAttemptLaunch = { disconnectLaunched = it },
+        )
+        val disconnectFailure = assertThrows(PasswordRpcException::class.java) {
+            disconnectTransport.invoke(PasswordMethod.CREATE_WEBAUTHN, byteArrayOf())
+        }
+        assertTrue(disconnectFailure.outcomeUnknown)
+        assertTrue("Ambiguous wire failure must keep launched=true", disconnectLaunched)
     }
 
     @Test fun disconnectedMutationHasAnUnknownOutcomeAndIsNotRetried() = Fixture().use { f ->

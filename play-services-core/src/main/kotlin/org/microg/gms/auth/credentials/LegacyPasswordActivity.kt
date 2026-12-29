@@ -21,6 +21,7 @@ import androidx.lifecycle.lifecycleScope
 import com.google.android.gms.R
 import com.google.android.gms.auth.api.credentials.Credential
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.microg.gms.cyclon.CyclonMaterialTheme
@@ -109,7 +110,7 @@ class LegacyPasswordActivity : PasswordOwnerActivity() {
                 requireOwner()
                 val value = request ?: throw SecurityException()
                 val guard = accountGuard(choice.account, choice.userId)
-                val result = withContext(Dispatchers.IO) {
+                val (result, pendingFill) = withContext(Dispatchers.IO) {
                     guard.checked {
                         LegacyPasswordRequests(this@LegacyPasswordActivity).recheck(value)
                         val repository = vault(choice.account, choice.userId)
@@ -122,11 +123,12 @@ class LegacyPasswordActivity : PasswordOwnerActivity() {
                                     ?: throw VaultLockedException()
                                 if (!MessageDigest.isEqual(original.encode(), current.data.encode())) throw ConflictException()
                                 val now = System.currentTimeMillis()
-                                runCatching {
+                                val responseIntent = Intent().putExtra(Credential.EXTRA_KEY, Credential.Builder(current.data.username)
+                                    .setPassword(current.data.password).setName(current.data.displayName).build())
+                                val markFill: () -> Unit = {
                                     repository.markFilled(current.id, current.data.username, current.data.password, now)
                                 }
-                                Intent().putExtra(Credential.EXTRA_KEY, Credential.Builder(current.data.username)
-                                    .setPassword(current.data.password).setName(current.data.displayName).build())
+                                responseIntent to markFill
                             }
                             LegacyPasswordRequests.SAVE -> {
                                 val original = choice.original?.let { PasswordData.decode(Proto.decode(it).one(1)) }
@@ -141,9 +143,9 @@ class LegacyPasswordActivity : PasswordOwnerActivity() {
                                 choice.account?.let { account ->
                                     runCatching { AccountCreationHistory.recordCreation(this@LegacyPasswordActivity, account.name, now) }
                                 }
-                                Intent()
+                                Intent() to null
                             }
-                            LegacyPasswordRequests.DELETE -> { repository.deleteIfUnchanged(choice.original ?: throw SecurityException()); Intent() }
+                            LegacyPasswordRequests.DELETE -> { repository.deleteIfUnchanged(choice.original ?: throw SecurityException()); Intent() to null }
                             else -> throw SecurityException()
                         }
                     }
@@ -151,7 +153,13 @@ class LegacyPasswordActivity : PasswordOwnerActivity() {
                 requireOwner()
                 LegacyPasswordRequests(this@LegacyPasswordActivity).recheck(value)
                 guard.check()
-                setResult(RESULT_OK, result); finish()
+                setResult(RESULT_OK, result)
+                if (pendingFill != null) {
+                    withContext(Dispatchers.IO + NonCancellable) {
+                        runCatching { guard.checked { pendingFill() } }
+                    }
+                }
+                finish()
             } catch (_: Exception) { finish() }
             finally { busy = false }
         }

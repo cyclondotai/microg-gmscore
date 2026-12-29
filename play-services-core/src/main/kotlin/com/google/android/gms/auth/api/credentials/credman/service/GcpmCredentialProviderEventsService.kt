@@ -68,8 +68,8 @@ open class GcpmCredentialProviderEventsService : Service() {
     internal open fun onRequestCompleted() = Unit
 
     private fun cancelActiveRequests() {
-        val snapshot = activeRequests.entries.toList()
-        for ((job, cancelled) in snapshot) {
+        // Iterate ConcurrentHashMap directly (avoid Collection.toList() single-element size/next race).
+        for ((job, cancelled) in activeRequests) {
             cancelled.set(true)
             job.cancel()
         }

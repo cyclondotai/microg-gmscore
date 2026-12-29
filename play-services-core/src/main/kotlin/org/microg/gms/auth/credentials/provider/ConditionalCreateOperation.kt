@@ -655,7 +655,8 @@ internal class AndroidConditionalCreateBackend(context: Context) : ConditionalCr
             remainingMillis = remainingMillis,
         )
         checkActive()
-        return PasskeyExclusions.contains(options.rp.id, excluded, existing)
+        return PasskeyExclusions.contains(options.rp.id, excluded, existing) ||
+            PasskeyExclusions.hasVisibleSameUser(options.rp.id, options.user.id, existing)
     }
 
     override fun createSyncedPasskey(
@@ -721,6 +722,7 @@ internal class AndroidConditionalCreateBackend(context: Context) : ConditionalCr
                 excluded = base.excludeList.orEmpty().map { it.id },
                 checkBeforeLaunch = verifyBeforeLaunch,
                 remainingMillis = remainingMillis,
+                rejectExistingSameUser = true,
             )
             checkActive()
             return registrationResponseJson

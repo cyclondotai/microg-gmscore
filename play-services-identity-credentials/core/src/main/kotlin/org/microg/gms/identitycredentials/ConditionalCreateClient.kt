@@ -35,11 +35,16 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 private const val CONDITIONAL_TAG = "IdentityCondCreate"
 private const val CONDITIONAL_CREATE_TIMEOUT_MS = 5_000L
 private const val BIND_FLAGS_GMS_EVENTS_SERVICE = Context.BIND_AUTO_CREATE or Context.BIND_ABOVE_CLIENT
+private const val BIND_IDLE = 0
+private const val BIND_IN_PROGRESS = 1
+private const val BIND_BOUND = 2
+private const val BIND_UNBOUND = 3
 
 class ConditionalCreateClient(
     private val context: Context,
@@ -82,10 +87,10 @@ class ConditionalCreateClient(
         val deadlineElapsedMs = elapsedRealtimeFn() + timeoutMs
         val isInternalProvider = eventsServiceComponent.packageName == context.packageName
         val settled = AtomicBoolean(false)
-        val boundFlag = AtomicBoolean(false)
+        val bindState = AtomicInteger(BIND_IDLE)
         val cancelHookRef = AtomicReference<IBinder?>(null)
         val failedOrCancelled = AtomicBoolean(false)
-        var timeoutJob: Job? = null
+        val timeoutJobRef = AtomicReference<Job?>(null)
 
         fun fireCancelHook() {
             val hook = cancelHookRef.getAndSet(null) ?: return
@@ -156,9 +161,17 @@ class ConditionalCreateClient(
         val callerBinder = callback.asBinder()
         val callerDeathRecipient = AtomicReference<IBinder.DeathRecipient?>(null)
 
+        fun releaseBinding() {
+            if (bindState.compareAndSet(BIND_IDLE, BIND_UNBOUND)) return
+            if (bindState.compareAndSet(BIND_BOUND, BIND_UNBOUND)) {
+                runCatching { unbindServiceFn(context, connection) }
+                    .onFailure { Log.d(CONDITIONAL_TAG, "Unbind failed for $eventsServiceComponent", it) }
+            }
+        }
+
         fun settle(status: Status, handle: CreateCredentialHandle?): Boolean {
             if (!settled.compareAndSet(false, true)) return false
-            timeoutJob?.cancel()
+            timeoutJobRef.getAndSet(null)?.cancel()
             callerDeathRecipient.getAndSet(null)?.let { recipient ->
                 runCatching { callerBinder.unlinkToDeath(recipient, 0) }
             }
@@ -174,10 +187,7 @@ class ConditionalCreateClient(
             }.onFailure {
                 Log.w(CONDITIONAL_TAG, "Failed to deliver conditional create callback", it)
             }.getOrDefault(false)
-            if (boundFlag.compareAndSet(true, false)) {
-                runCatching { unbindServiceFn(context, connection) }
-                    .onFailure { Log.d(CONDITIONAL_TAG, "Unbind failed for $eventsServiceComponent", it) }
-            }
+            releaseBinding()
             return deliveredToCaller
         }
 
@@ -268,41 +278,75 @@ class ConditionalCreateClient(
             settle(internalError("Caller process disconnected"), null)
         }
         try {
-            callerBinder.linkToDeath(deathRecipient, 0)
             callerDeathRecipient.set(deathRecipient)
+            callerBinder.linkToDeath(deathRecipient, 0)
         } catch (e: Exception) {
+            callerDeathRecipient.set(null)
             Log.w(CONDITIONAL_TAG, "Caller binder death registration failed before binding $eventsServiceComponent", e)
             settle(internalError("Caller process disconnected"), null)
             return
         }
-        if (settled.get()) return
+        if (!bindState.compareAndSet(BIND_IDLE, BIND_IN_PROGRESS)) return
+        if (settled.get()) {
+            bindState.set(BIND_UNBOUND)
+            return
+        }
 
         Log.d(CONDITIONAL_TAG, "Binding to conditional create events service: $eventsServiceComponent")
+        var bindThrew = false
         val bound = try {
-            boundFlag.set(true)
             bindServiceFn(context, bindIntent, connection, BIND_FLAGS_GMS_EVENTS_SERVICE)
         } catch (e: SecurityException) {
-            boundFlag.set(false)
+            bindThrew = true
             Log.w(CONDITIONAL_TAG, "SecurityException binding to $eventsServiceComponent", e)
             false
         } catch (e: Exception) {
-            boundFlag.set(false)
+            bindThrew = true
             Log.w(CONDITIONAL_TAG, "Exception binding to $eventsServiceComponent", e)
             false
         }
 
-        if (!bound) {
+        if (bindThrew) {
+            bindState.set(BIND_UNBOUND)
             settle(internalError("Failed to bind to remote service"), null)
             return
         }
 
+        // Per Android Context.bindService contract, both `true` and `false` return values
+        // register the ServiceConnection and require a matching unbindService() call.
+        if (!bindState.compareAndSet(BIND_IN_PROGRESS, BIND_BOUND)) {
+            releaseBinding()
+            return
+        }
+
+        if (!bound) {
+            settle(internalError("Failed to bind to remote service"), null)
+            releaseBinding()
+            return
+        }
+
+        if (settled.get()) {
+            releaseBinding()
+            return
+        }
+
         if (!settled.get()) {
-            timeoutJob = coroutineScope.launch {
+            val job = coroutineScope.launch {
                 delay(timeoutMs)
                 if (!settled.get()) {
                     Log.w(CONDITIONAL_TAG, "Conditional create timed out waiting for $eventsServiceComponent")
                     settle(internalError("Timed out waiting for provider response"), null)
                 }
+            }
+            timeoutJobRef.set(job)
+            job.invokeOnCompletion {
+                if (!settled.get()) {
+                    Log.w(CONDITIONAL_TAG, "Conditional create scope cancelled while waiting for $eventsServiceComponent")
+                    settle(internalError("Caller scope cancelled"), null)
+                }
+            }
+            if (settled.get()) {
+                timeoutJobRef.getAndSet(null)?.cancel()
             }
         }
     }

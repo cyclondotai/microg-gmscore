@@ -46,6 +46,7 @@ class GooglePasswordTransport(
     private val rejectedToken: ((String) -> Unit)? = null,
     private val beforeAttempt: (() -> Unit)? = null,
     private val remainingMillis: (() -> Long?)? = null,
+    private val onAttemptLaunch: ((Boolean) -> Unit)? = null,
 ) : PasswordTransport {
     private val client = client.newBuilder().followRedirects(false).followSslRedirects(false)
         .retryOnConnectionFailure(false).connectTimeout(15, TimeUnit.SECONDS)
@@ -75,6 +76,7 @@ class GooglePasswordTransport(
         val framed = ByteBuffer.allocate(5 + request.size).put(0).putInt(request.size).put(request).array()
         val url = endpoint.newBuilder().encodedPath("/${method.service}/${method.rpc}").build()
         repeat(2) { attempt ->
+            onAttemptLaunch?.invoke(false)
             checkBeforeSend()
             val authorization = token()
             val perCallTimeoutMs = checkBeforeSend()
@@ -83,6 +85,7 @@ class GooglePasswordTransport(
                 // A definite authentication refusal proves that the request had no effect.
                 // Transport failures and uncertain commit results are never replayed here.
                 if (failure.code != 16 || failure.outcomeUnknown || rejectedToken == null) throw failure
+                onAttemptLaunch?.invoke(false)
                 rejectedToken.invoke(authorization)
                 if (attempt != 0) throw failure
             }
@@ -105,6 +108,7 @@ class GooglePasswordTransport(
         } else {
             client
         }
+        onAttemptLaunch?.invoke(true)
         try {
             activeClient.newCall(call).execute().use { response ->
                 if (response.code == 401) throw PasswordRpcException(16, false)

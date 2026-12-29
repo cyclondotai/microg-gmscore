@@ -12,6 +12,7 @@ import androidx.credentials.provider.ProviderCreateCredentialRequest
 import androidx.credentials.provider.ProviderGetCredentialRequest
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -33,7 +34,7 @@ class PasswordProxyActivity : PasswordOwnerActivity() {
     override fun onOwnerAuthenticated() {
         lifecycleScope.launch {
             try {
-                val result = withContext(Dispatchers.IO) {
+                val (result, pendingFill) = withContext(Dispatchers.IO) {
                     val caller = PasswordCaller.from((get?.callingAppInfo ?: create?.callingAppInfo) ?: throw SecurityException())
                     val ticket = PasswordRequestTickets(this@PasswordProxyActivity).consume(intent.data, caller.identity, create != null)
                     if (ticket.realm !in caller.realms) throw SecurityException()
@@ -51,7 +52,7 @@ class PasswordProxyActivity : PasswordOwnerActivity() {
                         ticket.account?.let { account ->
                             runCatching { AccountCreationHistory.recordCreation(this@PasswordProxyActivity, account.name, now) }
                         }
-                        Intent().also { PendingIntentHandler.setCreateCredentialResponse(it, CreatePasswordResponse()) }
+                        Intent().also { PendingIntentHandler.setCreateCredentialResponse(it, CreatePasswordResponse()) } to null
                     } else {
                         val matcher = PasswordAffiliationMatcher(this@PasswordProxyActivity, repo)
                         val entry = repo.list().singleOrNull { it.id == ticket.tag && matcher.canFill(it.data, ticket.realm) }
@@ -59,15 +60,22 @@ class PasswordProxyActivity : PasswordOwnerActivity() {
                         if (get!!.credentialOptions.filterIsInstance<GetPasswordOption>().none {
                             it.allowedUserIds.isEmpty() || entry.data.username in it.allowedUserIds
                         }) throw SecurityException()
-                        runCatching {
+                        val responseIntent = Intent().also { PendingIntentHandler.setGetCredentialResponse(it,
+                            GetCredentialResponse(PasswordCredential(entry.data.username, entry.data.password))) }
+                        val markFill: () -> Unit = {
                             repo.markFilled(entry.id, entry.data.username, entry.data.password, now)
                         }
-                        Intent().also { PendingIntentHandler.setGetCredentialResponse(it,
-                            GetCredentialResponse(PasswordCredential(entry.data.username, entry.data.password))) }
+                        responseIntent to markFill
                     }
                 }
                 requireOwner()
-                setResult(RESULT_OK, result); finish()
+                setResult(RESULT_OK, result)
+                if (pendingFill != null) {
+                    withContext(Dispatchers.IO + NonCancellable) {
+                        runCatching { pendingFill() }
+                    }
+                }
+                finish()
             } catch (_: Exception) { fail() }
         }
     }

@@ -158,6 +158,7 @@ class SyncedPasskeyVault(context: Context, val account: Account, val accountId: 
         excluded: List<ByteArray> = emptyList(),
         checkBeforeLaunch: () -> Unit = verifyOwner,
         remainingMillis: (() -> Long?)? = null,
+        rejectExistingSameUser: Boolean = false,
     ) =
         LocalKeyManager.getInstance(context).withRecoveryAuthority(account.name, accountId) {
         checkBeforeLaunch(); verifyOwner(); checkRecoveryAuthority()
@@ -171,28 +172,34 @@ class SyncedPasskeyVault(context: Context, val account: Account, val accountId: 
             val old = session.state()
             val parent = PasswordApi.checkedParent(Proto.decode(metadata).string(1))
             if (old.pending != null || old.ownerMutation != null) throw PendingMutationException()
+            var trackingCreate = false
+            var launched = false
             val api = PasskeyApi(
                 repository.sharingTransport(
                     beforeAttempt = { checkBeforeLaunch(); verifyOwner(); check() },
                     remainingMillis = remainingMillis,
+                    onAttemptLaunch = { attemptLaunched -> if (trackingCreate) launched = attemptLaunched },
                 ),
             )
             val snapshot = api.snapshot(parent)
             val state = PasskeySnapshots.reconcile(old, parent, snapshot, keys, System.currentTimeMillis())
             val previous = state.records.map { PasskeyResourceCodec.read(it, keys) }
-            if (PasskeyExclusions.contains(specifics.rpId, excluded, previous)) throw ExcludedCredentialExistsException()
+            if (PasskeyExclusions.contains(specifics.rpId, excluded, previous) ||
+                (rejectExistingSameUser && PasskeyExclusions.hasVisibleSameUser(specifics.rpId, specifics.userId, previous))
+            ) {
+                throw ExcludedCredentialExistsException()
+            }
             val actual = specifics.withShadows(previous.filter { it.rpId == specifics.rpId &&
                 MessageDigest.isEqual(it.userId, specifics.userId) }.map { it.credentialId })
             val resource = PasskeyResourceCodec.write(actual, keys)
             session.saveState(PasskeyState(parent, state.records, state.fetchedMillis, resource, false, state.abandoned,
                 ownerHistory = state.ownerHistory))
-            var launched = false
             try {
                 checkBeforeLaunch(); verifyOwner(); check()
                 session.saveState(PasskeyState(parent, state.records, state.fetchedMillis, resource, true, state.abandoned,
                     ownerHistory = state.ownerHistory))
                 checkBeforeLaunch(); verifyOwner(); check()
-                launched = true
+                trackingCreate = true
                 val result = api.create(parent, resource, token)
                 val returned = PasskeyResourceCodec.read(result, keys)
                 if (!returned.sameRegistration(actual)) throw ProtocolException()
@@ -201,8 +208,8 @@ class SyncedPasskeyVault(context: Context, val account: Account, val accountId: 
                 session.saveState(PasskeyState(parent, state.records + listOf(result), System.currentTimeMillis(), abandoned = state.abandoned,
                     ownerHistory = state.ownerHistory))
             } catch (failure: Exception) {
-                // Clear pending if the write never launched, was aborted before sending an attempt (including
-                // before a 401 auth retry), or received a definite non-ambiguous rejection.
+                // Clear pending if no wire attempt was actually dispatched (including owner/token/deadline failure
+                // before attempt 0 or after a definite 401 before attempt 1) or on a definite non-ambiguous rejection.
                 if (!launched || failure is PreLaunchCancelledException || failure is PasswordRpcException && !failure.outcomeUnknown)
                     session.saveState(PasskeyState(parent, state.records, state.fetchedMillis, abandoned = state.abandoned,
                         ownerHistory = state.ownerHistory))

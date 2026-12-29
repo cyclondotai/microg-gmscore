@@ -1278,6 +1278,204 @@ class GcpmConditionalCreateTest {
         assertEquals(1, sharedBackend.notifyCount)
     }
 
+    @Test
+    fun callerDeathDuringBindUnbindsAfterBindCompletesAndScopeCancellationCleansUp() {
+        val gcpmEventsComponent = ComponentName(
+            app.packageName,
+            "com.google.android.gms.auth.api.credentials.credman.service.GcpmCredentialProviderEventsService",
+        )
+        val gcpmProvider = CredentialProviderInfo(
+            serviceComponent = ComponentName(
+                app.packageName,
+                "com.google.android.gms.auth.api.credentials.credman.service.PasswordAndPasskeyService",
+            ),
+            capabilities = listOf(CredentialProviderDiscovery.TYPE_PUBLIC_KEY_CREDENTIAL),
+            eventsServiceComponent = gcpmEventsComponent,
+            deviceSetupServiceComponent = null,
+            isPrimary = true,
+        )
+
+        // 1. Caller dies DURING bindServiceFn before Android finishes registering the connection:
+        // unbindServiceFn must NOT run prematurely during bindServiceFn, and MUST run exactly once after bind returns true.
+        val bindReturned = AtomicBoolean(false)
+        val unbindBeforeBindReturned = AtomicBoolean(false)
+        val unbindCount1 = AtomicInteger(0)
+        var capturedDeathRecipient: IBinder.DeathRecipient? = null
+        val deathDuringBindBinder = object : Binder() {
+            override fun linkToDeath(recipient: IBinder.DeathRecipient, flags: Int) {
+                capturedDeathRecipient = recipient
+            }
+        }
+        val deathDuringBindCallback = object : IIdentityCredentialCallbacks {
+            override fun asBinder(): IBinder = deathDuringBindBinder
+            override fun onCreateCredential(status: Status, handle: CreateCredentialHandle?, apiMetadata: ApiMetadata?) = Unit
+            override fun onGetCredential(status: Status?, handle: com.google.android.gms.identitycredentials.PendingGetCredentialHandle?, apiMetadata: ApiMetadata?) = Unit
+            override fun onRegister(status: Status?, response: com.google.android.gms.identitycredentials.RegistrationResponse?, apiMetadata: ApiMetadata?) = Unit
+            override fun onClearRegistry(status: Status?, response: com.google.android.gms.identitycredentials.ClearRegistryResponse?, apiMetadata: ApiMetadata?) = Unit
+            override fun onImportCredentials(status: Status?, handle: com.google.android.gms.identitycredentials.PendingImportCredentialsHandle?, apiMetadata: ApiMetadata?) = Unit
+            override fun onRegisterExport(status: Status?, response: com.google.android.gms.identitycredentials.RegisterExportResponse?, apiMetadata: ApiMetadata?) = Unit
+            override fun onCreateCredentialLegacy(status: Status?, response: CreateCredentialResponse?, apiMetadata: ApiMetadata?) = Unit
+            override fun onRegisterCreationOptions(status: Status?, response: com.google.android.gms.identitycredentials.RegisterCreationOptionsResponse?, apiMetadata: ApiMetadata?) = Unit
+            override fun onClearCredentialState(status: Status?, response: com.google.android.gms.identitycredentials.ClearCredentialStateResponse?, apiMetadata: ApiMetadata?) = Unit
+            override fun onSignalCredentialState(status: Status?, response: com.google.android.gms.identitycredentials.SignalCredentialStateResponse?, apiMetadata: ApiMetadata?) = Unit
+            override fun onClearExport(status: Status?, response: com.google.android.gms.identitycredentials.ClearExportResponse?, apiMetadata: ApiMetadata?) = Unit
+            override fun onImportCredentialsForDeviceSetup(status: Status?, response: com.google.android.gms.identitycredentials.ImportCredentialsForDeviceSetupResponse?, apiMetadata: ApiMetadata?) = Unit
+            override fun onExportCredentialsToDeviceSetup(status: Status?, response: com.google.android.gms.identitycredentials.ExportCredentialsToDeviceSetupResponse?, apiMetadata: ApiMetadata?) = Unit
+            override fun onGetCredentialTransferCapabilities(status: Status?, capabilities: com.google.android.gms.identitycredentials.CredentialTransferCapabilities?, apiMetadata: ApiMetadata?) = Unit
+            override fun onClearCreationOptions(status: Status?, response: com.google.android.gms.identitycredentials.ClearCreationOptionsResponse?, apiMetadata: ApiMetadata?) = Unit
+            override fun onGetCredentialInformation(status: Status?, response: com.google.android.gms.identitycredentials.CredentialInformationResponse?) = Unit
+        }
+        val owner1 = object : LifecycleOwner {
+            private val reg = LifecycleRegistry(this).apply { currentState = Lifecycle.State.RESUMED }
+            override val lifecycle: Lifecycle get() = reg
+        }
+        val api1 = IdentityCredentialApiServiceImpl(
+            context = app,
+            clientPackageName = "com.android.chrome",
+            lifecycle = owner1.lifecycle,
+            conditionalCreateClient = ConditionalCreateClient(
+                context = app,
+                providerLookup = { gcpmProvider },
+                bindServiceFn = { _, _, _, _ ->
+                    // Caller dies mid-bind before bindService returns true.
+                    requireNotNull(capturedDeathRecipient).binderDied()
+                    bindReturned.set(true)
+                    true
+                },
+                unbindServiceFn = { _, _ ->
+                    if (!bindReturned.get()) unbindBeforeBindReturned.set(true)
+                    unbindCount1.incrementAndGet()
+                },
+            ),
+        )
+        api1.createCredential(deathDuringBindCallback, buildRequest(validConditionalJson()), ApiMetadata.SKIP)
+        assertFalse("unbindService must not run before bindService returns", unbindBeforeBindReturned.get())
+        assertEquals("Binding must be unbound exactly once after bindService completes", 1, unbindCount1.get())
+
+        // 2. Lifecycle scope destruction while request is in flight must settle, unlink death recipient,
+        // fire per-request cancel hook, and unbind cleanly.
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val workerDone = CountDownLatch(1)
+        val persisted = AtomicBoolean(false)
+        val unlinked = AtomicBoolean(false)
+        val unbindCount2 = AtomicInteger(0)
+        val scopeStatus = AtomicInteger(-1)
+        val backend2 = FakeConditionalCreateBackend(
+            caller = defaultCaller,
+            lookupResult = ConditionalAccountLookup.Found(
+                ConditionalPasswordCandidate(account, "gaia-1", true, System.currentTimeMillis()),
+            ),
+            onCreateSyncedPasskey = { _, _, _, _, _, checkActive, _ ->
+                entered.countDown()
+                assertTrue(resume.await(5, TimeUnit.SECONDS))
+                checkActive()
+                persisted.set(true)
+                """{"id":"should-not-persist"}"""
+            },
+        )
+        val service2 = Robolectric.buildService(TestGcpmEventsService::class.java).create().get()
+        service2.injectedBackend = backend2
+        service2.dispatcherOverride = Dispatchers.IO
+        service2.onRequestFinished = { workerDone.countDown() }
+
+        val lifecycleOwner2 = object : LifecycleOwner {
+            val registry = LifecycleRegistry(this).apply { currentState = Lifecycle.State.RESUMED }
+            override val lifecycle: Lifecycle get() = registry
+        }
+        val scopeBinder = object : Binder() {
+            override fun linkToDeath(recipient: IBinder.DeathRecipient, flags: Int) = Unit
+            override fun unlinkToDeath(recipient: IBinder.DeathRecipient, flags: Int): Boolean {
+                unlinked.set(true)
+                return true
+            }
+        }
+        val scopeCallback = object : IIdentityCredentialCallbacks {
+            override fun asBinder(): IBinder = scopeBinder
+            override fun onCreateCredential(status: Status, handle: CreateCredentialHandle?, apiMetadata: ApiMetadata?) {
+                scopeStatus.set(status.statusCode)
+            }
+            override fun onGetCredential(status: Status?, handle: com.google.android.gms.identitycredentials.PendingGetCredentialHandle?, apiMetadata: ApiMetadata?) = Unit
+            override fun onRegister(status: Status?, response: com.google.android.gms.identitycredentials.RegistrationResponse?, apiMetadata: ApiMetadata?) = Unit
+            override fun onClearRegistry(status: Status?, response: com.google.android.gms.identitycredentials.ClearRegistryResponse?, apiMetadata: ApiMetadata?) = Unit
+            override fun onImportCredentials(status: Status?, handle: com.google.android.gms.identitycredentials.PendingImportCredentialsHandle?, apiMetadata: ApiMetadata?) = Unit
+            override fun onRegisterExport(status: Status?, response: com.google.android.gms.identitycredentials.RegisterExportResponse?, apiMetadata: ApiMetadata?) = Unit
+            override fun onCreateCredentialLegacy(status: Status?, response: CreateCredentialResponse?, apiMetadata: ApiMetadata?) = Unit
+            override fun onRegisterCreationOptions(status: Status?, response: com.google.android.gms.identitycredentials.RegisterCreationOptionsResponse?, apiMetadata: ApiMetadata?) = Unit
+            override fun onClearCredentialState(status: Status?, response: com.google.android.gms.identitycredentials.ClearCredentialStateResponse?, apiMetadata: ApiMetadata?) = Unit
+            override fun onSignalCredentialState(status: Status?, response: com.google.android.gms.identitycredentials.SignalCredentialStateResponse?, apiMetadata: ApiMetadata?) = Unit
+            override fun onClearExport(status: Status?, response: com.google.android.gms.identitycredentials.ClearExportResponse?, apiMetadata: ApiMetadata?) = Unit
+            override fun onImportCredentialsForDeviceSetup(status: Status?, response: com.google.android.gms.identitycredentials.ImportCredentialsForDeviceSetupResponse?, apiMetadata: ApiMetadata?) = Unit
+            override fun onExportCredentialsToDeviceSetup(status: Status?, response: com.google.android.gms.identitycredentials.ExportCredentialsToDeviceSetupResponse?, apiMetadata: ApiMetadata?) = Unit
+            override fun onGetCredentialTransferCapabilities(status: Status?, capabilities: com.google.android.gms.identitycredentials.CredentialTransferCapabilities?, apiMetadata: ApiMetadata?) = Unit
+            override fun onClearCreationOptions(status: Status?, response: com.google.android.gms.identitycredentials.ClearCreationOptionsResponse?, apiMetadata: ApiMetadata?) = Unit
+            override fun onGetCredentialInformation(status: Status?, response: com.google.android.gms.identitycredentials.CredentialInformationResponse?) = Unit
+        }
+        val api2 = IdentityCredentialApiServiceImpl(
+            context = app,
+            clientPackageName = "com.android.chrome",
+            lifecycle = lifecycleOwner2.lifecycle,
+            conditionalCreateClient = ConditionalCreateClient(
+                context = app,
+                providerLookup = { gcpmProvider },
+                bindServiceFn = { _, intent, conn, _ ->
+                    val binder = service2.onBind(intent) ?: return@ConditionalCreateClient false
+                    conn.onServiceConnected(gcpmEventsComponent, binder)
+                    true
+                },
+                // Do not call service2.onUnbind so this asserts per-request cancel hook + unbind directly.
+                unbindServiceFn = { _, _ -> unbindCount2.incrementAndGet() },
+                timeoutMs = 5_000L,
+            ),
+        )
+        api2.createCredential(scopeCallback, buildRequest(validConditionalJson()), ApiMetadata.SKIP)
+        assertTrue("Worker did not enter createSyncedPasskey", entered.await(5, TimeUnit.SECONDS))
+
+        // Destroy the API service lifecycle -> cancels lifecycleScope timeout job!
+        lifecycleOwner2.registry.currentState = Lifecycle.State.DESTROYED
+        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        resume.countDown()
+        assertTrue("Worker did not finish after lifecycle destruction", workerDone.await(5, TimeUnit.SECONDS))
+        assertEquals(CommonStatusCodes.INTERNAL_ERROR, scopeStatus.get())
+        assertTrue("Lifecycle cancellation must unlink caller death recipient", unlinked.get())
+        assertEquals("Lifecycle cancellation must unbind provider service once", 1, unbindCount2.get())
+        assertFalse("Lifecycle cancellation must abort worker before persistence", persisted.get())
+        assertEquals(0, backend2.notifyCount)
+    }
+
+    @Test
+    fun concurrentWorkerRemovalDuringOnUnbindAndOnDestroyNeverThrows() {
+        val service = Robolectric.buildService(TestGcpmEventsService::class.java).create().get()
+        service.dispatcherOverride = Dispatchers.IO
+        val bindIntent = Intent().putExtra(
+            "androidx.credentials.providerevents.service.EVENTS_SERVICE_PROVIDER_KEY",
+            "androidx.credentials.providerevents.playservices.CredentialEventsProviderPlayServices",
+        )
+        val binder = ICredentialProviderService.Stub.asInterface(requireNotNull(service.onBind(bindIntent)))
+        val callingApp = CallingAppInfoParcelable("com.android.chrome", listOf(ByteArray(32) { 1 }), "https://signin.ebay.com")
+
+        repeat(25) {
+            val done = CountDownLatch(1)
+            service.onRequestFinished = { done.countDown() }
+            service.injectedBackend = FakeConditionalCreateBackend(
+                caller = defaultCaller,
+                lookupResult = ConditionalAccountLookup.NotEligible(ConditionalCreateErrors.CODE_NO_RECENT_PASSWORD),
+            )
+            binder.onCreateCredentialRequest(
+                buildRequest(validConditionalJson()),
+                callingApp,
+                object : ICreateCredentialCallbacks.Stub() {
+                    override fun onSuccess() = Unit
+                    override fun onFailure(errorType: String?, errorMessage: String?) = Unit
+                    override fun onSuccessV2(response: CreateCredentialResponse?, pendingIntent: android.app.PendingIntent?) = Unit
+                },
+            )
+            service.onUnbind(bindIntent)
+            assertTrue(done.await(5, TimeUnit.SECONDS))
+        }
+        service.onDestroy()
+    }
+
     private fun assertFailure(outcome: ConditionalCreateOutcome, expectedType: String, expectedMessage: String) {
         assertTrue("Expected failure but got $outcome", outcome is ConditionalCreateOutcome.Failure)
         val failure = outcome as ConditionalCreateOutcome.Failure
