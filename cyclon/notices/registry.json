@@ -2221,6 +2221,40 @@
         "https://www.apache.org/licenses/LICENSE-2.0.txt"
       ]
     },
+    "org.bouncycastle:bcprov-jdk15to18:1.83": {
+      "licenses": [
+        "Bouncy Castle Licence"
+      ],
+      "texts": [
+        "bouncycastle-1.83.txt"
+      ],
+      "metadataSources": [
+        "https://www.bouncycastle.org/licence.html",
+        "https://github.com/bcgit/bc-java/tree/r1rv83"
+      ]
+    },
+    "org.chromium.net:cronet-bundled:500.1.0": {
+      "licenses": [
+        "BSD-3-Clause",
+        "Bundled third-party licenses (see notices)"
+      ],
+      "texts": [
+        "cronet-155-licenses.txt"
+      ],
+      "metadataSources": [
+        "https://dl.google.com/dl/android/maven2/org/chromium/net/cronet-bundled/500.1.0/cronet-bundled-500.1.0.pom"
+      ],
+      "nativeArtifacts": {
+        "jni/arm64-v8a/libcronet.155.0.8059.16.so": "a1e67b83633a7cd848d6e5b023c77a89c4536360ee9ddd1db58688fff43abe38",
+        "jni/armeabi-v7a/libcronet.155.0.8059.16.so": "5b7e2326be04e690548bd1fd85125b4a847b487a026ddf1c020075615f30c3c4",
+        "jni/x86/libcronet.155.0.8059.16.so": "5e8bae529f820f3a4071592b3df9611c2dc10d90e2366b35597d74973508d4cf",
+        "jni/x86_64/libcronet.155.0.8059.16.so": "c177e52f3dfcf8d89f42c15e30278a543f68a93aa181604c1621d39afc65026b"
+      },
+      "noticeSources": [
+        "https://dl.google.com/dl/android/maven2/org/chromium/net/cronet-bundled/500.1.0/cronet-bundled-500.1.0.aar (third_party_licenses.txt)",
+        "https://chromium.googlesource.com/chromium/src/+/eb81d1e9a7da2b5edae9a034166cbf1640ab8c55/"
+      ]
+    },
     "org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.9.22": {
       "licenses": [
         "Apache-2.0"
@@ -2388,32 +2422,6 @@
         "https://github.com/maplibre/maplibre-native/blob/android-v10.2.0/platform/android/LICENSE.md"
       ]
     },
-    "org.microg.gms:conscrypt-gmscore:2.5.2": {
-      "licenses": [
-        "Apache-2.0",
-        "OpenSSL and SSLeay",
-        "ISC"
-      ],
-      "texts": [
-        "Apache-2.0.txt",
-        "conscrypt-upstream-notice.txt",
-        "conscrypt-boringssl-license.txt"
-      ],
-      "metadataSources": [
-        "http://www.apache.org/licenses/LICENSE-2.0.txt"
-      ],
-      "nativeArtifacts": {
-        "jni/x86_64/libconscrypt_gmscore_jni.so": "c5e87955e7cae91077e923647366409ceb971adec6f323cadd220e45d9b378c7",
-        "jni/armeabi-v7a/libconscrypt_gmscore_jni.so": "bb376de7f607581871ebc63f38ca7e7892e6353f44136817da44a37dde2c012b",
-        "jni/x86/libconscrypt_gmscore_jni.so": "8eed8b01a43ab8ab257126bec35ee81847fd3496a0a463582bf04bef70f26335",
-        "jni/arm64-v8a/libconscrypt_gmscore_jni.so": "ba7d136832f6cb796757dfcca39d610a7016a3dda39ac606748da1a554f6f674"
-      },
-      "noticeSources": [
-        "https://github.com/microg/conscrypt-gmscore/tree/a0b6138cc7a62d31578bfb4abc3f6d482ba14b70",
-        "https://github.com/google/conscrypt/tree/2.5.2",
-        "https://boringssl.googlesource.com/boringssl/+/409ea2837deef434be575d6e790ecc93df9dc899/"
-      ]
-    },
     "org.microg:address-formatter:0.3.1": {
       "licenses": [
         "Apache-2.0"
@@ -2423,42 +2431,6 @@
       ],
       "metadataSources": [
         "http://www.apache.org/licenses/LICENSE-2.0.txt"
-      ]
-    },
-    "org.microg:cronet-common:102.5005.125": {
-      "licenses": [
-        "Apache-2.0"
-      ],
-      "texts": [
-        "Apache-2.0.txt"
-      ],
-      "metadataSources": [
-        "http://www.apache.org/licenses/LICENSE-2.0.txt"
-      ]
-    },
-    "org.microg:cronet-native:102.5005.125": {
-      "licenses": [
-        "Apache-2.0",
-        "BSD-3-Clause",
-        "Bundled third-party licenses (see notices)"
-      ],
-      "texts": [
-        "Apache-2.0.txt",
-        "cronet-102-licenses.txt"
-      ],
-      "metadataSources": [
-        "http://www.apache.org/licenses/LICENSE-2.0.txt"
-      ],
-      "nativeArtifacts": {
-        "jni/arm64-v8a/libcronet.102.0.5005.125.so": "06526d8e8ce75ce1f75beace0f7503d3a0f88f2b1d5606b019d56018859a8467",
-        "jni/armeabi-v7a/libcronet.102.0.5005.125.so": "95c6558df5d0bcdc28f9629e003efc32591b2236905afe2cc05ffe31c611fd54",
-        "jni/x86/libcronet.102.0.5005.125.so": "1cd35e26a94037fc835cb0e67a6e4ea495a8c2002c70e4c2a07d8f0527c44b51",
-        "jni/x86_64/libcronet.102.0.5005.125.so": "69d4da762d7fd03fbfe5fabad4b84c31c01904518fab396591a6dafe692616f4"
-      },
-      "noticeSources": [
-        "https://github.com/microg/cronet-build/tree/466561fdb8171825f8ab61e3ad89ef57ce3bf3d6",
-        "https://storage.googleapis.com/chromium-cronet/android/102.0.5005.125/Release/cronet/LICENSE",
-        "https://chromium.googlesource.com/chromium/src/+/c77ce0c0fc9ea1554d15ff6c72a7670268b128e4/"
       ]
     },
     "org.microg:wearable:0.1.1": {
@@ -2525,18 +2497,6 @@
       ],
       "metadataSources": [
         "http://www.apache.org/licenses/LICENSE-2.0.txt"
-      ]
-    },
-    "org.bouncycastle:bcprov-jdk15to18:1.83": {
-      "licenses": [
-        "Bouncy Castle Licence"
-      ],
-      "texts": [
-        "bouncycastle-1.83.txt"
-      ],
-      "metadataSources": [
-        "https://www.bouncycastle.org/licence.html",
-        "https://github.com/bcgit/bc-java/tree/r1rv83"
       ]
     }
   }

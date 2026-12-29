@@ -4,7 +4,7 @@
  */
 
 buildscript {
-    ext.cronetVersion = '102.5005.125'
+    ext.cronetVersion = '500.1.0'
     ext.wearableVersion = '0.1.1'
 
     ext.kotlinVersion = '1.9.22'

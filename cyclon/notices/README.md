@@ -23,23 +23,26 @@ paged. Inspect each built APK's notices asset as a separate packaging check.
 
 ## Native producer review
 
-The runtime AARs below contain 28 reviewed native members across four ABIs,
-including OpenCV's duplicate prefab members. Their notice bundles are absent
-from the AARs themselves. Registry provenance URLs are also included in About.
+The runtime AARs below contain 24 reviewed native members across four ABIs,
+including OpenCV's duplicate prefab members. Notice bundles omitted by upstream
+AARs are supplemented in `texts/`; Cronet `500.1.0` supplies `third_party_licenses.txt`
+directly inside its AAR. Registry provenance URLs are also included in About.
 
 | Runtime coordinate | Bundled notice input |
 | --- | --- |
 | `org.maplibre.gl:android-sdk:10.2.0` | `android-v10.2.0` core and Android notice bundles, source `d5fae9910d985f86f39e5d9f97249d5511b6b76a` |
-| `org.microg.gms:conscrypt-gmscore:2.5.2` | Producer `a0b6138cc7a62d31578bfb4abc3f6d482ba14b70` pins Conscrypt 2.5.2 and BoringSSL `409ea2837deef434be575d6e790ecc93df9dc899`; retain Conscrypt NOTICE and BoringSSL's complete license |
-| `org.microg:cronet-native:102.5005.125` | Producer `466561fdb8171825f8ab61e3ad89ef57ce3bf3d6` pins Chromium 102.0.5005.125 (`c77ce0c0fc9ea1554d15ff6c72a7670268b128e4`); retain that Chromium release's generated Cronet LICENSE |
+| `org.chromium.net:cronet-bundled:500.1.0` | Official Google Maven Chromium 155.0.8059.16 (`eb81d1e9a7da2b5edae9a034166cbf1640ab8c55`); retain the upstream `third_party_licenses.txt` shipped in the AAR |
 | `org.opencv:opencv:4.11.0` | Official 4.11.0 Android SDK notice collection plus shipped static dependencies and libc++ runtime notices, detailed below |
 | `androidx.camera:camera-core:1.3.0` | AndroidX Apache-2.0 declaration and the libyuv BSD notice for the image-processing JNI library |
 
 MapLibre uses the historical `LICENSE.mbgl-core.md` and
 `platform/android/LICENSE.md`, rather than a newer release's bundle. Cronet's
-producer packaging script omits the generated license; the supplemented file is
-[the official 102.0.5005.125 bundle](https://storage.googleapis.com/chromium-cronet/android/102.0.5005.125/Release/cronet/LICENSE).
-Its producer and pinned Chromium source URLs remain alongside the text.
+`third_party_licenses.txt` from the official
+[500.1.0 bundled AAR](https://dl.google.com/dl/android/maven2/org/chromium/net/cronet-bundled/500.1.0/cronet-bundled-500.1.0.pom)
+(Chromium `155.0.8059.16`) is extracted into `cronet-155-licenses.txt` alongside
+its pinned Chromium source URL.
+`ProviderInstaller` delegates directly to Android's platform Conscrypt APEX
+(`AndroidOpenSSL`) instead of bundling `conscrypt-gmscore`.
 These are producer-version notice matches, not a claim of reproducible builds or
 a complete transitive SBOM proved from every native binary.
 
