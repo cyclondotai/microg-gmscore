@@ -17,6 +17,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.os.Parcel
+import android.os.RemoteException
 import android.os.SystemClock
 import android.util.Log
 import com.google.android.gms.common.api.ApiMetadata
@@ -79,16 +80,59 @@ class ConditionalCreateClient(
         }
 
         val deadlineElapsedMs = elapsedRealtimeFn() + timeoutMs
+        val isInternalProvider = eventsServiceComponent.packageName == context.packageName
+        val settled = AtomicBoolean(false)
+        val boundFlag = AtomicBoolean(false)
+        val cancelHookRef = AtomicReference<IBinder?>(null)
+        val failedOrCancelled = AtomicBoolean(false)
+        var timeoutJob: Job? = null
+
+        fun fireCancelHook() {
+            val hook = cancelHookRef.getAndSet(null) ?: return
+            val data = Parcel.obtain()
+            try {
+                hook.transact(CredentialProviderDiscovery.TX_CANCEL_REQUEST, data, null, IBinder.FLAG_ONEWAY)
+            } catch (e: Exception) {
+                Log.d(CONDITIONAL_TAG, "Failed to signal per-request cancellation", e)
+            } finally {
+                data.recycle()
+            }
+        }
+
+        val requestLifecycleBinder = if (isInternalProvider) {
+            object : Binder() {
+                override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+                    if (code == CredentialProviderDiscovery.TX_REGISTER_CANCEL_HOOK) {
+                        val hook = data.readStrongBinder()
+                        reply?.writeNoException()
+                        if (hook != null) {
+                            cancelHookRef.set(hook)
+                            if (failedOrCancelled.get()) {
+                                fireCancelHook()
+                            }
+                        }
+                        return true
+                    }
+                    return super.onTransact(code, data, reply, flags)
+                }
+            }
+        } else {
+            null
+        }
+
         val enrichedCandidateQuery = Bundle(request.candidateQueryData).apply {
             putBundle(
                 CredentialProviderDiscovery.EXTRA_CALLING_APP_INFO,
                 buildCallingAppInfoBundle(context, clientPackageName, request.origin),
             )
-            if (eventsServiceComponent.packageName == context.packageName) {
+            if (isInternalProvider) {
                 putLong(
                     CredentialProviderDiscovery.EXTRA_CONDITIONAL_CREATE_DEADLINE_ELAPSED_MS,
                     deadlineElapsedMs,
                 )
+                requestLifecycleBinder?.let {
+                    putBinder(CredentialProviderDiscovery.EXTRA_CONDITIONAL_CREATE_REQUEST_LIFECYCLE, it)
+                }
             }
         }
         val enrichedRequest = CreateCredentialRequest(
@@ -108,11 +152,6 @@ class ConditionalCreateClient(
                 CredentialProviderDiscovery.EVENTS_SERVICE_PROVIDER_VALUE,
             )
 
-        val settled = AtomicBoolean(false)
-        val boundFlag = AtomicBoolean(false)
-        val isInternalProvider = eventsServiceComponent.packageName == context.packageName
-        var timeoutJob: Job? = null
-
         lateinit var connection: ServiceConnection
         val callerBinder = callback.asBinder()
         val callerDeathRecipient = AtomicReference<IBinder.DeathRecipient?>(null)
@@ -122,6 +161,12 @@ class ConditionalCreateClient(
             timeoutJob?.cancel()
             callerDeathRecipient.getAndSet(null)?.let { recipient ->
                 runCatching { callerBinder.unlinkToDeath(recipient, 0) }
+            }
+            if (!status.isSuccess) {
+                failedOrCancelled.set(true)
+                fireCancelHook()
+            } else {
+                cancelHookRef.set(null)
             }
             val deliveredToCaller = runCatching {
                 callback.onCreateCredential(status, handle, ApiMetadata.SKIP)
@@ -222,8 +267,13 @@ class ConditionalCreateClient(
             Log.w(CONDITIONAL_TAG, "Caller binder died while conditional create pending for $eventsServiceComponent")
             settle(internalError("Caller process disconnected"), null)
         }
-        if (runCatching { callerBinder.linkToDeath(deathRecipient, 0); true }.getOrDefault(false)) {
+        try {
+            callerBinder.linkToDeath(deathRecipient, 0)
             callerDeathRecipient.set(deathRecipient)
+        } catch (e: Exception) {
+            Log.w(CONDITIONAL_TAG, "Caller binder death registration failed before binding $eventsServiceComponent", e)
+            settle(internalError("Caller process disconnected"), null)
+            return
         }
         if (settled.get()) return
 

@@ -7,6 +7,7 @@ import android.content.Intent
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
+import android.os.Parcel
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
@@ -64,6 +65,8 @@ open class GcpmCredentialProviderEventsService : Service() {
     internal open fun isAuthorizedCallerUid(callingUid: Int): Boolean =
         callingUid == Process.myUid()
 
+    internal open fun onRequestCompleted() = Unit
+
     private fun cancelActiveRequests() {
         val snapshot = activeRequests.entries.toList()
         for ((job, cancelled) in snapshot) {
@@ -112,15 +115,54 @@ open class GcpmCredentialProviderEventsService : Service() {
             }
             val cancelled = AtomicBoolean(false)
             val jobRef = AtomicReference<Job?>(null)
-            val deathRecipient = IBinder.DeathRecipient {
+            fun cancelThisRequest() {
                 cancelled.set(true)
                 jobRef.get()?.cancel()
             }
+            val deathRecipient = IBinder.DeathRecipient { cancelThisRequest() }
             val callbackBinder = callback.asBinder()
             val linkedDeath = runCatching {
                 callbackBinder.linkToDeath(deathRecipient, 0)
                 true
             }.getOrDefault(false)
+
+            // Register a per-request cancel hook with ConditionalCreateClient so caller death or timeout
+            // cancels this exact request even when other clients keep this service bound (preventing onUnbind).
+            val lifecycleBinder = request.candidateQueryData.getBinder(
+                CredentialProviderDiscovery.EXTRA_CONDITIONAL_CREATE_REQUEST_LIFECYCLE,
+            )
+            if (lifecycleBinder != null) {
+                val cancelHook = object : Binder() {
+                    override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+                        if (code == CredentialProviderDiscovery.TX_CANCEL_REQUEST) {
+                            cancelThisRequest()
+                            return true
+                        }
+                        return super.onTransact(code, data, reply, flags)
+                    }
+                }
+                val regData = Parcel.obtain()
+                val regReply = Parcel.obtain()
+                val registered = try {
+                    regData.writeStrongBinder(cancelHook)
+                    regData.setDataPosition(0)
+                    lifecycleBinder.transact(CredentialProviderDiscovery.TX_REGISTER_CANCEL_HOOK, regData, regReply, 0)
+                    regReply.setDataPosition(0)
+                    regReply.readException()
+                    true
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to register per-request cancel hook; aborting request", e)
+                    false
+                } finally {
+                    regData.recycle()
+                    regReply.recycle()
+                }
+                if (!registered) {
+                    if (linkedDeath) runCatching { callbackBinder.unlinkToDeath(deathRecipient, 0) }
+                    onRequestCompleted()
+                    return
+                }
+            }
 
             fun checkActive() {
                 val activeJob = jobRef.get()
@@ -181,13 +223,18 @@ open class GcpmCredentialProviderEventsService : Service() {
                     if (linkedDeath) {
                         runCatching { callbackBinder.unlinkToDeath(deathRecipient, 0) }
                     }
+                    onRequestCompleted()
                 }
             }
             jobRef.set(job)
             activeRequests[job] = cancelled
             if (cancelled.get()) {
                 activeRequests.remove(job)
+                if (linkedDeath) {
+                    runCatching { callbackBinder.unlinkToDeath(deathRecipient, 0) }
+                }
                 job.cancel()
+                onRequestCompleted()
             } else {
                 job.start()
             }

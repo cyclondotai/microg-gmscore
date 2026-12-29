@@ -46,9 +46,13 @@ class SyncedPasskeyVault(context: Context, val account: Account, val accountId: 
         try { action(metadata, keys).also { check() } } finally { keys.destroy() }
     }
     fun parent(): String = keys { metadata, _ -> PasswordApi.checkedParent(Proto.decode(metadata).string(1)) }
-    fun list(refresh: Boolean = false): List<SyncedPasskey> {
+    fun list(
+        refresh: Boolean = false,
+        beforeAttempt: (() -> Unit)? = null,
+        remainingMillis: (() -> Long?)? = null,
+    ): List<SyncedPasskey> {
         check()
-        if (refresh) refresh()
+        if (refresh) refresh(beforeAttempt = beforeAttempt, remainingMillis = remainingMillis)
         return keys { metadata, keys -> store.locked { session ->
             val state = session.state()
             if (state.parent == null) return@locked emptyList()
@@ -58,13 +62,20 @@ class SyncedPasskeyVault(context: Context, val account: Account, val accountId: 
             SyncedPasskey.visible(state.records.filter { Proto.decode(it).string(1) !in denied }.map { PasskeyResourceCodec.read(it, keys) })
         } }
     }
-    fun refresh() {
+    fun refresh(
+        beforeAttempt: (() -> Unit)? = null,
+        remainingMillis: (() -> Long?)? = null,
+    ) {
         check()
+        beforeAttempt?.invoke()
         // Password metadata/registration already has the account's owner opt-in. Do not initialize a new vault here.
         keys { metadata, keys -> store.locked { session ->
+            beforeAttempt?.invoke()
             val parent = PasswordApi.checkedParent(Proto.decode(metadata).string(1))
             session.state().ownerMutation?.let { if (it.accountId != accountId) throw VaultLockedException() }
-            val records = PasskeyApi(repository.sharingTransport()).snapshot(parent)
+            val records = PasskeyApi(
+                repository.sharingTransport(beforeAttempt = beforeAttempt, remainingMillis = remainingMillis),
+            ).snapshot(parent)
             val replacement = PasskeySnapshots.reconcile(session.state(), parent, records, keys, System.currentTimeMillis())
             check(); session.saveState(replacement)
         } }

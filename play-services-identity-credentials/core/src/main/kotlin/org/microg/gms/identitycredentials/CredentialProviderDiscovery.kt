@@ -52,6 +52,10 @@ object CredentialProviderDiscovery {
     const val EXTRA_CREDENTIAL_REQUEST_SIGNING_INFO = "androidx.credentials.provider.extra.CREDENTIAL_REQUEST_SIGNING_INFO"
     const val EXTRA_CONDITIONAL_CREATE_DEADLINE_ELAPSED_MS =
         "org.microg.gms.identitycredentials.EXTRA_CONDITIONAL_CREATE_DEADLINE_ELAPSED_MS"
+    const val EXTRA_CONDITIONAL_CREATE_REQUEST_LIFECYCLE =
+        "org.microg.gms.identitycredentials.EXTRA_CONDITIONAL_CREATE_REQUEST_LIFECYCLE"
+    const val TX_REGISTER_CANCEL_HOOK = android.os.IBinder.FIRST_CALL_TRANSACTION + 100
+    const val TX_CANCEL_REQUEST = android.os.IBinder.FIRST_CALL_TRANSACTION + 101
 
     private const val TAG_CREDENTIAL_PROVIDER = "credential-provider"
     private const val TAG_CAPABILITIES = "capabilities"

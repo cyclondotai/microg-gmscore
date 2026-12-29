@@ -130,6 +130,33 @@ class PasswordAuthenticationTest {
         assertEquals(1, f.server.requestCount)
     }
 
+    @Test fun passkeySnapshotPaginationAbortsBeforeNextPageWhenDeadlineExpires() = Fixture().use { f ->
+        var remaining = 2_000L
+        var pageCount = 0
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            pageCount++
+            val response = chain.proceed(chain.request().newBuilder().url(f.server.url(chain.request().url.encodedPath)).build())
+            if (pageCount == 1) remaining = 0L // Deadline expires while processing page 1.
+            response
+        }.build()
+        val transport = GooglePasswordTransport(
+            token = f.session::token,
+            endpoint = "https://${PasswordMethod.LIST_WEBAUTHN.host}/".toHttpUrl(),
+            client = client,
+            rejectedToken = f.session::reject,
+            beforeAttempt = { if (remaining <= 0L) throw PreLaunchCancelledException("expired") },
+            remainingMillis = { remaining },
+        )
+        val page1 = Proto.field(2, "page-2-token".toByteArray())
+        f.server.enqueue(success(page1))
+        f.server.enqueue(success(byteArrayOf()))
+
+        assertThrows(PreLaunchCancelledException::class.java) {
+            PasskeyApi(transport).snapshot("users/me/birthdays/synthetic-b1")
+        }
+        assertEquals("Expired exclusion snapshot must abort before fetching page 2", 1, f.server.requestCount)
+    }
+
     @Test fun disconnectedMutationHasAnUnknownOutcomeAndIsNotRetried() = Fixture().use { f ->
         f.server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
         val failure = assertThrows(PasswordRpcException::class.java) {

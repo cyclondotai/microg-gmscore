@@ -199,6 +199,8 @@ internal interface ConditionalCreateBackend {
     fun hasExcludedCredential(
         candidate: ConditionalPasswordCandidate,
         options: PublicKeyCredentialCreationOptions,
+        checkActive: () -> Unit = {},
+        remainingMillis: () -> Long? = { null },
     ): Boolean
     fun isVaultReady(candidate: ConditionalPasswordCandidate): Boolean
     fun createSyncedPasskey(
@@ -316,7 +318,7 @@ internal class ConditionalCreateOperation(
 
         checkActive()
         val excludedExists = try {
-            backend.hasExcludedCredential(candidate, options)
+            backend.hasExcludedCredential(candidate, options, checkActive, remainingMillis)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -637,11 +639,22 @@ internal class AndroidConditionalCreateBackend(context: Context) : ConditionalCr
     override fun hasExcludedCredential(
         candidate: ConditionalPasswordCandidate,
         options: PublicKeyCredentialCreationOptions,
+        checkActive: () -> Unit,
+        remainingMillis: () -> Long?,
     ): Boolean {
         val excluded = options.excludeList.orEmpty().map { it.id }
         if (excluded.isEmpty()) return false
+        checkActive()
         val vault = SyncedPasskeyVault(context, candidate.account, candidate.accountId)
-        val existing = vault.list(refresh = true)
+        val existing = vault.list(
+            refresh = true,
+            beforeAttempt = {
+                checkActive()
+                vault.check()
+            },
+            remainingMillis = remainingMillis,
+        )
+        checkActive()
         return PasskeyExclusions.contains(options.rp.id, excluded, existing)
     }
 
