@@ -6,9 +6,9 @@
 apply plugin: 'com.android.library'
 
 dependencies {
-    implementation "org.microg.gms:conscrypt-gmscore:2.5.2"
     implementation "androidx.annotation:annotation:$annotationVersion"
     implementation project(":play-services-base-core")
+    testImplementation 'junit:junit:4.13.2'
 }
 
 android {
@@ -21,6 +21,10 @@ android {
         versionName version
         minSdkVersion androidMinSdk
         targetSdkVersion androidTargetSdk
+    }
+
+    testOptions {
+        unitTests.returnDefaultValues = true
     }
 
     compileOptions {

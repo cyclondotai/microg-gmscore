@@ -3,18 +3,248 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import org.objectweb.asm.ClassReader
+import org.objectweb.asm.ClassVisitor
+import org.objectweb.asm.ClassWriter
+import org.objectweb.asm.MethodVisitor
+import org.objectweb.asm.Opcodes
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+
 apply plugin: 'com.android.library'
 apply plugin: 'maven-publish'
 apply plugin: 'signing'
 
+configurations {
+    cronetUpstream {
+        transitive = false
+    }
+}
+
+// Public cronet-api classes delegated to the calling app's ClassLoader by Dynamite's
+// FilteredClassLoader (matching ModuleDescriptor.MERGED_CLASSES). Stripping them from
+// org.chromium.net:cronet prevents ART AOT mismatches against third-party apps that bundle
+// their own cronet-api, while keeping all implementation classes (org.chromium.net.impl.*,
+// org.chromium.net.internal.*, org.chromium.net.Android*, org.chromium.net.zz*, etc.).
+def cronetPublicApiTopLevel = [
+        'ApiVersion',
+        'BidirectionalStream',
+        'CallbackException',
+        'ConnectionMigrationOptions',
+        'CronetEngine',
+        'CronetException',
+        'CronetProvider',
+        'DnsOptions',
+        'ExperimentalBidirectionalStream',
+        'ExperimentalCronetEngine',
+        'ExperimentalOptionsTranslator',
+        'ExperimentalUrlRequest',
+        'HttpFlagsForApi',
+        'ICronetEngineBuilder',
+        'InlineExecutionProhibitedException',
+        'NetworkException',
+        'NetworkQualityRttListener',
+        'NetworkQualityThroughputListener',
+        'Proxy',
+        'ProxyOptions',
+        'QuicException',
+        'QuicOptions',
+        'RequestFinishedInfo',
+        'UploadDataProvider',
+        'UploadDataProviders',
+        'UploadDataSink',
+        'UrlRequest',
+        'UrlResponseInfo',
+]
+
+abstract class PrepareCronetImplJarTask extends DefaultTask {
+    @InputFiles
+    @PathSensitive(PathSensitivity.NONE)
+    abstract ConfigurableFileCollection getUpstreamAars()
+
+    @Input
+    abstract ListProperty<String> getPublicApiTopLevel()
+
+    @OutputFile
+    abstract RegularFileProperty getOutputJar()
+
+    static boolean isPublicApiClass(String name, List<String> topLevel) {
+        if (name.startsWith('org/chromium/net/apihelpers/')) return true
+        for (String cls : topLevel) {
+            if (name == "org/chromium/net/${cls}.class"
+                    || name.startsWith("org/chromium/net/${cls}\$")
+                    || name == "org/chromium/net/${cls}-IA.class") {
+                return true
+            }
+        }
+        return false
+    }
+
+    @TaskAction
+    void prepare() {
+        File aarFile = upstreamAars.singleFile
+        File outFile = outputJar.get().asFile
+        outFile.parentFile.mkdirs()
+
+        List<String> apiTopLevel = publicApiTopLevel.get()
+        int retargetedInitRef = 0
+        int retargetedCloseSource = 0
+        int retargetedProxyCalls = 0
+
+        def proxyReflectMethods = [
+                'org/chromium/net/ProxyOptions#getProxyList#()Ljava/util/List;'                      : '(Lorg/chromium/net/ProxyOptions;)Ljava/util/List;',
+                'org/chromium/net/Proxy#getScheme#()I'                                               : '(Lorg/chromium/net/Proxy;)I',
+                'org/chromium/net/Proxy#getHost#()Ljava/lang/String;'                                : '(Lorg/chromium/net/Proxy;)Ljava/lang/String;',
+                'org/chromium/net/Proxy#getPort#()I'                                                 : '(Lorg/chromium/net/Proxy;)I',
+                'org/chromium/net/Proxy#getExecutor#()Ljava/util/concurrent/Executor;'               : '(Lorg/chromium/net/Proxy;)Ljava/util/concurrent/Executor;',
+                'org/chromium/net/Proxy#getCallback#()Lorg/chromium/net/Proxy$HttpConnectCallback;'  : '(Lorg/chromium/net/Proxy;)Lorg/chromium/net/Proxy$HttpConnectCallback;',
+        ]
+
+        new ZipFile(aarFile).withCloseable { aarZip ->
+            ZipEntry classesEntry = aarZip.getEntry('classes.jar')
+            if (classesEntry == null) {
+                throw new GradleException("Missing classes.jar in ${aarFile}")
+            }
+            File tmpClasses = new File(temporaryDir, 'upstream-classes.jar')
+            aarZip.getInputStream(classesEntry).withCloseable { ins ->
+                tmpClasses.withOutputStream { outs -> outs << ins }
+            }
+
+            new ZipFile(tmpClasses).withCloseable { inJar ->
+                new ZipOutputStream(outFile.newOutputStream()).withCloseable { outZip ->
+                    inJar.entries().each { entry ->
+                        if (entry.isDirectory()) return
+                        String name = entry.name
+                        if (isPublicApiClass(name, apiTopLevel)) return
+
+                        byte[] bytes = inJar.getInputStream(entry).bytes
+                        // Visit every kept class so ABI and cross-classloader rewrites cover the
+                        // entire module and fail fast if upstream moves or adds call sites:
+                        // 1. Upstream R8 merges cronet-api + cronet-impl in org.chromium.net:cronet:500.1.0
+                        //    and lifts two impl-defined methods onto newer API superclasses that older
+                        //    caller APKs (e.g. eBay) do not declare. Retarget them to the impl classes
+                        //    that define those methods.
+                        // 2. VersionSafeProxyOptions and AndroidProxyOptions invoke package-private
+                        //    getters on ProxyOptions/Proxy (loaded from the caller app's ClassLoader).
+                        //    Route them through ProxyOptionsReflect so split ClassLoaders do not throw
+                        //    IllegalAccessError.
+                        if (name.endsWith('.class')) {
+                            ClassReader cr = new ClassReader(bytes)
+                            ClassWriter cw = new ClassWriter(0)
+                            boolean modified = false
+                            ClassVisitor cv = new ClassVisitor(Opcodes.ASM9, cw) {
+                                @Override
+                                MethodVisitor visitMethod(int access, String mName, String desc, String sig, String[] ex) {
+                                    MethodVisitor mv = super.visitMethod(access, mName, desc, sig, ex)
+                                    return new MethodVisitor(Opcodes.ASM9, mv) {
+                                        @Override
+                                        void visitMethodInsn(int opcode, String owner, String mn, String md, boolean itf) {
+                                            if (owner == 'org/chromium/net/ICronetEngineBuilder'
+                                                    && mn == 'getLogCronetInitializationRef' && md == '()J') {
+                                                retargetedInitRef++
+                                                modified = true
+                                                super.visitMethodInsn(opcode, 'org/chromium/net/impl/CronetEngineBuilderImpl', mn, md, false)
+                                                return
+                                            }
+                                            if (owner == 'org/chromium/net/QuicException'
+                                                    && mn == 'getConnectionCloseSource' && md == '()I') {
+                                                retargetedCloseSource++
+                                                modified = true
+                                                super.visitMethodInsn(opcode, 'org/chromium/net/impl/zzem', mn, md, false)
+                                                return
+                                            }
+                                            String proxyDesc = proxyReflectMethods["${owner}#${mn}#${md}"]
+                                            if (proxyDesc != null) {
+                                                retargetedProxyCalls++
+                                                modified = true
+                                                super.visitMethodInsn(Opcodes.INVOKESTATIC, 'org/chromium/net/impl/ProxyOptionsReflect', mn, proxyDesc, false)
+                                                return
+                                            }
+                                            super.visitMethodInsn(opcode, owner, mn, md, itf)
+                                        }
+                                    }
+                                }
+                            }
+                            cr.accept(cv, 0)
+                            if (modified) {
+                                bytes = cw.toByteArray()
+                            }
+                        }
+
+                        ZipEntry outEntry = new ZipEntry(name)
+                        outEntry.time = 0L
+                        outZip.putNextEntry(outEntry)
+                        outZip.write(bytes)
+                        outZip.closeEntry()
+                    }
+                }
+            }
+        }
+
+        if (retargetedInitRef != 2 || retargetedCloseSource != 2 || retargetedProxyCalls != 14) {
+            throw new GradleException(
+                    "Unexpected Cronet ABI retarget counts (initRef=${retargetedInitRef}, closeSource=${retargetedCloseSource}, proxyCalls=${retargetedProxyCalls}; expected 2, 2, 14); review upstream cronet bytecode.")
+        }
+    }
+}
+
+def stripCronetApiClasses = tasks.register('stripCronetApiClasses', PrepareCronetImplJarTask) {
+    upstreamAars.from(configurations.cronetUpstream)
+    publicApiTopLevel.set(cronetPublicApiTopLevel)
+    outputJar.set(layout.buildDirectory.file("generated/cronet-impl/cronet-impl-stripped-${cronetVersion}.jar"))
+}
+
+abstract class CronetTestArgsProvider implements CommandLineArgumentProvider {
+    @InputFile
+    @PathSensitive(PathSensitivity.NONE)
+    abstract RegularFileProperty getStrippedJar()
+
+    @InputFiles
+    @PathSensitive(PathSensitivity.NONE)
+    abstract ConfigurableFileCollection getUpstreamAars()
+
+    @Input
+    abstract ListProperty<String> getPublicApiTopLevel()
+
+    @Override
+    Iterable<String> asArguments() {
+        return [
+                "-Dcronet.stripped.jar=${strippedJar.get().asFile.absolutePath}",
+                "-Dcronet.upstream.aar=${upstreamAars.singleFile.absolutePath}",
+                "-Dcronet.public.api.top.level=${publicApiTopLevel.get().join(',')}",
+        ]
+    }
+}
+
+tasks.withType(Test).configureEach {
+    def argsProvider = objects.newInstance(CronetTestArgsProvider)
+    argsProvider.strippedJar.set(stripCronetApiClasses.flatMap { it.outputJar })
+    argsProvider.upstreamAars.from(configurations.cronetUpstream)
+    argsProvider.publicApiTopLevel.set(cronetPublicApiTopLevel)
+    jvmArgumentProviders.add(argsProvider)
+}
+
 dependencies {
-    // TODO: Embedding the API causes random crashes as the Android AOT compiler will link the native implementation to
-    // out API classes even if embedded by a third-party app that comes with their own API classes.
-    // Need to find a better way to disable AOT for Cronet. Could be by packaging cronet as it's own apk that is
-    // embedded in the main APK but only loaded at runtime so that the AOT compiler has no way to become active.
-    // implementation("org.microg:cronet-api:$cronetVersion")
-    implementation("org.microg:cronet-common:$cronetVersion")
-    implementation("org.microg:cronet-native:$cronetVersion")
+    cronetUpstream("org.chromium.net:cronet:$cronetVersion")
+
+    // Compile against full upstream cronet (public API + impl) without packaging public API classes.
+    compileOnly("org.chromium.net:cronet:$cronetVersion")
+    implementation(files(stripCronetApiClasses.flatMap { it.outputJar }))
+    // Pull native libcronet.155.0.8059.16.so + NativeCronetProviderSentinel + upstream notices from
+    // official Google Maven cronet-bundled while excluding the unstripped cronet/transitional AARs.
+    implementation("org.chromium.net:cronet-bundled:$cronetVersion") {
+        exclude group: 'org.chromium.net', module: 'cronet'
+        exclude group: 'org.chromium.net', module: 'cronet-embedded'
+        exclude group: 'org.chromium.net', module: 'cronet-api'
+        exclude group: 'org.chromium.net', module: 'cronet-common'
+        exclude group: 'org.chromium.net', module: 'cronet-fallback'
+        exclude group: 'org.chromium.net', module: 'cronet-shared'
+        exclude group: 'org.chromium.net', module: 'httpengine-native-provider'
+    }
+
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation("org.chromium.net:cronet:$cronetVersion")
 }
 
 android {
@@ -25,8 +255,13 @@ android {
 
     defaultConfig {
         versionName version
-        minSdkVersion androidMinSdk
+        // Official org.chromium.net:cronet-bundled:500.1.0 declares minSdkVersion 24.
+        minSdkVersion 24
         targetSdkVersion androidTargetSdk
+    }
+
+    testOptions {
+        unitTests.returnDefaultValues = true
     }
 
     lintOptions {
