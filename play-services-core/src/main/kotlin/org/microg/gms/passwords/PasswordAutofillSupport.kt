@@ -296,8 +296,8 @@ internal fun saveAutofillCredential(
     val old = repo.list().singleOrNull {
         !it.data.blocked && it.data.matchesRealmAuthority(realm) && it.data.username == username
     }
-    val data = old?.data?.withPassword(password, nowMillis) ?: PasswordData.create(
+    val data = (old?.data?.withPassword(password, nowMillis) ?: PasswordData.create(
         realm, realm, username, password, nowMillis
-    )
+    )).withLastUsed(nowMillis)
     repo.upsertAutomatic(Proto.field(1, data.encode()))
 }

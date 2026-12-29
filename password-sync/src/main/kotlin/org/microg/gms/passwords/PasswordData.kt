@@ -42,6 +42,8 @@ class PasswordData private constructor(private val proto: Proto) {
     fun withPassword(value: String, nowMillis: Long): PasswordData = if (value == password) this else PasswordData(
         proto.replace(8, value.toByteArray(Charsets.UTF_8)).replace(19, null)
             .replaceInteger(20, windowsMicros(nowMillis)))
+    fun withLastUsed(nowMillis: Long): PasswordData = PasswordData(proto.replaceInteger(18, windowsMicros(nowMillis)))
+    fun withLastFilled(nowMillis: Long): PasswordData = PasswordData(proto.replaceInteger(28, windowsMicros(nowMillis)))
     /** An owner identity edit retains notes and future fields, but updates both web authorities. */
     fun withIdentity(url: String, username: String): PasswordData {
         if (username.length > 100_000) throw ProtocolException()

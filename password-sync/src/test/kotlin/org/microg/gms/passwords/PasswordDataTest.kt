@@ -119,5 +119,15 @@ class PasswordDataTest {
         assertEquals(filledWinMicros, updated.lastFilledWindowsMicros)
         assertEquals(usedMillis, updated.lastUsedMillis)
         assertEquals(filledMillis, updated.lastFilledMillis)
+
+        val mutated = PasswordData.decode(Proto.decode(base.encode()).replace(500, byteArrayOf(7, 8)).encode())
+            .withLastUsed(usedMillis)
+            .withLastFilled(filledMillis)
+        assertEquals(usedWinMicros, mutated.lastUsedWindowsMicros)
+        assertEquals(filledWinMicros, mutated.lastFilledWindowsMicros)
+        assertEquals(usedMillis, mutated.lastUsedMillis)
+        assertEquals(filledMillis, mutated.lastFilledMillis)
+        assertArrayEquals(byteArrayOf(7, 8), Proto.decode(mutated.encode()).one(500))
+        assertEquals(base.tag(), mutated.tag())
     }
 }

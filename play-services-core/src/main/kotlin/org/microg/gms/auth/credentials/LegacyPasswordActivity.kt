@@ -121,14 +121,20 @@ class LegacyPasswordActivity : PasswordOwnerActivity() {
                                 val current = repository.list().singleOrNull { it.id == original.tag() && matcher.canFill(it.data, value.realm) }
                                     ?: throw VaultLockedException()
                                 if (!MessageDigest.isEqual(original.encode(), current.data.encode())) throw ConflictException()
+                                val now = System.currentTimeMillis()
+                                runCatching {
+                                    repository.upsert(Proto.field(1, current.data.withLastUsed(now).withLastFilled(now).encode()))
+                                }
                                 Intent().putExtra(Credential.EXTRA_KEY, Credential.Builder(current.data.username)
                                     .setPassword(current.data.password).setName(current.data.displayName).build())
                             }
                             LegacyPasswordRequests.SAVE -> {
                                 val original = choice.original?.let { PasswordData.decode(Proto.decode(it).one(1)) }
-                                val updated = (original?.withPassword(value.password!!, System.currentTimeMillis()) ?: PasswordData.create(
-                                    value.realm, value.realm, value.username!!, value.password!!, System.currentTimeMillis()))
+                                val now = System.currentTimeMillis()
+                                val updated = (original?.withPassword(value.password!!, now) ?: PasswordData.create(
+                                    value.realm, value.realm, value.username!!, value.password!!, now))
                                     .withDisplayName(value.displayName.orEmpty())
+                                    .withLastUsed(now)
                                 val replacement = Proto.field(1, updated.encode())
                                 if (choice.original == null) repository.insertIfAbsent(replacement)
                                 else repository.editIfUnchanged(choice.original, replacement)

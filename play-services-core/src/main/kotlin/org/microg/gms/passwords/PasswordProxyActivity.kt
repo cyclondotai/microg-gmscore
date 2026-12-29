@@ -40,12 +40,13 @@ class PasswordProxyActivity : PasswordOwnerActivity() {
                     val repo: PasswordVault = ticket.account?.let { PasswordRepository(this@PasswordProxyActivity, it) }
                         ?: DevicePasswordVault(this@PasswordProxyActivity)
                     val creating = create
+                    val now = System.currentTimeMillis()
                     if (creating != null) {
                         val request = creating.callingRequest as? CreatePasswordRequest ?: throw SecurityException()
                         // Preserve fields and identity of an existing exact facet/username record.
                         val existing = repo.list().singleOrNull { it.data.matchesRealmAuthority(ticket.realm) && it.data.username == request.id }
-                        val data = existing?.data?.withPassword(request.password, System.currentTimeMillis()) ?: PasswordData.create(
-                            ticket.realm, ticket.realm, request.id, request.password, System.currentTimeMillis())
+                        val data = (existing?.data?.withPassword(request.password, now) ?: PasswordData.create(
+                            ticket.realm, ticket.realm, request.id, request.password, now)).withLastUsed(now)
                         repo.upsert(Proto.field(1, data.encode()))
                         Intent().also { PendingIntentHandler.setCreateCredentialResponse(it, CreatePasswordResponse()) }
                     } else {
@@ -55,6 +56,9 @@ class PasswordProxyActivity : PasswordOwnerActivity() {
                         if (get!!.credentialOptions.filterIsInstance<GetPasswordOption>().none {
                             it.allowedUserIds.isEmpty() || entry.data.username in it.allowedUserIds
                         }) throw SecurityException()
+                        runCatching {
+                            repo.upsert(Proto.field(1, entry.data.withLastUsed(now).withLastFilled(now).encode()))
+                        }
                         Intent().also { PendingIntentHandler.setGetCredentialResponse(it,
                             GetCredentialResponse(PasswordCredential(entry.data.username, entry.data.password))) }
                     }

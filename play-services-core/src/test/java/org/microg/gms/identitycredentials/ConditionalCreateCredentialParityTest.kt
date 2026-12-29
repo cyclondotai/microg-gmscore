@@ -607,6 +607,28 @@ class ConditionalCreateCredentialParityTest {
         val manifestText = manifestFile.readText()
         assertTrue(manifestText.contains("com.google.android.gms.auth.api.credentials.credman.service.GcpmCredentialProviderEventsService"))
         assertTrue(manifestText.contains("android.credentials.EVENTS_SERVICE_ACTION"))
+
+        // User flavor uses applicationId "org.microg.gms" while keeping the com.google.android.gms manifest service class.
+        val userFlavorEvents = ComponentName(
+            "org.microg.gms",
+            "com.google.android.gms.auth.api.credentials.credman.service.GcpmCredentialProviderEventsService",
+        )
+        shadowOf(app.packageManager).addOrUpdateService(
+            android.content.pm.ServiceInfo().apply {
+                packageName = userFlavorEvents.packageName
+                name = userFlavorEvents.className
+            },
+        )
+        xmlFile.reader().use { reader ->
+            val userParser: XmlPullParser = Xml.newPullParser()
+            userParser.setInput(reader)
+            val parsedUser = CredentialProviderDiscovery.parseCredentialProviderXml(
+                userParser,
+                "org.microg.gms",
+                app.packageManager,
+            )
+            assertEquals(userFlavorEvents, parsedUser.eventsServiceComponent)
+        }
     }
 
     @Test

@@ -258,6 +258,28 @@ internal class ConditionalCreateOperation(
             return runCatching { SyncedPasskey.checkedRp(options.rp.id) }.isSuccess &&
                 SyncedPasskeyRequestSupport.create(requestJson)
         }
+
+        /**
+         * GMS 26.45.31 `BuildRegistrationAuthenticatorDataOperation` (`aphs.java:58-63`) & WebAuthn L3 §5.1.3:
+         * conditional passkey creation runs silently without a user presence or verification ceremony, so
+         * UP (0x01) and UV (0x04) must stay clear while AT (0x40), BE (0x08), and BS (0x10) are set (0x58).
+         */
+        internal fun buildConditionalAuthenticatorData(
+            rpId: String,
+            credentialId: ByteArray,
+            coseKeyBytes: ByteArray,
+            extensions: ByteArray? = null,
+        ): AuthenticatorData = AuthenticatorData(
+            MessageDigest.getInstance("SHA-256").digest(rpId.toByteArray(Charsets.UTF_8)),
+            false,
+            false,
+            0,
+            AttestedCredentialData(ByteArray(16), credentialId, coseKeyBytes),
+            extensions,
+        ).apply {
+            backupEligible = true
+            backedUp = true
+        }
     }
 }
 
@@ -417,17 +439,12 @@ internal class AndroidConditionalCreateBackend(context: Context) : ConditionalCr
                 if (hash.size != 32) throw SecurityException("Invalid clientDataHash")
                 val pub = keyPair.public as ECPublicKey
                 val cose = CoseKey(EC2Algorithm.ES256, pub.w.affineX, pub.w.affineY, 1, 32)
-                val auth = AuthenticatorData(
-                    MessageDigest.getInstance("SHA-256").digest(base.rp.id.toByteArray(Charsets.UTF_8)),
-                    true,
-                    true,
-                    0,
-                    AttestedCredentialData(ByteArray(16), specifics.credentialId, cose.encode()),
-                    blobCreate?.takeIf { it.credBlobRequested }?.let { encodeCredBlobCreationExtension(it.credBlobStored) },
-                ).apply {
-                    backupEligible = true
-                    backedUp = true
-                }
+                val auth = ConditionalCreateOperation.buildConditionalAuthenticatorData(
+                    rpId = base.rp.id,
+                    credentialId = specifics.credentialId,
+                    coseKeyBytes = cose.encode(),
+                    extensions = blobCreate?.takeIf { it.credBlobRequested }?.let { encodeCredBlobCreationExtension(it.credBlobStored) },
+                )
                 vault.create(specifics, verifySilent, base.excludeList.orEmpty().map { it.id })
                 specifics to AuthenticatorAttestationResponse(
                     specifics.credentialId,

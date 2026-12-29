@@ -246,8 +246,13 @@ class PasswordAutofillActivity : PasswordOwnerActivity() {
             val vault: PasswordVault = selected.account?.let { PasswordRepository(this@PasswordAutofillActivity, it) }
                 ?: DevicePasswordVault(this@PasswordAutofillActivity)
             val matcher = PasswordAffiliationMatcher(this@PasswordAutofillActivity, vault)
-            vault.list()
+            val matched = vault.list()
                 .singleOrNull { it.id == selected.tag && matcher.canFill(it.data, selected.realm) } ?: throw VaultLockedException()
+            val now = System.currentTimeMillis()
+            runCatching {
+                vault.upsert(Proto.field(1, matched.data.withLastUsed(now).withLastFilled(now).encode()))
+            }
+            matched
         }
         val presentation = RemoteViews(packageName, android.R.layout.simple_list_item_1).apply { setTextViewText(android.R.id.text1, getString(R.string.passwords_fill)) }
         @Suppress("DEPRECATION")

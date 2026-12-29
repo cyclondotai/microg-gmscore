@@ -394,6 +394,20 @@ class GcpmConditionalCreateTest {
         assertThrows(Exception::class.java) { backend.resolveCaller(untrustedReq) }
     }
 
+    @Test
+    fun conditionalAuthenticatorDataClearsUpAndUvAndSetsBackupFlags() {
+        val auth = ConditionalCreateOperation.buildConditionalAuthenticatorData(
+            rpId = "example.com",
+            credentialId = ByteArray(16) { (it + 1).toByte() },
+            coseKeyBytes = byteArrayOf(0xa1.toByte(), 0x01, 0x02),
+        )
+        val encoded = auth.encode()
+        // Byte 32 is the WebAuthn authenticatorData flags byte: AT (0x40) | BS (0x10) | BE (0x08) = 0x58, UP=0, UV=0.
+        assertEquals(0x58, encoded[32].toInt() and 0xff)
+        assertEquals(0, encoded[32].toInt() and 0x01) // UP cleared
+        assertEquals(0, encoded[32].toInt() and 0x04) // UV cleared
+    }
+
     @Suppress("DEPRECATION")
     private fun installSignedPackage(
         packageName: String,
