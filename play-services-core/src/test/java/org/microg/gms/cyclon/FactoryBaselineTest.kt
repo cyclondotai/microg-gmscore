@@ -527,7 +527,7 @@ class FactoryBaselineTest {
         assertEquals(limit, restoredTime(NOW - 1000))
         assertEquals(limit, restoredTime(NOW + 1000))
         assertEquals(limit - 5, restoredTime(limit - 5))
-        assertEquals(0, restoredTime(-5))
+        assertEquals(0, restoredTime(0))
     }
 
     @Test fun restoreResumesFromPartialWithoutAddingTheAccountAgain() {
@@ -729,6 +729,7 @@ class FactoryBaselineTest {
             { it.getJSONObject("checkin").put("androidId", ANDROID_ID) },
             { it.getJSONObject("checkin").put("securityToken", "0") },
             { it.getJSONObject("checkin").put("lastCheckin", "soon") },
+            { it.getJSONObject("checkin").put("lastCheckin", -5) },
             { it.getJSONObject("checkin").put("enabled", "yes") },
             { it.getJSONObject("checkin").put("extra", "x") },
             { it.getJSONObject("enrollment").put("status", "attempted") },
