@@ -145,6 +145,32 @@ object DomainLifecycleWire {
             if (memberType != null && recipientType != null && memberType != recipientType) throw ConflictException()
         }
     }
+    fun mergeMemberKeyView(metadataRaw: ByteArray, keyRaw: ByteArray, domain: String): ByteArray {
+        val domainName = name(domain)
+        val rawProto = Proto.decode(metadataRaw)
+        val keyProto = Proto.decode(keyRaw)
+        if (rawProto.string(1) != keyProto.string(1)) throw ConflictException()
+        if (!MessageDigest.isEqual(rawProto.one(2), keyProto.one(2))) throw ConflictException()
+        val rawType = rawProto.integer(4)
+        val keyType = keyProto.integer(4)
+        if (rawType != null && keyType != null && rawType != keyType) throw ConflictException()
+        val keyMembership = keyProto.bytes(3).singleOrNull { Proto.decode(it).string(1) == domainName }
+        val mergedMemberships = if (keyMembership != null) {
+            val existing = rawProto.bytes(3)
+            if (existing.any { Proto.decode(it).string(1) == domainName }) {
+                existing.map { if (Proto.decode(it).string(1) == domainName) keyMembership else it }
+            } else {
+                existing + keyMembership
+            }
+        } else {
+            null
+        }
+        var merged = if (mergedMemberships != null) rawProto.replaceRepeated(3, mergedMemberships) else rawProto
+        if (rawType == null && keyType != null) {
+            merged = merged.replaceInteger(4, keyType)
+        }
+        return merged.encode()
+    }
     fun join(domain: String, pair: ByteArray, keys: List<DomainLifecycleKey>, id: String, crypto: DomainLifecycleCrypto): ByteArray =
         joinPublic(domain, EnrollmentWire.publicKey(pair), keys, id, crypto, true, 0)
     fun joinPublic(domain: String, public: ByteArray, keys: List<DomainLifecycleKey>, id: String,

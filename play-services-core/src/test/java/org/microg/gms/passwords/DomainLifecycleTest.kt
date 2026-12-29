@@ -239,6 +239,31 @@ class DomainLifecycleTest {
         fMismatch.members = listOf(withMetadata)
         fMismatch.recipients = listOf(wrongTypeRecipient)
         assertThrows(ConflictException::class.java) { fMismatch.manager().review() }
+
+        // mergeMemberKeyView preserves view=3 member_metadata (field 6) and member_type (field 4)
+        // even when view=2 omits them, while attaching wrapped_key/member_proof so memberHas() passes
+        // and metadata-only changes remain reflected in snapshot.digest().
+        val metadataOnlyMember = Proto.decode(withMetadata)
+            .replaceRepeated(3, listOf(Proto.field(1, domainName)))
+            .encode()
+        val keyViewWithoutMetadataOrType = Proto.decode(withoutMetadata)
+            .replace(4, null)
+            .encode()
+        val mergedA = DomainLifecycleWire.mergeMemberKeyView(metadataOnlyMember, keyViewWithoutMetadataOrType, "chromesync")
+        assertTrue(DomainLifecycleWire.memberHas(mergedA, "chromesync", pair, listOf(DomainLifecycleKey(7, old)), f.crypto))
+        assertNotNull(Proto.decode(mergedA).optional(6))
+        val changedMetadataMember = Proto.decode(metadataOnlyMember)
+            .replace(6, Proto.integer(1, 1) + Proto.field(3, Proto.integer(1, 0)))
+            .encode()
+        val mergedB = DomainLifecycleWire.mergeMemberKeyView(changedMetadataMember, keyViewWithoutMetadataOrType, "chromesync")
+        val domainProto = Proto.field(1, domainName) + Proto.integer(2, 7)
+        assertFalse(
+            DomainLifecycleSnapshot(domainProto, listOf(mergedA), listOf(keyViewWithoutMetadataOrType)).digest()
+                .contentEquals(DomainLifecycleSnapshot(domainProto, listOf(mergedB), listOf(keyViewWithoutMetadataOrType)).digest())
+        )
+        assertThrows(ConflictException::class.java) {
+            DomainLifecycleWire.mergeMemberKeyView(metadataOnlyMember, wrongTypeRecipient, "chromesync")
+        }
     }
     @Test fun listAndGetSecurityDomainMemberRequestsEncodeViewAndForceMasterRead() {
         val listReq = org.microg.gms.auth.folsom.ListSecurityDomainMembersRequest(

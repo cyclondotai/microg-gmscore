@@ -13,7 +13,6 @@ import org.microg.gms.auth.folsom.utils.LocalKeyManager
 import org.microg.gms.auth.folsom.utils.SecureBox
 import org.microg.gms.gcm.AuthHeaderInterceptor
 import org.microg.gms.passwords.*
-import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -111,12 +110,7 @@ internal class DomainLifecycleClient(context: Context, private val account: Acco
                 val replacement = recipientByName[name]?.takeIf(::hasWrappedKey)
                     ?: if (name in targets) memberByName(name, requestId) else null
                 if (replacement != null) {
-                    val replacementProto = Proto.decode(replacement)
-                    if (!MessageDigest.isEqual(rawProto.one(2), replacementProto.one(2))) throw ConflictException()
-                    val rawType = rawProto.integer(4)
-                    val repType = replacementProto.integer(4)
-                    if (rawType != null && repType != null && rawType != repType) throw ConflictException()
-                    result.add(replacement)
+                    result.add(DomainLifecycleWire.mergeMemberKeyView(raw, replacement, domain))
                 } else {
                     result.add(raw)
                 }
