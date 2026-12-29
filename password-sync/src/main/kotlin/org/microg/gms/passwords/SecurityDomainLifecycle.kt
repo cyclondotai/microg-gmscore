@@ -105,6 +105,8 @@ interface DomainLifecycleCrypto : EnrollmentCrypto {
 interface DomainLifecycleRemote {
     /** Complete domain and member snapshots; recipients uses pinned rotation selection2. */
     fun snapshot(domain: String, requestId: String): DomainLifecycleSnapshot
+    /** Optional exact-member readback when a multi-epoch reconciliation needs epochs omitted by list views. */
+    fun member(name: String, requestId: String): ByteArray? = null
     fun invoke(kind: DomainLifecycleKind, request: ByteArray): ByteArray
 }
 
@@ -121,16 +123,33 @@ object DomainLifecycleWire {
         if (p.string(1) != name(domain) || epoch !in 0..Int.MAX_VALUE) throw ProtocolException()
         return epoch.toInt()
     }
+    private fun isCompleteKey(key: Proto): Boolean =
+        key.optional(2)?.isNotEmpty() == true && key.optional(3)?.isNotEmpty() == true
+
+    fun validateMemberKeys(memberRaw: ByteArray, domain: String): List<Proto> {
+        val domainName = name(domain)
+        val p = Proto.decode(memberRaw)
+        val public = p.one(2)
+        if (public.size != 65 || public[0] != 4.toByte() || p.string(1) != EnrollmentWire.memberName(public)) {
+            throw ProtocolException()
+        }
+        val matches = p.bytes(3).map(Proto::decode).filter { it.string(1) == domainName }
+        if (matches.size != 1) throw ProtocolException()
+        val keys = matches.single().bytes(3).map(Proto::decode)
+        if (keys.size > 100) throw ProtocolException()
+        val seenEpochs = HashSet<Long>(keys.size)
+        for (key in keys) {
+            val epoch = key.integer(1) ?: 0L
+            if (epoch !in 0..Int.MAX_VALUE || !seenEpochs.add(epoch)) throw ProtocolException()
+        }
+        return keys
+    }
+
     fun validate(snapshot: DomainLifecycleSnapshot, domain: String) {
         epoch(snapshot, domain)
         for (list in listOf(snapshot.members, snapshot.recipients)) {
             if (list.size > 4096 || list.map { Proto.decode(it).string(1) }.toSet().size != list.size) throw ProtocolException()
-            list.forEach { raw ->
-                val p = Proto.decode(raw)
-                val public = p.one(2)
-                if (public.size != 65 || public[0] != 4.toByte() || p.string(1) != EnrollmentWire.memberName(public) ||
-                    p.bytes(3).map(Proto::decode).count { it.string(1) == name(domain) } != 1) throw ProtocolException()
-            }
+            list.forEach { raw -> validateMemberKeys(raw, domain) }
         }
         val byName = snapshot.members.associateBy { Proto.decode(it).string(1) }
         for (raw in snapshot.recipients) {
@@ -145,18 +164,22 @@ object DomainLifecycleWire {
             if (memberType != null && recipientType != null && memberType != recipientType) throw ConflictException()
         }
     }
-    fun hasCompleteMemberKeys(memberRaw: ByteArray, domain: String, requiredEpoch: Int): Boolean {
+    fun hasCompleteMemberKeys(memberRaw: ByteArray, domain: String, requiredEpoch: Int): Boolean =
+        hasCompleteMemberKeys(memberRaw, domain, if (requiredEpoch > 0) setOf(requiredEpoch) else emptySet())
+
+    fun hasCompleteMemberKeys(memberRaw: ByteArray, domain: String, requiredEpochs: Set<Int>): Boolean {
         val domainName = name(domain)
         val matches = Proto.decode(memberRaw).bytes(3).map(Proto::decode).filter { it.string(1) == domainName }
         if (matches.size > 1) throw ProtocolException()
-        val membership = matches.singleOrNull() ?: return false
-        val keys = membership.bytes(3).map(Proto::decode)
-        if (keys.size > 100 || keys.map { it.integer(1) }.toSet().size != keys.size) throw ProtocolException()
-        return if (requiredEpoch > 0) {
-            val current = keys.singleOrNull { it.integer(1) == requiredEpoch.toLong() } ?: return false
-            current.optional(2)?.isNotEmpty() == true && current.optional(3)?.isNotEmpty() == true
+        if (matches.isEmpty()) return false
+        val keys = validateMemberKeys(memberRaw, domain)
+        return if (requiredEpochs.isNotEmpty()) {
+            requiredEpochs.all { requiredEpoch ->
+                val found = keys.singleOrNull { (it.integer(1) ?: 0L) == requiredEpoch.toLong() } ?: return false
+                isCompleteKey(found)
+            }
         } else {
-            keys.isNotEmpty() && keys.all { it.optional(2)?.isNotEmpty() == true && it.optional(3)?.isNotEmpty() == true }
+            keys.isNotEmpty() && keys.all(::isCompleteKey)
         }
     }
     fun mergeMemberKeyView(metadataRaw: ByteArray, keyRaw: ByteArray, domain: String): ByteArray {
@@ -174,16 +197,39 @@ object DomainLifecycleWire {
         val keyMatches = keyProto.bytes(3).filter { Proto.decode(it).string(1) == domainName }
         if (keyMatches.size > 1) throw ProtocolException()
         val keyMembershipRaw = keyMatches.singleOrNull() ?: throw ConflictException()
+        validateMemberKeys(metadataRaw, domain)
+        validateMemberKeys(keyRaw, domain)
         val rawMembership = Proto.decode(rawMatches.single())
         val keyMembership = Proto.decode(keyMembershipRaw)
         var mergedMembership = rawMembership
-        val keyEntries = keyMembership.bytes(3)
-        if (keyEntries.isNotEmpty()) {
-            mergedMembership = mergedMembership.replaceRepeated(3, keyEntries)
+        val mergedKeysByEpoch = LinkedHashMap<Long, ByteArray>()
+        for (rawKey in rawMembership.bytes(3)) {
+            val epochKey = Proto.decode(rawKey).integer(1) ?: 0L
+            mergedKeysByEpoch[epochKey] = rawKey
         }
-        val rotationProofs = keyMembership.bytes(4)
-        if (rotationProofs.isNotEmpty()) {
-            mergedMembership = mergedMembership.replaceRepeated(4, rotationProofs)
+        for (incomingKey in keyMembership.bytes(3)) {
+            val decoded = Proto.decode(incomingKey)
+            val epochKey = decoded.integer(1) ?: 0L
+            val existing = mergedKeysByEpoch[epochKey]?.let(Proto::decode)
+            if (existing == null || isCompleteKey(decoded) || !isCompleteKey(existing)) {
+                mergedKeysByEpoch[epochKey] = incomingKey
+            }
+        }
+        if (mergedKeysByEpoch.size > 100) throw ProtocolException()
+        val mergedKeyEntries = mergedKeysByEpoch.entries.sortedBy { it.key }.map { it.value }
+        if (mergedKeyEntries.isNotEmpty()) {
+            mergedMembership = mergedMembership.replaceRepeated(3, mergedKeyEntries)
+        }
+        val keyProofs = keyMembership.bytes(4)
+        if (keyProofs.isNotEmpty()) {
+            val mergedProofs = LinkedHashMap<Long, ByteArray>()
+            for (proof in rawMembership.bytes(4)) {
+                mergedProofs[Proto.decode(proof).integer(1) ?: 0L] = proof
+            }
+            for (proof in keyProofs) {
+                mergedProofs[Proto.decode(proof).integer(1) ?: 0L] = proof
+            }
+            mergedMembership = mergedMembership.replaceRepeated(4, mergedProofs.entries.sortedBy { it.key }.map { it.value })
         }
         val mergedMembershipBytes = mergedMembership.encode()
         val updatedMemberships = rawMemberships.map { existing ->
@@ -194,6 +240,21 @@ object DomainLifecycleWire {
             merged = merged.replaceInteger(4, keyType)
         }
         return merged.encode()
+    }
+    fun collectSnapshotWithRetry(
+        domain: String,
+        maxAttempts: Int = 2,
+        readAttempt: () -> DomainLifecycleSnapshot,
+    ): DomainLifecycleSnapshot {
+        if (maxAttempts < 1) throw ProtocolException()
+        for (attempt in 0 until maxAttempts) {
+            try {
+                return readAttempt().also { validate(it, domain) }
+            } catch (conflict: ConflictException) {
+                if (attempt == maxAttempts - 1) throw conflict
+            }
+        }
+        throw ConflictException()
     }
     fun enrichMembers(
         all: List<ByteArray>,
@@ -384,11 +445,20 @@ class DomainLifecycleManager(private val accountId: String, private val domain: 
             val external = if (attempt.kind == DomainLifecycleKind.ADD_MEMBER) Proto.decode(Proto.decode(attempt.request).one(2)).one(2) else null
             val pair = state.pair
             val public = external ?: EnrollmentWire.publicKey(pair ?: throw ProtocolException())
-            val own = current.members.singleOrNull { Proto.decode(it).string(1) == EnrollmentWire.memberName(public) }
+            val memberName = EnrollmentWire.memberName(public)
+            var own = current.members.singleOrNull { Proto.decode(it).string(1) == memberName }
             if (own != null) {
                 val expected = if (attempt.proposedKey != null) listOf(DomainLifecycleKey.decode(attempt.proposedKey).use { it.atEpoch(currentEpoch) })
                     else attempt.knownKeys.map(DomainLifecycleKey::decode)
                 try {
+                    val expectedEpochs = expected.map { it.epoch }.toSet()
+                    if (!DomainLifecycleWire.hasCompleteMemberKeys(own, domain, expectedEpochs)) {
+                        val direct = remote.member(memberName, UUID.randomUUID().toString())
+                        if (direct != null) {
+                            own = DomainLifecycleWire.mergeMemberKeyView(own, direct, domain)
+                        }
+                    }
+                    DomainLifecycleWire.validateMemberKeys(own, domain)
                     achieved = if (external == null) DomainLifecycleWire.memberHas(own, domain, pair!!, expected, crypto) else {
                         val actual = Proto.decode(own)
                         if (!MessageDigest.isEqual(actual.one(2), external)) throw ProtocolException()

@@ -77,32 +77,26 @@ internal class DomainLifecycleClient(context: Context, private val account: Acco
     private val remote = object : DomainLifecycleRemote {
         override fun snapshot(domain: String, requestId: String): DomainLifecycleSnapshot {
             if (domain != this@DomainLifecycleClient.domain) throw ProtocolException()
-            for (attempt in 0 until 2) {
-                try {
-                    val before = this@DomainLifecycleClient.domain(requestId)
-                    val all = members(3, requestId, before == null)
-                    val recipients = members(2, requestId, before == null) // GMS aubw.M(domain, 4) -> view=2.
-                    val beforeEpoch = DomainLifecycleWire.epoch(DomainLifecycleSnapshot(before, emptyList(), emptyList()), domain)
-                    // Enrich view=3 members solely from server state (never transient journal targets) so
-                    // snapshot.digest() stays deterministic across retries and journal transitions.
-                    val enriched = DomainLifecycleWire.enrichMembers(all, recipients, domain, beforeEpoch) { name ->
-                        memberByName(name, requestId)
-                    }
-                    val after = this@DomainLifecycleClient.domain(requestId)
-                    if ((before == null) != (after == null) || before != null && after != null &&
-                        beforeEpoch != DomainLifecycleWire.epoch(DomainLifecycleSnapshot(after, emptyList(), emptyList()), domain)) {
-                        throw ConflictException()
-                    }
-                    val snapshot = DomainLifecycleSnapshot(after, enriched, recipients)
-                    DomainLifecycleWire.validate(snapshot, domain)
-                    verify()
-                    return snapshot
-                } catch (conflict: ConflictException) {
-                    if (attempt == 1) throw conflict
+            return DomainLifecycleWire.collectSnapshotWithRetry(domain) {
+                val before = this@DomainLifecycleClient.domain(requestId)
+                val all = members(3, requestId, before == null)
+                val recipients = members(2, requestId, before == null) // GMS aubw.M(domain, 4) -> view=2.
+                val beforeEpoch = DomainLifecycleWire.epoch(DomainLifecycleSnapshot(before, emptyList(), emptyList()), domain)
+                // Enrich view=3 members solely from server state (never transient journal targets) so
+                // snapshot.digest() stays deterministic across retries and journal transitions.
+                val enriched = DomainLifecycleWire.enrichMembers(all, recipients, domain, beforeEpoch) { name ->
+                    memberByName(name, requestId)
                 }
-            }
-            throw ConflictException()
+                val after = this@DomainLifecycleClient.domain(requestId)
+                if ((before == null) != (after == null) || before != null && after != null &&
+                    beforeEpoch != DomainLifecycleWire.epoch(DomainLifecycleSnapshot(after, emptyList(), emptyList()), domain)) {
+                    throw ConflictException()
+                }
+                verify()
+                DomainLifecycleSnapshot(after, enriched, recipients)
+            }.also { verify() }
         }
+        override fun member(name: String, requestId: String): ByteArray? = memberByName(name, requestId)
         override fun invoke(kind: DomainLifecycleKind, request: ByteArray): ByteArray {
             verify()
             val client = service()

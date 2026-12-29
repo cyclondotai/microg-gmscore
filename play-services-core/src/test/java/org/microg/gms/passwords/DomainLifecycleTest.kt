@@ -498,6 +498,135 @@ class DomainLifecycleTest {
             DomainLifecycleWire.mergeMemberKeyView(metadataOnly, duplicated, "chromesync")
         }
     }
+    @Test fun multiEpochJoinPreservesComplementaryKeysAndFallsBackToExactMemberReadback() {
+        val domain = "chromesync"
+        val epoch6Raw = ByteArray(32) { (it + 16).toByte() }
+        val epoch7Raw = old.copyOf()
+        val key6Proto = Proto.integer(1, 6) + Proto.field(2, SecureBox.wrapKey(public, epoch6Raw)) + Proto.field(3, hmac(epoch6Raw, public))
+        val key7Proto = Proto.integer(1, 7) + Proto.field(2, SecureBox.wrapKey(public, epoch7Raw)) + Proto.field(3, hmac(epoch7Raw, public))
+        val onlyEpoch6 = Proto.decode(initialMember()).replaceRepeated(3, listOf(Proto.field(1, domainName) + Proto.field(3, key6Proto))).encode()
+        val onlyEpoch7 = Proto.decode(initialMember()).replaceRepeated(3, listOf(Proto.field(1, domainName) + Proto.field(3, key7Proto))).encode()
+        // 1. mergeMemberKeyView preserves complementary historical epoch 6 when key view carries only epoch 7.
+        val merged = DomainLifecycleWire.mergeMemberKeyView(onlyEpoch6, onlyEpoch7, domain)
+        assertTrue(
+            DomainLifecycleWire.memberHas(
+                merged,
+                domain,
+                pair,
+                listOf(DomainLifecycleKey(6, epoch6Raw), DomainLifecycleKey(7, epoch7Raw)),
+                Fixture().crypto,
+            ),
+        )
+
+        // 2. End-to-end two-epoch ENROLL when view=3 has metadata-only and view=2 returns only current epoch 7:
+        // reconcile() fetches exact-member readback containing epochs 6 & 7 and commits instead of staying indeterminate.
+        val f = Fixture().apply {
+            members = emptyList()
+            recipients = emptyList()
+        }
+        val phoneName = EnrollmentWire.memberName(public)
+        val serverFull = LinkedHashMap<String, ByteArray>()
+        var directMemberReads = 0
+        val manager = DomainLifecycleManager(
+            owner,
+            domain,
+            f.crypto,
+            object : DomainLifecycleRemote {
+                override fun snapshot(domain: String, requestId: String): DomainLifecycleSnapshot {
+                    val domainBytes = Proto.field(1, domainName) + Proto.integer(2, f.epoch.toLong())
+                    val all = serverFull.values.map { raw ->
+                        Proto.decode(raw).replaceRepeated(3, listOf(Proto.field(1, domainName))).encode()
+                    }
+                    // Simulate key-view list returning ONLY current epoch 7 (omitting historical epoch 6).
+                    val recipients = serverFull.values.map { raw ->
+                        val membership = Proto.decode(raw).bytes(3).map(Proto::decode).single { it.string(1) == domainName }
+                        val latestOnly = membership.bytes(3).filter { Proto.decode(it).integer(1) == f.epoch.toLong() }
+                        Proto.decode(raw).replaceRepeated(3, listOf(Proto.field(1, domainName) + latestOnly.fold(byteArrayOf()) { acc, b -> acc + Proto.field(3, b) })).encode()
+                    }
+                    val enriched = DomainLifecycleWire.enrichMembers(all, recipients, domain, f.epoch) { name ->
+                        serverFull[name]?.copyOf()
+                    }
+                    return DomainLifecycleSnapshot(domainBytes, enriched, recipients)
+                }
+
+                override fun member(name: String, requestId: String): ByteArray? {
+                    directMemberReads++
+                    return serverFull[name]?.copyOf()
+                }
+
+                override fun invoke(kind: DomainLifecycleKind, request: ByteArray): ByteArray {
+                    f.apply(kind, request)
+                    serverFull.clear()
+                    f.members.forEach { serverFull[Proto.decode(it).string(1)] = it }
+                    return byteArrayOf()
+                }
+            },
+            f::state,
+            { value -> f.verify(); f.disk = value.encode() },
+            { f.verify(); listOf(DomainLifecycleKey(6, epoch6Raw), DomainLifecycleKey(7, epoch7Raw)) },
+            f::verify,
+            { pair.copyOf() },
+        )
+        manager.prepare(DomainLifecycleKind.ENROLL, manager.review().digest())
+        assertEquals(DomainLifecyclePhase.COMMITTED, f.state().attempt!!.phase)
+        assertTrue("Expected direct member readback for missing historical epoch 6", directMemberReads >= 1)
+        assertTrue(serverFull.containsKey(phoneName))
+    }
+    @Test fun directGetFallbackRejectsDuplicateEpochsAndOverlongKeyLists() {
+        val fullMember = initialMember()
+        val metadataOnly = Proto.decode(fullMember)
+            .replaceRepeated(3, listOf(Proto.field(1, domainName)))
+            .encode()
+        val validKey7 = Proto.decode(Proto.decode(fullMember).bytes(3).single()).bytes(3).single()
+        val dupUnrelated = Proto.integer(1, 2) + Proto.field(2, byteArrayOf(1, 2)) + Proto.field(3, byteArrayOf(3, 4))
+        val withDupEpochs = Proto.decode(fullMember).replaceRepeated(
+            3,
+            listOf(Proto.field(1, domainName) + Proto.field(3, validKey7) + Proto.field(3, dupUnrelated) + Proto.field(3, dupUnrelated)),
+        ).encode()
+        assertThrows(ProtocolException::class.java) {
+            DomainLifecycleWire.enrichMembers(listOf(metadataOnly), emptyList(), "chromesync", 7) { withDupEpochs }
+        }
+        assertThrows(ProtocolException::class.java) {
+            DomainLifecycleWire.mergeMemberKeyView(metadataOnly, withDupEpochs, "chromesync")
+        }
+
+        val overlongKeys = (1..101).fold(byteArrayOf()) { acc, ep ->
+            acc + Proto.field(3, Proto.integer(1, ep.toLong()) + Proto.field(2, byteArrayOf(1)) + Proto.field(3, byteArrayOf(2)))
+        }
+        val withTooManyKeys = Proto.decode(fullMember).replaceRepeated(
+            3,
+            listOf(Proto.field(1, domainName) + overlongKeys),
+        ).encode()
+        assertThrows(ProtocolException::class.java) {
+            DomainLifecycleWire.enrichMembers(listOf(metadataOnly), emptyList(), "chromesync", 7) { withTooManyKeys }
+        }
+        assertThrows(ProtocolException::class.java) {
+            DomainLifecycleWire.validateMemberKeys(withTooManyKeys, "chromesync")
+        }
+    }
+    @Test fun collectSnapshotWithRetryRetriesOnceOnConflictAndPropagatesPersistentConflict() {
+        val fullMember = initialMember()
+        val domainProto = Proto.field(1, domainName) + Proto.integer(2, 7)
+        val validSnapshot = DomainLifecycleSnapshot(domainProto, listOf(fullMember), listOf(fullMember))
+
+        var attempts = 0
+        val recovered = DomainLifecycleWire.collectSnapshotWithRetry("chromesync") {
+            attempts++
+            if (attempts == 1) throw ConflictException()
+            validSnapshot
+        }
+        assertEquals(2, attempts)
+        assertArrayEquals(validSnapshot.digest(), recovered.digest())
+
+        var failingAttempts = 0
+        assertThrows(ConflictException::class.java) {
+            DomainLifecycleWire.collectSnapshotWithRetry("chromesync") {
+                failingAttempts++
+                throw ConflictException()
+            }
+        }
+        assertEquals(2, failingAttempts)
+    }
     @Test fun listAndGetSecurityDomainMemberRequestsEncodeViewAndForceMasterRead() {
         val listReq = org.microg.gms.auth.folsom.ListSecurityDomainMembersRequest(
             parent = "users/me",
