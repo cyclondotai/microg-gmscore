@@ -33,21 +33,25 @@ class PasswordProxyActivity : PasswordOwnerActivity() {
     override fun onOwnerAuthenticated() {
         lifecycleScope.launch {
             try {
-                val result = withContext(Dispatchers.IO) {
+                val (result, pendingFill) = withContext(Dispatchers.IO) {
                     val caller = PasswordCaller.from((get?.callingAppInfo ?: create?.callingAppInfo) ?: throw SecurityException())
                     val ticket = PasswordRequestTickets(this@PasswordProxyActivity).consume(intent.data, caller.identity, create != null)
                     if (ticket.realm !in caller.realms) throw SecurityException()
                     val repo: PasswordVault = ticket.account?.let { PasswordRepository(this@PasswordProxyActivity, it) }
                         ?: DevicePasswordVault(this@PasswordProxyActivity)
                     val creating = create
+                    val now = System.currentTimeMillis()
                     if (creating != null) {
                         val request = creating.callingRequest as? CreatePasswordRequest ?: throw SecurityException()
                         // Preserve fields and identity of an existing exact facet/username record.
                         val existing = repo.list().singleOrNull { it.data.matchesRealmAuthority(ticket.realm) && it.data.username == request.id }
-                        val data = existing?.data?.withPassword(request.password, System.currentTimeMillis()) ?: PasswordData.create(
-                            ticket.realm, ticket.realm, request.id, request.password, System.currentTimeMillis())
+                        val data = (existing?.data?.withPassword(request.password, now) ?: PasswordData.create(
+                            ticket.realm, ticket.realm, request.id, request.password, now)).withLastUsed(now)
                         repo.upsert(Proto.field(1, data.encode()))
-                        Intent().also { PendingIntentHandler.setCreateCredentialResponse(it, CreatePasswordResponse()) }
+                        ticket.account?.let { account ->
+                            runCatching { AccountCreationHistory.recordCreation(this@PasswordProxyActivity, account.name, now) }
+                        }
+                        Intent().also { PendingIntentHandler.setCreateCredentialResponse(it, CreatePasswordResponse()) } to null
                     } else {
                         val matcher = PasswordAffiliationMatcher(this@PasswordProxyActivity, repo)
                         val entry = repo.list().singleOrNull { it.id == ticket.tag && matcher.canFill(it.data, ticket.realm) }
@@ -55,12 +59,17 @@ class PasswordProxyActivity : PasswordOwnerActivity() {
                         if (get!!.credentialOptions.filterIsInstance<GetPasswordOption>().none {
                             it.allowedUserIds.isEmpty() || entry.data.username in it.allowedUserIds
                         }) throw SecurityException()
-                        Intent().also { PendingIntentHandler.setGetCredentialResponse(it,
+                        val responseIntent = Intent().also { PendingIntentHandler.setGetCredentialResponse(it,
                             GetCredentialResponse(PasswordCredential(entry.data.username, entry.data.password))) }
+                        val markFill: () -> Unit = {
+                            repo.markFilled(entry.id, entry.data.username, entry.data.password, now)
+                        }
+                        responseIntent to markFill
                     }
                 }
                 requireOwner()
                 setResult(RESULT_OK, result); finish()
+                pendingFill?.let { fill -> recordPasswordFillAsync(fill) }
             } catch (_: Exception) { fail() }
         }
     }

@@ -5,12 +5,23 @@
 
 package org.microg.gms.identitycredentials
 
+import android.Manifest
+import android.app.ActivityManager
+import android.app.AppOpsManager
+import android.app.KeyguardManager
 import android.app.PendingIntent
+import android.app.usage.UsageEvents
+import android.app.usage.UsageStatsManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Binder
 import android.os.Bundle
+import android.os.PowerManager
+import android.os.Process
 import android.util.Log
+import java.util.concurrent.TimeUnit
 import androidx.core.app.PendingIntentCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -49,6 +60,7 @@ import kotlinx.coroutines.launch
 import org.microg.gms.BaseService
 import org.microg.gms.common.AccountUtils
 import org.microg.gms.common.GmsService
+import org.microg.gms.common.PackageUtils
 import org.microg.gms.fido.core.Database
 import org.microg.gms.profile.Build
 import org.microg.gms.profile.ProfileManager
@@ -84,13 +96,29 @@ private val FEATURES = arrayOf(
 class IdentityCredentialApiService : BaseService(TAG, GmsService.IDENTITY_CREDENTIALS) {
 
     override fun handleServiceRequest(callback: IGmsCallbacks, request: GetServiceRequest, service: GmsService) {
-        Log.d(TAG, "handleServiceRequest pkg=${request.packageName}")
+        val callingPackage = if (Binder.getCallingUid() == Process.myUid()) {
+            request.packageName?.takeIf { it.isNotBlank() } ?: packageName
+        } else {
+            try {
+                PackageUtils.getAndCheckCallingPackage(this, request.packageName)
+            } catch (e: SecurityException) {
+                Log.w(TAG, "Rejecting spoofed calling package ${request.packageName} from uid=${Binder.getCallingUid()}", e)
+                callback.onPostInitComplete(ConnectionResult.DEVELOPER_ERROR, null, null)
+                return
+            }
+        }
+        if (callingPackage.isNullOrBlank()) {
+            Log.w(TAG, "Rejecting unknown calling package for uid=${Binder.getCallingUid()}")
+            callback.onPostInitComplete(ConnectionResult.DEVELOPER_ERROR, null, null)
+            return
+        }
+        Log.d(TAG, "handleServiceRequest pkg=$callingPackage")
         val connectionInfo = ConnectionInfo()
         connectionInfo.features = FEATURES
         ProfileManager.ensureInitialized(this)
         callback.onPostInitCompleteWithConnectionInfo(
             ConnectionResult.SUCCESS,
-            IdentityCredentialApiServiceImpl(this, request.packageName, lifecycle).asBinder(),
+            IdentityCredentialApiServiceImpl(this, callingPackage, lifecycle).asBinder(),
             connectionInfo
         )
     }
@@ -100,6 +128,8 @@ class IdentityCredentialApiServiceImpl(
     private val context: Context,
     private val clientPackageName: String,
     override val lifecycle: Lifecycle,
+    private val conditionalCreateClient: ConditionalCreateClient = ConditionalCreateClient(context),
+    private val foregroundChecker: (Context, String) -> Boolean = ::isCallingAppInForeground,
 ) : IIdentityCredentialService.Stub(), LifecycleOwner {
 
     override fun getCredential(callback: IIdentityCredentialCallbacks, request: GetCredentialRequest, apiMetadata: ApiMetadata) {
@@ -109,7 +139,33 @@ class IdentityCredentialApiServiceImpl(
 
     override fun createCredential(callback: IIdentityCredentialCallbacks, request: CreateCredentialRequest, apiMetadata: ApiMetadata) {
         Log.d(TAG, "createCredential pkg=$clientPackageName type=${request.type} origin=${request.origin}")
-        callback.onCreateCredential(Status.SUCCESS, CreateCredentialHandle(buildCreateChooserPendingIntent(request), null), ApiMetadata.SKIP)
+        if (request.type == CredentialProviderDiscovery.TYPE_DIGITAL_CREDENTIAL) {
+            callback.onCreateCredential(Status.SUCCESS, CreateCredentialHandle(buildCreateChooserPendingIntent(request), null), ApiMetadata.SKIP)
+            return
+        }
+        if (!isConditionalCreateRequest(request)) {
+            if (!CredentialProviderDiscovery.isSupportedNonConditionalCreateType(request.type)) {
+                callback.onCreateCredential(Status(CommonStatusCodes.API_NOT_CONNECTED), null, ApiMetadata.SKIP)
+                return
+            }
+            if (android.os.Build.VERSION.SDK_INT < 34) {
+                callback.onCreateCredential(Status.SUCCESS, CreateCredentialHandle(buildCreateChooserPendingIntent(request), null), ApiMetadata.SKIP)
+                return
+            }
+            callback.onCreateCredential(Status(CommonStatusCodes.API_NOT_CONNECTED), null, ApiMetadata.SKIP)
+            return
+        }
+        if (!foregroundChecker(context, clientPackageName)) {
+            Log.d(TAG, "createCredential conditional request blocked: caller $clientPackageName not in foreground")
+            callback.onCreateCredential(Status(CommonStatusCodes.API_NOT_CONNECTED), null, ApiMetadata.SKIP)
+            return
+        }
+        conditionalCreateClient.execute(
+            clientPackageName = clientPackageName,
+            request = request,
+            callback = callback,
+            coroutineScope = lifecycleScope,
+        )
     }
 
     override fun clearCredentialState(callback: IIdentityCredentialCallbacks, request: ClearCredentialStateRequest, apiMetadata: ApiMetadata) {
@@ -213,4 +269,109 @@ class IdentityCredentialApiServiceImpl(
         return PendingIntentCompat.getActivity(context, requestCode, intent, flags, true)!!
     }
 
+}
+
+fun isConditionalCreateRequest(request: CreateCredentialRequest): Boolean {
+    val candidateQueryData = request.candidateQueryData ?: return false
+    return candidateQueryData.containsKey(CredentialProviderDiscovery.KEY_IS_CONDITIONAL_REQUEST_SHORT) ||
+        candidateQueryData.containsKey(CredentialProviderDiscovery.KEY_IS_CONDITIONAL_REQUEST)
+}
+
+fun isCallingAppInForeground(context: Context, callingPackage: String): Boolean {
+    val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+    if (powerManager != null && !powerManager.isInteractive) {
+        return false
+    }
+    val keyguardManager = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+    if (keyguardManager != null && keyguardManager.isKeyguardLocked) {
+        return false
+    }
+
+    if (context.checkSelfPermission("android.permission.REAL_GET_TASKS") == PackageManager.PERMISSION_GRANTED) {
+        val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+        val identity = Binder.clearCallingIdentity()
+        val runningTasks = try {
+            @Suppress("DEPRECATION")
+            runCatching { activityManager.getRunningTasks(1) }.getOrNull().orEmpty()
+        } finally {
+            Binder.restoreCallingIdentity(identity)
+        }
+        val topBasePackage = runningTasks.firstOrNull()?.baseActivity?.packageName
+        return topBasePackage == callingPackage
+    }
+
+    isForegroundViaUsageStats(context, callingPackage)?.let { return it }
+
+    val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+    if (activityManager != null) {
+        val identity = Binder.clearCallingIdentity()
+        val processes = try {
+            runCatching { activityManager.runningAppProcesses }.getOrNull().orEmpty()
+        } finally {
+            Binder.restoreCallingIdentity(identity)
+        }
+        val matching = processes.filter { info ->
+            info.processName == callingPackage || info.pkgList?.contains(callingPackage) == true
+        }
+        if (matching.isNotEmpty()) {
+            return matching.any { it.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND }
+        }
+    }
+
+    // Intentional divergence from GMS czzw.x: shipping microG privapp-permissions-cyclon-gmscore.xml does not
+    // allowlist REAL_GET_TASKS or PACKAGE_USAGE_STATS (declaring privileged permissions without an OS allowlist
+    // update fails boot under enforced privapp permissions), so Android hides other UIDs' tasks/processes.
+    // After enforcing screen interactivity, unlocked keyguard, and any visible task/usage/process state,
+    // fail open so Chrome conditional passkey creation remains functional on shipping builds.
+    return true
+}
+
+private fun isForegroundViaUsageStats(context: Context, callingPackage: String): Boolean? {
+    val identity = Binder.clearCallingIdentity()
+    return try {
+        val ops = context.getSystemService(AppOpsManager::class.java)
+        val mode = ops?.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName)
+        val usageAllowed = mode == AppOpsManager.MODE_ALLOWED ||
+            ((mode == null || mode == AppOpsManager.MODE_DEFAULT) &&
+                context.checkSelfPermission(Manifest.permission.PACKAGE_USAGE_STATS) == PackageManager.PERMISSION_GRANTED)
+        if (!usageAllowed) return null
+
+        val usage = context.getSystemService(UsageStatsManager::class.java) ?: return null
+        val now = System.currentTimeMillis()
+        val start = now - TimeUnit.MINUTES.toMillis(30)
+        val events = usage.queryEvents(start, now) ?: return null
+        val event = UsageEvents.Event()
+        var lastResumedPkg: String? = null
+        var lastResumedTs = -1L
+        var callerResumedTs = -1L
+        var callerStoppedTs = -1L
+        while (events.getNextEvent(event)) {
+            when (event.eventType) {
+                UsageEvents.Event.ACTIVITY_RESUMED -> {
+                    if (event.timeStamp >= lastResumedTs) {
+                        lastResumedTs = event.timeStamp
+                        lastResumedPkg = event.packageName
+                    }
+                    if (event.packageName == callingPackage) {
+                        callerResumedTs = maxOf(callerResumedTs, event.timeStamp)
+                    }
+                }
+                UsageEvents.Event.ACTIVITY_STOPPED -> {
+                    if (event.packageName == callingPackage) {
+                        callerStoppedTs = maxOf(callerStoppedTs, event.timeStamp)
+                    }
+                }
+            }
+        }
+        when {
+            lastResumedPkg == null -> null
+            lastResumedPkg != callingPackage -> false
+            callerStoppedTs > callerResumedTs -> false
+            else -> true
+        }
+    } catch (_: SecurityException) {
+        null
+    } finally {
+        Binder.restoreCallingIdentity(identity)
+    }
 }

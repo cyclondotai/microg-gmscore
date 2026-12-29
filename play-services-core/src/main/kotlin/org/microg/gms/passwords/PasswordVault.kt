@@ -12,6 +12,12 @@ interface PasswordVault {
     fun acceptsAutomaticSave(realm: String): Boolean = enabled && list().none { it.data.blocked && it.data.realm == realm }
     fun upsert(chromePassword: ByteArray)
     fun upsertAutomatic(chromePassword: ByteArray)
+    /**
+     * Atomically updates only `lastFilled` (field 28) when the visible record for [tag] still exists,
+     * is not blocked, and matches [expectedUsername] and [expectedPassword]. Never resurrects a
+     * deleted credential, never overwrites a newer password, and never updates `lastUsed` (field 18).
+     */
+    fun markFilled(tag: String, expectedUsername: String, expectedPassword: String, nowMillis: Long): Boolean = false
     fun delete(chromePassword: ByteArray)
     fun setCustomKey(encryption: ByteArray, mac: ByteArray)
     fun unlockPassphrase(password: ByteArray)

@@ -17,8 +17,14 @@ class PasswordData private constructor(private val proto: Proto) {
     val defaultNote: PasswordNote? get() = notes.singleOrNull { it.name.isEmpty() }
     val encodedNotes: ByteArray? get() = proto.optional(22)
     val createdWindowsMicros: Long get() = proto.integer(11) ?: 0
+    /** When the password was last used to sign in (field 18, Windows epoch micros); 0 when unset. */
+    val lastUsedWindowsMicros: Long get() = proto.integer(18) ?: 0
     /** When the password last changed (field 20, set by [create] and [withPassword]); 0 when never recorded. */
     val passwordModifiedWindowsMicros: Long get() = proto.integer(20) ?: 0
+    /** When the password was last filled (field 28, Windows epoch micros); 0 when unset. */
+    val lastFilledWindowsMicros: Long get() = proto.integer(28) ?: 0
+    val lastUsedMillis: Long get() = windowsMicrosToUnixMillis(lastUsedWindowsMicros)
+    val lastFilledMillis: Long get() = windowsMicrosToUnixMillis(lastFilledWindowsMicros)
     val hasIssues: Boolean get() = proto.optional(19) != null
     fun canFillRealm(requested: String): Boolean = !blocked && password.isNotEmpty() && matchesRealmAuthority(requested)
     fun matchesRealmAuthority(requested: String): Boolean {
@@ -36,6 +42,8 @@ class PasswordData private constructor(private val proto: Proto) {
     fun withPassword(value: String, nowMillis: Long): PasswordData = if (value == password) this else PasswordData(
         proto.replace(8, value.toByteArray(Charsets.UTF_8)).replace(19, null)
             .replaceInteger(20, windowsMicros(nowMillis)))
+    fun withLastUsed(nowMillis: Long): PasswordData = PasswordData(proto.replaceInteger(18, windowsMicros(nowMillis)))
+    fun withLastFilled(nowMillis: Long): PasswordData = PasswordData(proto.replaceInteger(28, windowsMicros(nowMillis)))
     /** An owner identity edit retains notes and future fields, but updates both web authorities. */
     fun withIdentity(url: String, username: String): PasswordData {
         if (username.length > 100_000) throw ProtocolException()
@@ -131,6 +139,8 @@ class PasswordData private constructor(private val proto: Proto) {
             if (nowMillis < 0 || nowMillis > (Long.MAX_VALUE / 1000 - 11_644_473_600_000L)) throw ProtocolException()
             return (nowMillis + 11_644_473_600_000L) * 1000
         }
+        fun windowsMicrosToUnixMillis(micros: Long): Long =
+            if (micros <= 0L) 0L else maxOf(0L, (micros / 1000L) - 11_644_473_600_000L)
         internal fun escapePath(value: String): String {
             val out = StringBuilder()
             val escaped = " \"#%:<>?[\\]^`{|}"

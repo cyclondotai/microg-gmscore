@@ -348,6 +348,8 @@ class VaultSync(private val api: PasswordApi, private val store: VaultStore, pri
 }
 
 data class SyncReceipt(val downloaded: Int, val uploaded: Int, val conflicts: Int, val indeterminate: Int)
-class ConflictException : Exception("Password changed remotely; review required")
+open class ConflictException(message: String = "Password changed remotely; review required") : Exception(message)
+class ExcludedCredentialExistsException : ConflictException("One of the excluded credentials exists on the local device.")
+class PreLaunchCancelledException(message: String = "Operation cancelled before launch") : java.util.concurrent.CancellationException(message)
 class PendingMutationException : Exception("A password change is already pending")
 class VaultResetException : Exception("Remote password vault changed; pending changes require review")

@@ -109,7 +109,7 @@ class LegacyPasswordActivity : PasswordOwnerActivity() {
                 requireOwner()
                 val value = request ?: throw SecurityException()
                 val guard = accountGuard(choice.account, choice.userId)
-                val result = withContext(Dispatchers.IO) {
+                val (result, pendingFill) = withContext(Dispatchers.IO) {
                     guard.checked {
                         LegacyPasswordRequests(this@LegacyPasswordActivity).recheck(value)
                         val repository = vault(choice.account, choice.userId)
@@ -121,20 +121,30 @@ class LegacyPasswordActivity : PasswordOwnerActivity() {
                                 val current = repository.list().singleOrNull { it.id == original.tag() && matcher.canFill(it.data, value.realm) }
                                     ?: throw VaultLockedException()
                                 if (!MessageDigest.isEqual(original.encode(), current.data.encode())) throw ConflictException()
-                                Intent().putExtra(Credential.EXTRA_KEY, Credential.Builder(current.data.username)
+                                val now = System.currentTimeMillis()
+                                val responseIntent = Intent().putExtra(Credential.EXTRA_KEY, Credential.Builder(current.data.username)
                                     .setPassword(current.data.password).setName(current.data.displayName).build())
+                                val markFill: () -> Unit = {
+                                    repository.markFilled(current.id, current.data.username, current.data.password, now)
+                                }
+                                responseIntent to markFill
                             }
                             LegacyPasswordRequests.SAVE -> {
                                 val original = choice.original?.let { PasswordData.decode(Proto.decode(it).one(1)) }
-                                val updated = (original?.withPassword(value.password!!, System.currentTimeMillis()) ?: PasswordData.create(
-                                    value.realm, value.realm, value.username!!, value.password!!, System.currentTimeMillis()))
+                                val now = System.currentTimeMillis()
+                                val updated = (original?.withPassword(value.password!!, now) ?: PasswordData.create(
+                                    value.realm, value.realm, value.username!!, value.password!!, now))
                                     .withDisplayName(value.displayName.orEmpty())
+                                    .withLastUsed(now)
                                 val replacement = Proto.field(1, updated.encode())
                                 if (choice.original == null) repository.insertIfAbsent(replacement)
                                 else repository.editIfUnchanged(choice.original, replacement)
-                                Intent()
+                                choice.account?.let { account ->
+                                    runCatching { AccountCreationHistory.recordCreation(this@LegacyPasswordActivity, account.name, now) }
+                                }
+                                Intent() to null
                             }
-                            LegacyPasswordRequests.DELETE -> { repository.deleteIfUnchanged(choice.original ?: throw SecurityException()); Intent() }
+                            LegacyPasswordRequests.DELETE -> { repository.deleteIfUnchanged(choice.original ?: throw SecurityException()); Intent() to null }
                             else -> throw SecurityException()
                         }
                     }
@@ -143,6 +153,7 @@ class LegacyPasswordActivity : PasswordOwnerActivity() {
                 LegacyPasswordRequests(this@LegacyPasswordActivity).recheck(value)
                 guard.check()
                 setResult(RESULT_OK, result); finish()
+                pendingFill?.let { fill -> recordPasswordFillAsync { guard.checked { fill() } } }
             } catch (_: Exception) { finish() }
             finally { busy = false }
         }

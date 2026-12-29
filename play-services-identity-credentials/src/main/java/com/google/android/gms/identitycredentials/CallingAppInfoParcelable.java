@@ -12,6 +12,7 @@ import android.os.Parcel;
 import android.os.Parcelable;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -28,10 +29,10 @@ public class CallingAppInfoParcelable implements Parcelable {
     private final String packageName;
     @NonNull
     private final List<byte[]> packageCertificates;
-    @NonNull
+    @Nullable
     private final String origin;
 
-    public CallingAppInfoParcelable(@NonNull String packageName, @NonNull List<byte[]> packageCertificates, @NonNull String origin) {
+    public CallingAppInfoParcelable(@NonNull String packageName, @NonNull List<byte[]> packageCertificates, @Nullable String origin) {
         this.packageName = packageName;
         this.packageCertificates = packageCertificates;
         this.origin = origin;
@@ -45,7 +46,7 @@ public class CallingAppInfoParcelable implements Parcelable {
     /**
      * the calling origin
      */
-    @NonNull
+    @Nullable
     public String getOrigin() {
         return origin;
     }

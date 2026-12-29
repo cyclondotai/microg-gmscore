@@ -13,6 +13,10 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.multiprocess.RemoteWorkManager
 import androidx.work.workDataOf
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.microg.gms.auth.AuthManager
@@ -229,6 +233,38 @@ class PasswordRepository private constructor(context: Context, val account: Acco
 
     override fun upsert(chromePassword: ByteArray) = upsert(chromePassword, false)
     override fun upsertAutomatic(chromePassword: ByteArray) = upsert(chromePassword, true)
+
+    override fun markFilled(tag: String, expectedUsername: String, expectedPassword: String, nowMillis: Long): Boolean {
+        checkEnabled()
+        var committed = false
+        store.locked { session ->
+            val state = session.load()
+            val pending = state.mutations.singleOrNull { it.tag == tag }
+            if (pending != null && pending.phase != MutationPhase.QUEUED) return@locked
+            val metadata = requireMetadata(state)
+            checkSnapshotParent(metadata)
+            val keys = unlockLocalOnly(metadata, state.customKey, state.trustedVaultKeys)
+            try {
+                val visible = visibleRecords(state)[tag] ?: return@locked
+                val current = PasswordResourceCodec.read(visible, keys)
+                if (current.blocked || current.username != expectedUsername || current.password != expectedPassword) {
+                    return@locked
+                }
+                val updated = current.withLastFilled(nowMillis)
+                if (updated.lastFilledWindowsMicros == current.lastFilledWindowsMicros) {
+                    return@locked
+                }
+                val base = state.records.singleOrNull { Proto.decode(it).string(2) == tag }
+                val desired = PasswordResourceCodec.encrypt(updated, keys, base ?: visible)
+                localEngine().enqueue(session, if (base == null) MutationKind.CREATE else MutationKind.UPDATE, tag, desired)
+                committed = true
+            } finally {
+                keys.destroy()
+            }
+        }
+        if (committed) scheduleAsync()
+        return committed
+    }
     private fun upsert(chromePassword: ByteArray, automatic: Boolean) {
         checkEnabled()
         val wrapper = Proto.decode(chromePassword)
@@ -552,13 +588,33 @@ class PasswordRepository private constructor(context: Context, val account: Acco
         return DeviceRegistrationSync(transport, { info })
     }
 
-    private fun authenticatedTransport(scope: String = CHROMESYNC_SCOPE,
-        host: String = "chromesyncpasswords-pa.googleapis.com"): PasswordTransport {
+    private fun authenticatedTransport(
+        scope: String = CHROMESYNC_SCOPE,
+        host: String = "chromesyncpasswords-pa.googleapis.com",
+        beforeAttempt: (() -> Unit)? = null,
+        remainingMillis: (() -> Long?)? = null,
+        onAttemptLaunch: ((Boolean) -> Unit)? = null,
+    ): PasswordTransport {
         val auth = authManager(scope)
         val session = PasswordOAuthSession({ checkEnabled(); auth.requestAuthWithBackgroundResolution(false).auth }, auth::invalidateAuthToken)
-        return GooglePasswordTransport({ checkEnabled(); session.token() }, "https://$host/".toHttpUrl(), rejectedToken = session::reject)
+        return GooglePasswordTransport(
+            token = { checkEnabled(); session.token() },
+            endpoint = "https://$host/".toHttpUrl(),
+            rejectedToken = session::reject,
+            beforeAttempt = beforeAttempt,
+            remainingMillis = remainingMillis,
+            onAttemptLaunch = onAttemptLaunch,
+        )
     }
-    internal fun sharingTransport(): PasswordTransport = authenticatedTransport()
+    internal fun sharingTransport(
+        beforeAttempt: (() -> Unit)? = null,
+        remainingMillis: (() -> Long?)? = null,
+        onAttemptLaunch: ((Boolean) -> Unit)? = null,
+    ): PasswordTransport = authenticatedTransport(
+        beforeAttempt = beforeAttempt,
+        remainingMillis = remainingMillis,
+        onAttemptLaunch = onAttemptLaunch,
+    )
     internal fun sharingKeys(metadata: ByteArray, state: VaultState): VaultKeys = unlock(metadata, state.customKey, state.trustedVaultKeys)
     internal fun verifyWifiAccess() = checkEnabled()
     internal fun wifiDeviceRegistration(): DeviceTokenProvider = registration()
@@ -642,4 +698,13 @@ internal interface PasswordSyncWork {
 
 class PasswordView(val id: String, val data: PasswordData, val chromeBytes: ByteArray, val brandName: String? = null) {
     override fun toString(): String = "PasswordView[redacted]"
+}
+
+private val passwordFillRecordScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+/** Records a delivered password fill asynchronously after final authorization and Activity.finish(). */
+internal fun recordPasswordFillAsync(action: () -> Unit) {
+    passwordFillRecordScope.launch {
+        runCatching { action() }
+    }
 }

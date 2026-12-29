@@ -52,6 +52,31 @@ class DevicePasswordVault private constructor(internal val store: AndroidVaultSt
     override fun upsert(chromePassword: ByteArray) = upsert(chromePassword, false)
     override fun upsertAutomatic(chromePassword: ByteArray) = upsert(chromePassword, true)
 
+    override fun markFilled(tag: String, expectedUsername: String, expectedPassword: String, nowMillis: Long): Boolean = store.locked { session ->
+        val state = session.load()
+        val metadata = state.metadata ?: return@locked false
+        val customKey = state.customKey ?: return@locked false
+        val keys = VaultKeys.unlock(metadata, customKey = customKey)
+        try {
+            val old = state.records.singleOrNull { Proto.decode(it).string(2) == tag } ?: return@locked false
+            val current = PasswordResourceCodec.read(old, keys)
+            if (current.blocked || current.username != expectedUsername || current.password != expectedPassword) {
+                return@locked false
+            }
+            val updated = current.withLastFilled(nowMillis)
+            if (updated.lastFilledWindowsMicros == current.lastFilledWindowsMicros) {
+                return@locked false
+            }
+            val entity = PasswordResourceCodec.encrypt(updated, keys, old)
+            state.records.removeAll { Proto.decode(it).string(2) == tag }
+            state.records.add(entity)
+            session.save(state)
+            true
+        } finally {
+            keys.destroy()
+        }
+    }
+
     /** Transactional agent password save inside `store.locked` (CYC-4329). */
     internal fun saveAgentPassword(
         realm: String,

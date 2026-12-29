@@ -22,6 +22,12 @@
         <provider android:authorities="ai.cyclon.migration.restore" />
         <!-- Cyclon: factory baseline; the seal checks who holds Core's authority before sending. -->
         <package android:name="ai.cyclon.core" />
+        <intent>
+            <action android:name="android.service.credentials.CredentialProviderService" />
+        </intent>
+        <intent>
+            <action android:name="android.credentials.EVENTS_SERVICE_ACTION" />
+        </intent>
     </queries>
 
     <permission
@@ -1127,6 +1133,18 @@
             <meta-data
                 android:name="android.credentials.provider"
                 android:resource="@xml/credentials_provider_google_id" />
+        </service>
+
+        <service
+            android:name="com.google.android.gms.auth.api.credentials.credman.service.GcpmCredentialProviderEventsService"
+            android:exported="false"
+            tools:targetApi="34">
+            <intent-filter>
+                <action android:name="android.credentials.EVENTS_SERVICE_ACTION"/>
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.credentials.provider.CredentialProviderEventsService"/>
+            </intent-filter>
         </service>
 
 
