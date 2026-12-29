@@ -15,10 +15,8 @@ import android.util.Log
 private const val TAG = "PhenotypeUpdateReceiver"
 
 /**
- * Prompts cached Phenotype clients (Gboard, Google Home, Android Auto / Gearhead, and Google App /
- * GSA) to refresh their snapshots after a zero-reboot microG update (`MY_PACKAGE_REPLACED`) or
- * post-unlock boot (`BOOT_COMPLETED`, covering direct-boot-aware Gboard and ensuring Google Home /
- * Gearhead / GSA refresh cached snapshots after an OTA).
+ * Prompts cached Phenotype clients to refresh their snapshots after a zero-reboot microG
+ * update (`MY_PACKAGE_REPLACED`) or post-unlock boot (`BOOT_COMPLETED`, including after an OTA).
  *
  * `com.google.android.gms` declares `com.google.android.gms.permission.PHENOTYPE_UPDATE_BROADCAST`
  * (matching stock GMS) so Gearhead's static `PhenotypeUpdateBackgroundBroadcastReceiver` accepts
@@ -83,6 +81,7 @@ class PhenotypeUpdateReceiver : BroadcastReceiver() {
         private val TARGETS = listOf(
             GBOARD_PACKAGE to GBOARD_PHENOTYPE_PACKAGE,
             GOOGLE_HOME_PACKAGE to GOOGLE_HOME_PHENOTYPE_PACKAGE,
+            MESSAGES_PACKAGE to MESSAGES_AUTO_PHENOTYPE_PACKAGE,
             GEARHEAD_PACKAGE to GEARHEAD_PACKAGE,
             GSA_PACKAGE to GSA_AUTO_LIBRARIES_DEVICE_PHENOTYPE_PACKAGE,
             GSA_PACKAGE to GSA_ASSISTANT_DEVICE_PHENOTYPE_PACKAGE,

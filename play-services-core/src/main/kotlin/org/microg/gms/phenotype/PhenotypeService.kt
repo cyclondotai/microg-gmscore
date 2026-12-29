@@ -27,6 +27,8 @@ internal const val GBOARD_PACKAGE = "com.google.android.inputmethod.latin"
 internal const val GBOARD_PHENOTYPE_PACKAGE = "$GBOARD_PACKAGE#$GBOARD_PACKAGE"
 internal const val GOOGLE_HOME_PACKAGE = "com.google.android.apps.chromecast.app"
 internal const val GOOGLE_HOME_PHENOTYPE_PACKAGE = "$GOOGLE_HOME_PACKAGE#$GOOGLE_HOME_PACKAGE"
+internal const val MESSAGES_PACKAGE = "com.google.android.apps.messaging"
+internal const val MESSAGES_AUTO_PHENOTYPE_PACKAGE = "$MESSAGES_PACKAGE.auto#$MESSAGES_PACKAGE"
 internal const val GEARHEAD_PACKAGE = "com.google.android.projection.gearhead"
 internal const val GSA_PACKAGE = "com.google.android.googlequicksearchbox"
 internal const val GSA_AUTO_LIBRARIES_DEVICE_PHENOTYPE_PACKAGE =
@@ -209,7 +211,12 @@ private val CONFIGURATION_OPTIONS = mapOf(
         Flag("45756972", true, 0),
         Flag("45767607", true, 0),
     ),
-    "com.google.android.apps.messaging#com.google.android.apps.messaging" to arrayOf(
+    // Messages 330909063 checks this Phenotype sync marker at startup and when opening
+    // Device pairing. Its default (false) prevents Google Account pairing registration.
+    MESSAGES_AUTO_PHENOTYPE_PACKAGE to arrayOf(
+        Flag("45672842", true, 0),
+    ),
+    "$MESSAGES_PACKAGE#$MESSAGES_PACKAGE" to arrayOf(
         Flag("bugle_phenotype__enable_penpal_conversation", true, 0),
         Flag("bugle_phenotype__bug_325090692_enable_penpal_dasher_check", false, 0),
     ),
