@@ -145,8 +145,8 @@ internal class RecoverableVaultClient(context: Context, private val account: Acc
                     return FolsomMemberPages(accountId, { verify(); accountId }) { page ->
                         verify()
                         service().ListSecurityDomainMembers().executeBlocking(ListSecurityDomainMembersRequest(parent = USERS,
-                            filter = listOf(DomainLifecycleWire.name(domain)), memberSelection = 3, pageToken = page,
-                            filterOptions = FilterOptions(includeDeleted = false), requestId = id)).also { verify() }
+                            includeSecurityDomains = listOf(DomainLifecycleWire.name(domain)), view = 3, pageToken = page,
+                            requestHeader = RequestHeader(forceMasterRead = true), requestId = id)).also { verify() }
                     }.load().members.map { it.encode() }.also { verify() }
                 }
                 override fun vaults(id: String) = vault.list(id)

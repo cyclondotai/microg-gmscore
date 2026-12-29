@@ -160,11 +160,11 @@ suspend fun loadSecurityDomainMembers(context: Context, accountName: String, ses
             client.ListSecurityDomainMembers().executeBlocking(
                 ListSecurityDomainMembersRequest(
                     parent = USERS,
-                    view = emptyList(),
-                    filter = listOf(USERS + SECURITY_DOMAINS + domainId),
-                    memberSelection = 3,
+                    includeMemberTypes = emptyList(),
+                    includeSecurityDomains = listOf(USERS + SECURITY_DOMAINS + domainId),
+                    view = 3,
                     pageToken = pageToken,
-                    filterOptions = FilterOptions(includeDeleted = true),
+                    requestHeader = RequestHeader(forceMasterRead = true),
                     requestId = sessionId
                 )
             )
@@ -192,7 +192,7 @@ suspend fun getSecurityDomainMember(context: Context, accountName: String, sessi
                 GetSecurityDomainMemberRequest(
                     name = USERS + MEMBERS + domainId,
                     view = 2,
-                    filterOptions = FilterOptions(includeDeleted = true),
+                    requestHeader = RequestHeader(forceMasterRead = true),
                     requestId = sessionId
                 )
             )

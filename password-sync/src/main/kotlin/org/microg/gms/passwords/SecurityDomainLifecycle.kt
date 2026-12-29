@@ -133,7 +133,17 @@ object DomainLifecycleWire {
             }
         }
         val byName = snapshot.members.associateBy { Proto.decode(it).string(1) }
-        if (snapshot.recipients.any { byName[Proto.decode(it).string(1)]?.contentEquals(it) != true }) throw ConflictException()
+        for (raw in snapshot.recipients) {
+            val recipient = Proto.decode(raw)
+            val memberBytes = byName[recipient.string(1)] ?: throw ConflictException()
+            val member = Proto.decode(memberBytes)
+            // Recipients may come from a different SecurityDomainMemberView (e.g. view=2 vs view=3 metadata),
+            // so compare member identity, public key, and member type when populated rather than raw view bytes.
+            if (!MessageDigest.isEqual(member.one(2), recipient.one(2))) throw ConflictException()
+            val memberType = member.integer(4)
+            val recipientType = recipient.integer(4)
+            if (memberType != null && recipientType != null && memberType != recipientType) throw ConflictException()
+        }
     }
     fun join(domain: String, pair: ByteArray, keys: List<DomainLifecycleKey>, id: String, crypto: DomainLifecycleCrypto): ByteArray =
         joinPublic(domain, EnrollmentWire.publicKey(pair), keys, id, crypto, true, 0)

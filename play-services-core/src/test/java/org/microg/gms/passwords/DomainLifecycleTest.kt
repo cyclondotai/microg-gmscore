@@ -211,6 +211,62 @@ class DomainLifecycleTest {
         f.recipients = f.members; f.remoteDomain = DomainLifecycleWire.name("hw_protected")
         assertThrows(ProtocolException::class.java) { manager.review() }
     }
+    @Test fun differentMemberViewsWithSameIdentityAndTypeDoNotTriggerFalseConflict() {
+        val f = Fixture()
+        // Simulate Google's real ListSecurityDomainMembers(view=3 SECURITY_DOMAIN_MEMBER_METADATA) vs view=2:
+        // view=3 includes member_metadata (field 6) while view=2 omits it, producing distinct wire bytes.
+        val withMetadata = Proto.decode(f.members.single())
+            .replace(6, Proto.integer(1, 1) + Proto.field(3, Proto.integer(1, 1)))
+            .encode()
+        val withoutMetadata = Proto.decode(f.members.single())
+            .replace(6, null)
+            .encode()
+        assertFalse(withMetadata.contentEquals(withoutMetadata))
+        f.members = listOf(withMetadata)
+        f.recipients = listOf(withoutMetadata)
+        val manager = f.manager()
+        val reviewed = manager.review()
+        assertEquals(1, reviewed.members.size)
+        assertEquals(1, reviewed.recipients.size)
+        // Rotating keys still succeeds when view=3 and view=2 differ only in view-specific fields.
+        manager.prepare(DomainLifecycleKind.ROTATE, reviewed.digest())
+        assertEquals(DomainLifecyclePhase.COMMITTED, f.state().attempt!!.phase)
+        assertEquals(8, f.state().attempt!!.resultEpoch)
+
+        // Mismatched member_type between members and recipients still triggers ConflictException.
+        val wrongTypeRecipient = Proto.decode(withoutMetadata).replaceInteger(4, 2).encode()
+        val fMismatch = Fixture()
+        fMismatch.members = listOf(withMetadata)
+        fMismatch.recipients = listOf(wrongTypeRecipient)
+        assertThrows(ConflictException::class.java) { fMismatch.manager().review() }
+    }
+    @Test fun listAndGetSecurityDomainMemberRequestsEncodeViewAndForceMasterRead() {
+        val listReq = org.microg.gms.auth.folsom.ListSecurityDomainMembersRequest(
+            parent = "users/me",
+            includeSecurityDomains = listOf(domainName),
+            view = 3,
+            requestHeader = org.microg.gms.auth.folsom.RequestHeader(forceMasterRead = true),
+            requestId = "req-1",
+        )
+        val listProto = Proto.decode(listReq.encode())
+        assertEquals("users/me", listProto.string(1))
+        assertEquals(listOf(domainName), listProto.bytes(3).map { it.toString(Charsets.UTF_8) })
+        assertEquals(3L, listProto.integer(4))
+        assertEquals(1L, Proto.decode(listProto.one(7)).integer(1))
+        assertEquals("req-1", listProto.string(8))
+
+        val getReq = org.microg.gms.auth.folsom.GetSecurityDomainMemberRequest(
+            name = EnrollmentWire.memberName(public),
+            view = 2,
+            requestHeader = org.microg.gms.auth.folsom.RequestHeader(forceMasterRead = true),
+            requestId = "req-2",
+        )
+        val getProto = Proto.decode(getReq.encode())
+        assertEquals(EnrollmentWire.memberName(public), getProto.string(1))
+        assertEquals(2L, getProto.integer(2))
+        assertEquals(1L, Proto.decode(getProto.one(3)).integer(1))
+        assertEquals("req-2", getProto.string(4))
+    }
     @Test fun accountRevocationDuringInvokeKeepsDurableLaunchAndCannotReleaseOrCommitSuccess() {
         val f = Fixture()
         f.invokeHook = { kind, request -> f.apply(kind, request); f.actualOwner = "removed-and-readded-account" }
