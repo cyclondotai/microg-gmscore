@@ -231,6 +231,12 @@ public class AccountAuthenticator extends AbstractAccountAuthenticator {
                 result.putString(KEY_AUTHTOKEN, res.auth);
                 return result;
             } else {
+                if (!DeviceAccount.INSTANCE.mayShow(context, account)) {
+                    Bundle result = new Bundle();
+                    result.putInt(KEY_ERROR_CODE, ERROR_CODE_BAD_ARGUMENTS);
+                    result.putString(KEY_ERROR_MESSAGE, "Account unavailable");
+                    return result;
+                }
                 Bundle result = new Bundle();
                 Intent i = new Intent(context, AskPermissionActivity.class);
                 i.putExtra(KEY_ACCOUNT_AUTHENTICATOR_RESPONSE, response);
@@ -252,6 +258,12 @@ public class AccountAuthenticator extends AbstractAccountAuthenticator {
                 return result;
             }
         } catch (ReauthenticationRequiredException e) {
+            if (!DeviceAccount.INSTANCE.mayShow(context, account)) {
+                Bundle result = new Bundle();
+                result.putInt(KEY_ERROR_CODE, ERROR_CODE_BAD_ARGUMENTS);
+                result.putString(KEY_ERROR_MESSAGE, "Account unavailable");
+                return result;
+            }
             if (contactsRequest) Log.w("GmsContactSync", "stage=authorization resolution=REAUTHENTICATE");
             else Log.w(TAG, "Re-authentication required for account " + account.name, e);
             return createReAuthIntentResult(response, account, options);

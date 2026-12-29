@@ -16,6 +16,7 @@ import org.microg.gms.cryptauth.cryptAuthStateFile
 import org.microg.gms.cryptauth.isLockscreenConfigured
 import org.microg.gms.cryptauth.sendDeviceScreenlockState
 import org.microg.gms.cryptauth.withCryptAuthLock
+import org.microg.gms.cyclon.DeviceAccount
 import org.microg.gms.gcm.GcmDatabase
 import org.microg.gms.gcm.GcmPrefs
 import org.microg.gms.settings.SettingsContract
@@ -128,6 +129,7 @@ fun Context.isMicrogAppGcmAllowed(): Boolean {
 }
 
 fun <T> Resolution.initiateFromBackgroundBlocking(context: Context, account: Account, retryFunction: RetryFunction<T>): T? {
+    if (!DeviceAccount.mayShow(context, account)) return null
     when (this) {
         CryptAuthSyncKeys -> return resolveWithCryptAuth(context, account, retryFunction)
         is NoResolution -> {
@@ -152,6 +154,7 @@ fun <T> Resolution.initiateFromBackgroundBlocking(context: Context, account: Acc
 }
 
 fun <T> Resolution.initiateFromForegroundBlocking(context: Context, account: Account, retryFunction: RetryFunction<T>): T? {
+    if (!DeviceAccount.mayShow(context, account)) return null
     when (this) {
         CryptAuthSyncKeys -> return resolveWithCryptAuth(context, account, retryFunction)
         is NoResolution -> {

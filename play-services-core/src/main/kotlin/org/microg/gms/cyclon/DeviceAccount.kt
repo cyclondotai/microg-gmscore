@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.util.Log
+import org.microg.gms.accountaction.cancelAccountNotificationChannel
 import java.util.concurrent.Executors
 
 /**
@@ -77,6 +78,7 @@ object DeviceAccount {
         for (account in manager.getAccountsByType("com.google")) {
             if (!isDevice(context, account)) continue
             runCatching {
+                context.cancelAccountNotificationChannel(account)
                 if (manager.getUserData(account, MARKER) != "1") manager.setUserData(account, MARKER, "1")
                 val packages = manager.getPackagesAndVisibilityForAccount(account).keys +
                     setOf(AccountManager.PACKAGE_NAME_KEY_LEGACY_VISIBLE, AccountManager.PACKAGE_NAME_KEY_LEGACY_NOT_VISIBLE)

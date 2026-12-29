@@ -19,6 +19,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.PendingIntentCompat
 import com.google.android.gms.R
 import org.microg.gms.auth.login.LoginActivity
+import org.microg.gms.cyclon.DeviceAccount
 import org.microg.gms.ui.MainSettingsActivity
 
 private const val CHANNEL_ID = "AccountNotification"
@@ -28,6 +29,7 @@ const val ACCOUNT_NOTIFICATION_CHANNEL_ID = CHANNEL_ID
 
 @RequiresApi(21)
 fun Context.sendAccountReAuthNotification(account: Account) {
+    if (!DeviceAccount.mayShow(this, account)) return
     Log.d(TAG, "sendAccountReAuthNotification: account: ${account.name}")
 
     registerAccountNotificationChannel()
@@ -60,6 +62,7 @@ fun Context.sendAccountReAuthNotification(account: Account) {
 
 @RequiresApi(21)
 fun Context.sendAccountActionNotification(account: Account, action: UserSatisfyRequirements) {
+    if (!DeviceAccount.mayShow(this, account)) return
 
     registerAccountNotificationChannel()
 
@@ -97,6 +100,7 @@ fun Context.sendAccountActionNotification(account: Account, action: UserSatisfyR
 /** Explains, once, that the account's organization requires management microG cannot provide. */
 @RequiresApi(21)
 fun Context.sendAccountUnsupportedNotification(account: Account) {
+    if (!DeviceAccount.mayShow(this, account)) return
     registerAccountNotificationChannel()
 
     val intent = PendingIntentCompat.getActivity(
