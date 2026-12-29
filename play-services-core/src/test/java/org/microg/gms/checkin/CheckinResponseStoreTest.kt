@@ -111,6 +111,20 @@ class CheckinResponseStoreTest {
         assertEquals("the same ID is not sealed at every check-in", 1, sealed.size)
     }
 
+    @Test fun aSealThatCoreDidNotTakeIsOfferedAtTheNextCheckin() {
+        FactoryBaseline.executor = Executor { it.run() }
+        var reply = "error"
+        val sealed = installSealingCore(context, 12345) { reply }
+        fun checkin() = CheckinManager.handleResponse(context, response(), LastCheckinInfo.read(context), "")
+
+        assertNotNull(checkin())
+        reply = "ok"
+        assertNotNull(checkin())
+        assertEquals(2, sealed.size)
+        assertNotNull(checkin())
+        assertEquals(2, sealed.size)
+    }
+
     @Test fun aCheckinDoesNotSealAPhoneWithTheDeviceAccount() {
         FactoryBaseline.executor = Executor { it.run() }
         val sealed = installSealingCore(context, 12345)

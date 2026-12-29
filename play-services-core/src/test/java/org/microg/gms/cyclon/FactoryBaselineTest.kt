@@ -69,6 +69,7 @@ private class FakeHost : FactoryBaselineHost {
     )
     var accepted = true
     var digest: String? = null
+    var identity: String? = null
     var pin = CorePin.OK
     var coreReply: String? = "ok"
     var addResult = true
@@ -111,7 +112,8 @@ private class FakeHost : FactoryBaselineHost {
     }
     override fun enrollmentAccepted(name: String, androidId: Long) = accepted
     override fun sealedDigest() = digest
-    override fun storeSealedDigest(digest: String) { this.digest = digest }
+    override fun sealedIdentity() = identity
+    override fun storeSealed(digest: String, identity: String) { this.digest = digest; this.identity = identity }
     override fun corePin() = pin
     override fun sealToCore(payload: ByteArray): String? {
         sealed += payload.copyOf()
@@ -169,8 +171,8 @@ private fun wiped() = FakeHost().apply {
     data.clear()
 }
 
-/** A Core that takes every seal and keeps its payload. */
-internal fun installSealingCore(context: Context, coreUid: Int): List<ByteArray> {
+/** A Core that keeps the payload of every seal and answers [reply]. */
+internal fun installSealingCore(context: Context, coreUid: Int, reply: () -> String = { "ok" }): List<ByteArray> {
     val received = mutableListOf<ByteArray>()
     val core = object : android.content.ContentProvider() {
         override fun onCreate() = true
@@ -178,7 +180,7 @@ internal fun installSealingCore(context: Context, coreUid: Int): List<ByteArray>
             assertEquals("seal_microg", method)
             assertEquals(1, extras!!.getInt("schema"))
             received += extras.getByteArray("microg")!!.copyOf()
-            return Bundle().apply { putString("result", "ok") }
+            return Bundle().apply { putString("result", reply()) }
         }
         override fun query(u: android.net.Uri, p: Array<out String>?, s: String?, a: Array<out String>?, o: String?) = null
         override fun getType(u: android.net.Uri): String? = null
@@ -222,7 +224,7 @@ private fun checkinOnly(mutate: (JSONObject) -> Unit = {}): ByteArray =
 
 private fun payload(mutate: (JSONObject) -> Unit = {}): ByteArray {
     val host = FakeHost()
-    val json = JSONObject(String(FactoryBaseline.buildPayload(host)!!))
+    val json = JSONObject(String(FactoryBaseline.encode(FactoryBaseline.buildBaseline(host)!!)))
     mutate(json)
     return json.toString().toByteArray()
 }
@@ -314,14 +316,36 @@ class FactoryBaselineTest {
     }
 
     @Test fun aCheckinSealsOnlyAPhoneWithoutTheDeviceAccount() {
-        assertTrue(FactoryBaseline.sealsAfterCheckin(withoutDeviceAccount(), newId = true))
-        assertTrue("not taken yet", FactoryBaseline.sealsAfterCheckin(withoutDeviceAccount(), newId = false))
-        val sealed = withoutDeviceAccount().apply { digest = "sealed" }
-        assertFalse(FactoryBaseline.sealsAfterCheckin(sealed, newId = false))
-        assertTrue(FactoryBaseline.sealsAfterCheckin(sealed, newId = true))
+        assertTrue(FactoryBaseline.sealsAfterCheckin(withoutDeviceAccount()))
         for (accepted in listOf(true, false)) {
-            assertFalse(FactoryBaseline.sealsAfterCheckin(FakeHost().apply { this.accepted = accepted }, newId = true))
+            assertFalse(FactoryBaseline.sealsAfterCheckin(FakeHost().apply { this.accepted = accepted }))
         }
+    }
+
+    /** Each check-in changes the payload, so what counts is whether Core has this ID and token. */
+    @Test fun aCheckinOffersAChangedIdentityUntilCoreHasTakenIt() {
+        val host = withoutDeviceAccount()
+        fun checkin(change: LastCheckinInfo.() -> LastCheckinInfo): Boolean {
+            host.info = host.info.copy(lastCheckin = host.info.lastCheckin + 1).change()
+            return FactoryBaseline.sealsAfterCheckin(host).also { if (it) FactoryBaseline.seal(host) }
+        }
+        host.coreReply = "error"
+        assertTrue(checkin { this })
+        host.coreReply = "ok"
+        assertTrue("the first seal failed", checkin { this })
+        assertFalse(checkin { this })
+
+        for (changed in listOf<LastCheckinInfo.() -> LastCheckinInfo>(
+            { copy(androidId = androidId - 1) }, { copy(securityToken = securityToken + 1) },
+        )) {
+            host.coreReply = "error"
+            assertTrue(checkin(changed))
+            assertTrue("Core still has the one before", checkin { this })
+            host.coreReply = "ok"
+            assertTrue(checkin { this })
+            assertFalse(checkin { this })
+        }
+        assertFalse(host.identity!!.contains(host.info.androidId.toString()))
     }
 
     @Test fun aCheckinOnlyRestoreWritesTheIdentityAndTouchesNoAccount() {
@@ -409,6 +433,12 @@ class FactoryBaselineTest {
             checkinOnly { it.getJSONObject("checkin").put("securityToken", "0") },
             checkinOnly { it.getJSONObject("checkin").put("extra", "x") },
             checkinOnly { it.getJSONObject("checkin").remove("digest") },
+            // Core's FactoryBaselineSchema refuses these too.
+            checkinOnly { it.getJSONObject("checkin").put("lastCheckin", -1L) },
+            checkinOnly { it.getJSONObject("checkin").put("digest", "x".repeat(1_025)) },
+            checkinOnly { it.getJSONObject("checkin").put("versionInfo", "a\u0000b") },
+            checkinOnly { it.getJSONObject("checkin").put("deviceDataVersionInfo", "x".repeat(1_025)) },
+            payload { it.getJSONObject("deviceAccount").getJSONObject("userData").put("services", "x".repeat(8_193)) },
         )
         for ((index, bytes) in invalid.withIndex()) assertNull("case $index", FactoryBaseline.parse(bytes))
     }
