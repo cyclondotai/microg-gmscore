@@ -669,10 +669,17 @@ class DomainLifecycleTest {
                 { pair.copyOf() },
             )
 
-            val result = manager.reconcile()
-            assertEquals(1, directCalls)
-            assertEquals(DomainLifecyclePhase.INDETERMINATE, result.attempt!!.phase)
-            assertEquals(0, result.attempt!!.resultEpoch)
+            if (postFallbackDomainEpoch == 7 && !includeEpoch8InDirect) {
+                assertThrows(ConflictException::class.java) { manager.reconcile() }
+                assertEquals(1, directCalls)
+                assertEquals(DomainLifecyclePhase.LAUNCHED, f.state().attempt!!.phase)
+                assertEquals(0, f.state().attempt!!.resultEpoch)
+            } else {
+                val result = manager.reconcile()
+                assertEquals(1, directCalls)
+                assertEquals(DomainLifecyclePhase.INDETERMINATE, result.attempt!!.phase)
+                assertEquals(0, result.attempt!!.resultEpoch)
+            }
         }
 
         // Case A: direct Get itself already returns epochs 6, 7, and 8 after concurrent rotation.
@@ -680,8 +687,67 @@ class DomainLifecycleTest {
         // Case B: direct Get returns epochs 6 and 7 right before concurrent rotation settles at epoch 8.
         runRotationDuringFallback(includeEpoch8InDirect = false, postFallbackDomainEpoch = 8)
         // Case C: direct Get returns epochs 6 and 7 while post-fallback domain still reports epoch 7
-        // but afterOwn already contains epoch 8 -> must still reject stale commit at epoch 7.
+        // but afterOwn already contains epoch 8 -> torn snapshot rejected with ConflictException, never committed at 7.
         runRotationDuringFallback(includeEpoch8InDirect = false, postFallbackDomainEpoch = 7)
+
+        // Case D: non-fallback path where target member already has complete expected keys (6 and 7)
+        // while another member in the same epoch-7 snapshot already reports epoch 8 -> must reject stale commit.
+        val otherPair = SecureBox.generateKeyPairBytes()
+        try {
+            val otherPub = EnrollmentWire.publicKey(otherPair)
+            val otherKey7 = Proto.integer(1, 7) + Proto.field(2, SecureBox.wrapKey(otherPub, epoch7Raw)) + Proto.field(3, hmac(epoch7Raw, otherPub))
+            val otherKey8 = Proto.integer(1, 8) + Proto.field(2, SecureBox.wrapKey(otherPub, epoch8Raw)) + Proto.field(3, hmac(epoch8Raw, otherPub))
+            val otherMemberWithEpoch8 = Proto.field(1, EnrollmentWire.memberName(otherPub)) + Proto.field(2, otherPub) +
+                Proto.field(3, Proto.field(1, domainName) + Proto.field(3, otherKey7) + Proto.field(3, otherKey8)) + Proto.integer(4, 1)
+            val completeTargetMember = Proto.decode(initialMember())
+                .replaceRepeated(3, listOf(Proto.field(1, domainName) + Proto.field(3, key6Proto) + Proto.field(3, key7Proto)))
+                .encode()
+            val fOtherFuture = Fixture().apply { epoch = 7 }
+            val enrollKeys = listOf(DomainLifecycleKey(6, epoch6Raw), DomainLifecycleKey(7, epoch7Raw))
+            val baseline = DomainLifecycleSnapshot(Proto.field(1, domainName) + Proto.integer(2, 7), emptyList(), emptyList())
+            val enrollId = "enroll-other-member-epoch8"
+            val launched = DomainLifecycleAttempt(
+                id = enrollId,
+                accountId = owner,
+                domain = domain,
+                kind = DomainLifecycleKind.ENROLL,
+                baseline = baseline.encode(),
+                request = DomainLifecycleWire.join(domain, pair, enrollKeys, enrollId, fOtherFuture.crypto),
+                knownKeys = enrollKeys.map { it.encode() },
+                proposedKey = null,
+                phase = DomainLifecyclePhase.LAUNCHED,
+            )
+            fOtherFuture.disk = DomainLifecycleState(pair.copyOf(), launched).encode()
+            var fallbackCalls = 0
+            val managerOtherFuture = DomainLifecycleManager(
+                owner,
+                domain,
+                fOtherFuture.crypto,
+                object : DomainLifecycleRemote {
+                    override fun snapshot(domain: String, requestId: String): DomainLifecycleSnapshot =
+                        DomainLifecycleSnapshot(
+                            Proto.field(1, domainName) + Proto.integer(2, 7),
+                            listOf(completeTargetMember, otherMemberWithEpoch8),
+                            listOf(completeTargetMember),
+                        )
+                    override fun member(name: String, requestId: String): ByteArray? {
+                        fallbackCalls++
+                        return null
+                    }
+                    override fun invoke(kind: DomainLifecycleKind, request: ByteArray): ByteArray =
+                        throw AssertionError("reconcile must not invoke network mutations")
+                },
+                fOtherFuture::state,
+                { value -> fOtherFuture.verify(); fOtherFuture.disk = value.encode() },
+                { fOtherFuture.verify(); enrollKeys.map { DomainLifecycleKey(it.epoch, it.material) } },
+                fOtherFuture::verify,
+                { pair.copyOf() },
+            )
+            assertThrows(ConflictException::class.java) { managerOtherFuture.reconcile() }
+            assertEquals(0, fallbackCalls)
+            assertEquals(DomainLifecyclePhase.LAUNCHED, fOtherFuture.state().attempt!!.phase)
+            assertEquals(0, fOtherFuture.state().attempt!!.resultEpoch)
+        } finally { otherPair.fill(0) }
     }
     @Test fun upgradeFromOriginMainIndeterminateResetBaselinePreservesDigestAndCanRetry() {
         // origin/main produced members in Wire's canonical tag order (1, 2, 3, 4) where view=3 and view=2 matched.
@@ -814,6 +880,23 @@ class DomainLifecycleTest {
             fIncomplete::verify,
             { pair.copyOf() },
         )
+
+        // If direct enrichment observes a future epoch 8 while domain header still reports epoch 7,
+        // both isEnrichedUpgradeBaseline() and retry() must reject RESET dispatch.
+        val key7Only = Proto.decode(Proto.decode(canonicalMember).bytes(3).single()).bytes(3).single()
+        val key8Proto = Proto.integer(1, 8) + Proto.field(2, SecureBox.wrapKey(public, fresh)) + Proto.field(3, hmac(fresh, public))
+        val memberWithFutureEpoch8 = Proto.decode(canonicalMember)
+            .replaceRepeated(3, listOf(Proto.field(1, domainName) + Proto.field(3, key7Only) + Proto.field(3, key8Proto)))
+            .encode()
+        val enrichedWithFutureEpoch8 = DomainLifecycleWire.mergeMemberKeyView(incompleteMember, memberWithFutureEpoch8, domain)
+        val tornCurrentWithEpoch8 = DomainLifecycleSnapshot(domainBytes, listOf(enrichedWithFutureEpoch8), listOf(incompleteMember))
+        assertFalse(
+            "RESET upgrade compatibility must reject future epochs exceeding the domain header",
+            DomainLifecycleWire.isEnrichedUpgradeBaseline(legacyIncompleteBaseline, tornCurrentWithEpoch8, domain),
+        )
+        assertThrows(ConflictException::class.java) {
+            DomainLifecycleWire.validate(tornCurrentWithEpoch8, domain)
+        }
 
         // If server metadata changed (field 6 flipped), compatibility check must still reject retry.
         listMemberForUpgrade = Proto.decode(incompleteMember).replace(6, Proto.integer(1, 0)).encode()

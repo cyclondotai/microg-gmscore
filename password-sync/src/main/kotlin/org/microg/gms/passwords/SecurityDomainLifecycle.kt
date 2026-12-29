@@ -145,11 +145,25 @@ object DomainLifecycleWire {
         return keys
     }
 
+    fun hasFutureMemberEpoch(snapshot: DomainLifecycleSnapshot, domain: String): Boolean {
+        val snapshotEpoch = epoch(snapshot, domain).toLong()
+        return listOf(snapshot.members, snapshot.recipients).any { list ->
+            list.any { raw ->
+                validateMemberKeys(raw, domain).any { (it.integer(1) ?: 0L) > snapshotEpoch }
+            }
+        }
+    }
+
     fun validate(snapshot: DomainLifecycleSnapshot, domain: String) {
-        epoch(snapshot, domain)
+        val snapshotEpoch = epoch(snapshot, domain).toLong()
         for (list in listOf(snapshot.members, snapshot.recipients)) {
             if (list.size > 4096 || list.map { Proto.decode(it).string(1) }.toSet().size != list.size) throw ProtocolException()
-            list.forEach { raw -> validateMemberKeys(raw, domain) }
+            list.forEach { raw ->
+                val keys = validateMemberKeys(raw, domain)
+                // A positive domain epoch cannot consistently coexist with member keys from a newer epoch
+                // (while an absent domain during a partial RESET may still observe lingering old members).
+                if (snapshotEpoch > 0L && keys.any { (it.integer(1) ?: 0L) > snapshotEpoch }) throw ConflictException()
+            }
         }
         val byName = snapshot.members.associateBy { Proto.decode(it).string(1) }
         for (raw in snapshot.recipients) {
@@ -274,6 +288,7 @@ object DomainLifecycleWire {
     ): Boolean {
         if ((baseline.domain == null) != (current.domain == null)) return false
         if (baseline.domain != null && !MessageDigest.isEqual(baseline.domain, current.domain)) return false
+        if (hasFutureMemberEpoch(baseline, domain) || hasFutureMemberEpoch(current, domain)) return false
         val currentEpoch = epoch(current, domain)
         val baseRecipients = baseline.recipients.sortedBy { Proto.decode(it).string(1) }
         val currRecipients = current.recipients.sortedBy { Proto.decode(it).string(1) }
@@ -522,8 +537,8 @@ class DomainLifecycleManager(private val accountId: String, private val domain: 
                     else attempt.knownKeys.map(DomainLifecycleKey::decode)
                 try {
                     val expectedEpochs = expected.map { it.epoch }.toSet()
-                    var epochStable = true
-                    if (!DomainLifecycleWire.hasCompleteMemberKeys(own, domain, expectedEpochs)) {
+                    var epochStable = !DomainLifecycleWire.hasFutureMemberEpoch(current, domain)
+                    if (epochStable && !DomainLifecycleWire.hasCompleteMemberKeys(own, domain, expectedEpochs)) {
                         val direct = remote.member(memberName, UUID.randomUUID().toString())
                         if (direct != null) {
                             own = DomainLifecycleWire.mergeMemberKeyView(own, direct, domain)
@@ -533,15 +548,11 @@ class DomainLifecycleManager(private val accountId: String, private val domain: 
                             } else {
                                 val after = review()
                                 val afterOwn = after.members.singleOrNull { Proto.decode(it).string(1) == memberName }
-                                val afterHasFutureEpoch = after.members.any { member ->
-                                    DomainLifecycleWire.validateMemberKeys(member, domain)
-                                        .any { (it.integer(1) ?: 0L) > currentEpoch.toLong() }
-                                }
                                 if (after.domain == null ||
                                     DomainLifecycleWire.epoch(after, domain) != currentEpoch ||
                                     afterOwn == null ||
                                     !MessageDigest.isEqual(Proto.decode(afterOwn).one(2), public) ||
-                                    afterHasFutureEpoch
+                                    DomainLifecycleWire.hasFutureMemberEpoch(after, domain)
                                 ) {
                                     epochStable = false
                                 }
