@@ -22,7 +22,10 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.microg.gms.auth.AuthConstants
 import org.microg.gms.auth.login.LoginActivity
+import org.microg.gms.cryptauth.cryptAuthStateFile
+import org.microg.gms.cyclon.BackgroundEnrollmentService
 import org.microg.gms.cyclon.DeviceAccount
+import org.microg.gms.cyclon.EnrollmentActivity
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
@@ -31,7 +34,7 @@ import org.robolectric.annotation.Config
 
 /**
  * Cyclon's hidden device account must never surface "Account action required" notifications,
- * error-resolution activities, or CryptAuth attempts to an owner.
+ * error-resolution activities, enrollment chooser entries, or CryptAuth attempts to an owner.
  * Each check includes an owner account control so the tests fail if real account alerts break.
  */
 @RunWith(RobolectricTestRunner::class)
@@ -110,6 +113,11 @@ class DeviceAccountNotificationGuardTest {
             for (resolution in resolutions) {
                 assertNull(resolution.initiateFromBackgroundBlocking(context, hidden, retry))
             }
+            // Proves ErrorResolver itself returned before CryptAuth touched disk state.
+            assertFalse(
+                "CryptAuth must not attempt proof for hidden device account ${hidden.name}",
+                app.cryptAuthStateFile("attempts", hidden.name).exists(),
+            )
         }
         assertEquals(0, retryCalls)
         assertTrue(shadowOf(notifications).allNotifications.isEmpty())
@@ -136,6 +144,10 @@ class DeviceAccountNotificationGuardTest {
             for (resolution in resolutions) {
                 assertNull(resolution.initiateFromForegroundBlocking(activityContext, hidden, retry))
             }
+            assertFalse(
+                "CryptAuth must not attempt foreground proof for hidden device account ${hidden.name}",
+                app.cryptAuthStateFile("attempts", hidden.name).exists(),
+            )
         }
         assertNull("no activity should be started for hidden device accounts", shadowOf(activity).nextStartedActivity)
         assertTrue(shadowOf(notifications).allNotifications.isEmpty())
@@ -147,7 +159,7 @@ class DeviceAccountNotificationGuardTest {
     }
 
     @Test
-    fun accountActionActivityImmediatelyFinishesForDeviceAccount() {
+    fun accountActionActivityImmediatelyFinishesForDeviceAccountAndStaysOpenForOwner() {
         val intent = AccountActionActivity.createIntent(
             app,
             device,
@@ -163,6 +175,14 @@ class DeviceAccountNotificationGuardTest {
         )
         val markedActivity = Robolectric.buildActivity(AccountActionActivity::class.java, markedIntent).create().get()
         assertTrue("AccountActionActivity must finish immediately for marked device account", markedActivity.isFinishing)
+
+        val ownerIntent = AccountActionActivity.createIntent(
+            app,
+            owner,
+            UserSatisfyRequirements(setOf(Requirement.ENABLE_CHECKIN)),
+        )
+        val ownerActivity = Robolectric.buildActivity(AccountActionActivity::class.java, ownerIntent).create().get()
+        assertFalse("AccountActionActivity must stay open for owner account", ownerActivity.isFinishing)
     }
 
     @Test
@@ -179,5 +199,27 @@ class DeviceAccountNotificationGuardTest {
         assertNull("stale device account notification must be cancelled", shadowOf(notifications).getNotification(device.hashCode()))
         assertNotNull("owner notification must remain", shadowOf(notifications).getNotification(owner.hashCode()))
         assertFalse(DeviceAccount.mayShow(app, device))
+    }
+
+    @Test
+    fun enrollmentNeverShowsDeviceAccountInChooserOrHelpNotification() {
+        val owner2 = Account("owner2@example.com", AuthConstants.DEFAULT_ACCOUNT_TYPE)
+
+        // BackgroundEnrollmentService picks the device account even when an owner account is also present.
+        assertEquals(device, BackgroundEnrollmentService.selectAccount(app, arrayOf(device, owner)))
+        assertEquals(owner, BackgroundEnrollmentService.selectAccount(app, arrayOf(owner)))
+        assertNull(BackgroundEnrollmentService.selectAccount(app, arrayOf(owner, owner2)))
+
+        // Help notification is suppressed for hidden device accounts, kept for owner accounts.
+        assertFalse(BackgroundEnrollmentService.shouldNotifyHelp(app, device.name))
+        assertFalse(BackgroundEnrollmentService.shouldNotifyHelp(app, markedDevice.name))
+        assertFalse("pre-selection failure on a phone with a hidden device account must not notify",
+            BackgroundEnrollmentService.shouldNotifyHelp(app, ""))
+        assertTrue(BackgroundEnrollmentService.shouldNotifyHelp(app, owner.name))
+
+        // EnrollmentActivity keeps sole factory device account, but never exposes it in a multi-account chooser.
+        assertEquals(listOf(device), EnrollmentActivity.selectAccountsForUi(app, listOf(device)))
+        assertEquals(listOf(owner), EnrollmentActivity.selectAccountsForUi(app, listOf(device, owner)))
+        assertEquals(listOf(owner, owner2), EnrollmentActivity.selectAccountsForUi(app, listOf(device, owner, owner2)))
     }
 }

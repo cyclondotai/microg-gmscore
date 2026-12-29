@@ -277,7 +277,7 @@ public class AccountAuthenticator extends AbstractAccountAuthenticator {
         }
     }
 
-    private AuthResponse requestAuthForAccountManager(AuthManager authManager, Account account, boolean legacy) throws IOException, ReauthenticationRequiredException {
+    AuthResponse requestAuthForAccountManager(AuthManager authManager, Account account, boolean legacy) throws IOException, ReauthenticationRequiredException {
         try {
             return authManager.requestAuth(legacy);
         } catch (NotOkayException e) {
@@ -323,7 +323,7 @@ public class AccountAuthenticator extends AbstractAccountAuthenticator {
         return result;
     }
 
-    private static class ReauthenticationRequiredException extends Exception {
+    static class ReauthenticationRequiredException extends Exception {
         ReauthenticationRequiredException(Throwable cause) {
             super(cause);
         }

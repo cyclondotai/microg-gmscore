@@ -29,6 +29,7 @@ import org.microg.gms.common.Constants;
 import org.microg.gms.common.DeviceConfiguration;
 import org.microg.gms.common.NotOkayException;
 import org.microg.gms.common.Utils;
+import org.microg.gms.cyclon.DeviceAccount;
 import org.microg.gms.cyclon.FactoryBaseline;
 import org.microg.gms.gservices.DatabaseHelper;
 import org.microg.gms.gservices.GServices;
@@ -54,6 +55,7 @@ public class CheckinManager {
         AccountManager accountManager = AccountManager.get(context);
         String accountType = AuthConstants.DEFAULT_ACCOUNT_TYPE;
         List<CheckinClient.Account> accounts = collectCheckinAccounts(
+                context,
                 accountManager.getAccountsByType(accountType),
                 accountManager,
                 (account, masterToken) -> {
@@ -76,6 +78,7 @@ public class CheckinManager {
     }
 
     static List<CheckinClient.Account> collectCheckinAccounts(
+            Context context,
             Account[] accounts,
             AccountManager accountManager,
             AccountTokenFetcher fetcher) throws IOException {
@@ -90,9 +93,15 @@ public class CheckinManager {
                     result.add(new CheckinClient.Account(account.name, token));
                 }
             } catch (NotOkayException e) {
-                // One rejected account token (e.g. a disconnected device account or expired secondary account)
+                int status = e.getHttpStatus();
+                boolean hiddenDevice = !DeviceAccount.INSTANCE.mayShow(context, account);
+                boolean permanentRejection = status >= 400 && status < 500 && status != 408 && status != 429;
+                if (!hiddenDevice && !permanentRejection) {
+                    throw e;
+                }
+                // A hidden device account (any HTTP failure) or a permanently rejected account token
                 // must not abort periodic check-in for the rest of the phone.
-                Log.w(TAG, "Skipping check-in account cookie after HTTP " + e.getHttpStatus());
+                Log.w(TAG, "Skipping check-in account cookie after HTTP " + status + " (device=" + hiddenDevice + ")");
             }
         }
         return result;

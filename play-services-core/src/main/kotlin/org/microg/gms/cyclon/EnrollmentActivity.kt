@@ -3,6 +3,7 @@ package org.microg.gms.cyclon
 
 import android.accounts.Account
 import android.accounts.AccountManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
@@ -199,7 +200,8 @@ class EnrollmentActivity : ComponentActivity(), EnrollmentChallengeHost {
                 require(info.androidId > 0) // never Settings.Secure.ANDROID_ID or a guessed ID
                 // Google's current UI requires exactly 19 decimal digits. Keep all 64 bits.
                 id = info.androidId.toString().padStart(19, '0')
-                val existing = AccountManager.get(this@EnrollmentActivity).getAccountsByType(AuthConstants.DEFAULT_ACCOUNT_TYPE).toList()
+                val allExisting = AccountManager.get(this@EnrollmentActivity).getAccountsByType(AuthConstants.DEFAULT_ACCOUNT_TYPE).toList()
+                val existing = selectAccountsForUi(this@EnrollmentActivity, allExisting)
                 busy = false
                 when (existing.size) {
                     0 -> addAccount()
@@ -463,6 +465,10 @@ class EnrollmentActivity : ComponentActivity(), EnrollmentChallengeHost {
         internal fun isRegistration(url: String?): Boolean = url?.let { Uri.parse(it) }?.let {
             allowed(it) && it.host == "www.google.com" && it.path == "/android/uncertified/"
         } == true
+
+        /** Never include Cyclon's hidden device account in a multi-account chooser. */
+        internal fun selectAccountsForUi(context: Context, existing: List<Account>): List<Account> =
+            if (existing.size <= 1) existing else DeviceAccount.visible(context, existing)
     }
 }
 

@@ -78,7 +78,6 @@ object DeviceAccount {
         for (account in manager.getAccountsByType("com.google")) {
             if (!isDevice(context, account)) continue
             runCatching {
-                context.cancelAccountNotificationChannel(account)
                 if (manager.getUserData(account, MARKER) != "1") manager.setUserData(account, MARKER, "1")
                 val packages = manager.getPackagesAndVisibilityForAccount(account).keys +
                     setOf(AccountManager.PACKAGE_NAME_KEY_LEGACY_VISIBLE, AccountManager.PACKAGE_NAME_KEY_LEGACY_NOT_VISIBLE)
@@ -107,6 +106,8 @@ object DeviceAccount {
                 }
                 if (syncsOff > 0) Log.i(TAG, "Turned off $syncsOff syncs for Cyclon's device account")
             }.onFailure { Log.w(TAG, "Could not hide Cyclon's device account", it) }
+            runCatching { context.cancelAccountNotificationChannel(account) }
+                .onFailure { Log.w(TAG, "Could not cancel Cyclon device account notification", it) }
         }
     }
 }

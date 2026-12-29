@@ -6,6 +6,7 @@ import android.accounts.Account
 import android.accounts.AccountManager
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -19,8 +20,9 @@ import java.io.IOException
 
 /**
  * A revoked or rejected token on one Google account (such as Cyclon's hidden device account)
- * must not break periodic check-in for the phone, and post-check-in profile sync must ignore
- * hidden device accounts.
+ * must not break periodic check-in for the phone, transient HTTP errors on visible owner accounts
+ * must still propagate so check-in retries, and post-check-in profile sync must ignore hidden
+ * device accounts.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE, sdk = [35])
@@ -39,6 +41,7 @@ class CheckinAccountCookiesTest {
     @Test
     fun rejectedDeviceAccountTokenIsSkippedAndOwnerCookieStillCollected() {
         val collected = CheckinManager.collectCheckinAccounts(
+            context,
             arrayOf(device, owner),
             manager,
         ) { account, _ ->
@@ -54,6 +57,7 @@ class CheckinAccountCookiesTest {
     @Test
     fun rejectedSoleDeviceAccountYieldsEmptyAccountListWithoutAborting() {
         val collected = CheckinManager.collectCheckinAccounts(
+            context,
             arrayOf(device),
             manager,
         ) { _, _ -> throw NotOkayException("Error=BadAuthentication", 403) }
@@ -62,20 +66,64 @@ class CheckinAccountCookiesTest {
     }
 
     @Test
-    fun accountWithoutMasterTokenIsSkipped() {
+    fun transientHttpErrorOnDeviceAccountIsStillSkipped() {
+        for (status in listOf(408, 429, 503)) {
+            val collected = CheckinManager.collectCheckinAccounts(
+                context,
+                arrayOf(device, owner),
+                manager,
+            ) { account, _ ->
+                if (account == device) throw NotOkayException("transient", status)
+                "owner-lsid"
+            }
+            assertEquals("device HTTP $status must be skipped", 1, collected.size)
+            assertEquals(owner.name, collected[0].name)
+        }
+    }
+
+    @Test
+    fun transientHttpErrorOnVisibleOwnerAccountStillPropagates() {
+        for (status in listOf(408, 429, 503)) {
+            try {
+                CheckinManager.collectCheckinAccounts(
+                    context,
+                    arrayOf(owner),
+                    manager,
+                ) { _, _ -> throw NotOkayException("transient", status) }
+                fail("expected owner HTTP $status to propagate")
+            } catch (e: NotOkayException) {
+                assertEquals(status, e.httpStatus)
+            }
+        }
+    }
+
+    @Test
+    fun permanentRejectionOnVisibleOwnerAccountIsSkipped() {
+        val collected = CheckinManager.collectCheckinAccounts(
+            context,
+            arrayOf(owner),
+            manager,
+        ) { _, _ -> throw NotOkayException("Error=BadAuthentication", 403) }
+
+        assertTrue(collected.isEmpty())
+    }
+
+    @Test
+    fun nullLsidAndMissingMasterTokenAreSkipped() {
         val noToken = Account("notoken@example.com", AuthConstants.DEFAULT_ACCOUNT_TYPE)
         assertTrue(manager.addAccountExplicitly(noToken, null, null))
         val called = mutableListOf<String>()
 
         val collected = CheckinManager.collectCheckinAccounts(
-            arrayOf(noToken, owner),
+            context,
+            arrayOf(noToken, device, owner),
             manager,
         ) { account, _ ->
             called += account.name
-            "owner-lsid"
+            if (account == device) null else "owner-lsid"
         }
 
-        assertEquals(listOf(owner.name), called)
+        assertEquals(listOf(device.name, owner.name), called)
         assertEquals(1, collected.size)
         assertEquals(owner.name, collected[0].name)
     }
@@ -83,6 +131,7 @@ class CheckinAccountCookiesTest {
     @Test(expected = IOException::class)
     fun networkFailureStillPropagates() {
         CheckinManager.collectCheckinAccounts(
+            context,
             arrayOf(device),
             manager,
         ) { _, _ -> throw IOException("offline") }
