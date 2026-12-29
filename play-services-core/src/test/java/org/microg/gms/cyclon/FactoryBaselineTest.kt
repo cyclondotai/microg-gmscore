@@ -88,7 +88,7 @@ private class FakeHost : FactoryBaselineHost {
     var clearFailure: Throwable? = null
     var gcmOn = false
     var checkinOn = false
-    /** Runs once after the next identity or marker read has taken its value, like another thread between two reads. */
+    /** Runs once after the next identity, account or marker read has taken its value, like another thread between two reads. */
     var duringNextRead: (() -> Unit)? = null
 
     private fun <T> read(value: T): T {
@@ -99,7 +99,7 @@ private class FakeHost : FactoryBaselineHost {
     override fun now() = NOW
     override fun checkin() = read(info)
     override fun checkinEnabled() = true
-    override fun googleAccounts() = accounts.toList()
+    override fun googleAccounts() = read(accounts.toList())
     override fun isDevice(account: Account) = account.name in devices
     override fun password(account: Account): String? {
         readAccounts += account.name
@@ -123,6 +123,8 @@ private class FakeHost : FactoryBaselineHost {
         if (addResult) {
             accounts += account
             devices += account.name
+            passwords[account.name] = masterToken
+            data[account.name] = userData.toMutableMap()
             added = Triple(account, masterToken, userData)
         }
         return addResult
