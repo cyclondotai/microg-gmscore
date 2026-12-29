@@ -135,22 +135,37 @@ object DomainLifecycleWire {
         }
         val matches = p.bytes(3).map(Proto::decode).filter { it.string(1) == domainName }
         if (matches.size != 1) throw ProtocolException()
-        val keys = matches.single().bytes(3).map(Proto::decode)
+        val membership = matches.single()
+        val keys = membership.bytes(3).map(Proto::decode)
         if (keys.size > 100) throw ProtocolException()
         val seenEpochs = HashSet<Long>(keys.size)
         for (key in keys) {
             val epoch = key.integer(1) ?: 0L
             if (epoch !in 0..Int.MAX_VALUE || !seenEpochs.add(epoch)) throw ProtocolException()
         }
+        val proofs = membership.bytes(4).map(Proto::decode)
+        if (proofs.size > 100) throw ProtocolException()
+        val seenProofEpochs = HashSet<Long>(proofs.size)
+        for (proof in proofs) {
+            val epoch = proof.integer(1) ?: 0L
+            if (epoch !in 0..Int.MAX_VALUE || !seenProofEpochs.add(epoch)) throw ProtocolException()
+        }
         return keys
+    }
+
+    fun memberHasEpochAbove(memberRaw: ByteArray, domain: String, maxEpoch: Long): Boolean {
+        val domainName = name(domain)
+        val membership = Proto.decode(memberRaw).bytes(3).map(Proto::decode).singleOrNull { it.string(1) == domainName }
+            ?: throw ProtocolException()
+        validateMemberKeys(memberRaw, domain)
+        return membership.bytes(3).any { (Proto.decode(it).integer(1) ?: 0L) > maxEpoch } ||
+            membership.bytes(4).any { (Proto.decode(it).integer(1) ?: 0L) > maxEpoch }
     }
 
     fun hasFutureMemberEpoch(snapshot: DomainLifecycleSnapshot, domain: String): Boolean {
         val snapshotEpoch = epoch(snapshot, domain).toLong()
         return listOf(snapshot.members, snapshot.recipients).any { list ->
-            list.any { raw ->
-                validateMemberKeys(raw, domain).any { (it.integer(1) ?: 0L) > snapshotEpoch }
-            }
+            list.any { raw -> memberHasEpochAbove(raw, domain, snapshotEpoch) }
         }
     }
 
@@ -159,10 +174,10 @@ object DomainLifecycleWire {
         for (list in listOf(snapshot.members, snapshot.recipients)) {
             if (list.size > 4096 || list.map { Proto.decode(it).string(1) }.toSet().size != list.size) throw ProtocolException()
             list.forEach { raw ->
-                val keys = validateMemberKeys(raw, domain)
-                // A positive domain epoch cannot consistently coexist with member keys from a newer epoch
-                // (while an absent domain during a partial RESET may still observe lingering old members).
-                if (snapshotEpoch > 0L && keys.any { (it.integer(1) ?: 0L) > snapshotEpoch }) throw ConflictException()
+                validateMemberKeys(raw, domain)
+                // A positive domain epoch cannot consistently coexist with member keys or rotation proofs from
+                // a newer epoch (while an absent domain during a partial RESET may still observe lingering old members).
+                if (snapshotEpoch > 0L && memberHasEpochAbove(raw, domain, snapshotEpoch)) throw ConflictException()
             }
         }
         val byName = snapshot.members.associateBy { Proto.decode(it).string(1) }
@@ -252,6 +267,7 @@ object DomainLifecycleWire {
                     proofsChanged = true
                 }
             }
+            if (mergedProofs.size > 100) throw ProtocolException()
             if (proofsChanged) {
                 mergedMembership = mergedMembership.replaceRepeated(4, mergedProofs.entries.sortedBy { it.key }.map { it.value })
             }
@@ -542,8 +558,7 @@ class DomainLifecycleManager(private val accountId: String, private val domain: 
                         val direct = remote.member(memberName, UUID.randomUUID().toString())
                         if (direct != null) {
                             own = DomainLifecycleWire.mergeMemberKeyView(own, direct, domain)
-                            val mergedKeys = DomainLifecycleWire.validateMemberKeys(own, domain)
-                            if (mergedKeys.any { (it.integer(1) ?: 0L) > currentEpoch.toLong() }) {
+                            if (DomainLifecycleWire.memberHasEpochAbove(own, domain, currentEpoch.toLong())) {
                                 epochStable = false
                             } else {
                                 val after = review()
@@ -559,8 +574,7 @@ class DomainLifecycleManager(private val accountId: String, private val domain: 
                             }
                         }
                     }
-                    val validatedKeys = DomainLifecycleWire.validateMemberKeys(own, domain)
-                    if (validatedKeys.any { (it.integer(1) ?: 0L) > currentEpoch.toLong() }) {
+                    if (DomainLifecycleWire.memberHasEpochAbove(own, domain, currentEpoch.toLong())) {
                         epochStable = false
                     }
                     achieved = if (!epochStable) false else if (external == null) DomainLifecycleWire.memberHas(own, domain, pair!!, expected, crypto) else {

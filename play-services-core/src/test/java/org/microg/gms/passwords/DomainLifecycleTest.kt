@@ -748,6 +748,58 @@ class DomainLifecycleTest {
             assertEquals(DomainLifecyclePhase.LAUNCHED, fOtherFuture.state().attempt!!.phase)
             assertEquals(0, fOtherFuture.state().attempt!!.resultEpoch)
         } finally { otherPair.fill(0) }
+
+        // Case E: direct Get returns epochs 6 and 7 keys plus a future epoch-8 rotation proof (field 4)
+        // while domain header remains at epoch 7 -> must reject stale commit.
+        val futureProof8 = Proto.integer(1, 8) + Proto.field(2, byteArrayOf(1, 2, 3, 4))
+        val epochs67WithFutureProof8 = Proto.decode(initialMember())
+            .replaceRepeated(3, listOf(Proto.field(1, domainName) + Proto.field(3, key6Proto) + Proto.field(3, key7Proto) + Proto.field(4, futureProof8)))
+            .encode()
+        val onlyEpoch7MemberForProofTest = Proto.decode(initialMember())
+            .replaceRepeated(3, listOf(Proto.field(1, domainName) + Proto.field(3, key7Proto)))
+            .encode()
+        val fProof = Fixture().apply { epoch = 7 }
+        val proofEnrollKeys = listOf(DomainLifecycleKey(6, epoch6Raw), DomainLifecycleKey(7, epoch7Raw))
+        val proofBaseline = DomainLifecycleSnapshot(Proto.field(1, domainName) + Proto.integer(2, 7), emptyList(), emptyList())
+        val proofEnrollId = "enroll-future-rotation-proof-8"
+        fProof.disk = DomainLifecycleState(
+            pair.copyOf(),
+            DomainLifecycleAttempt(
+                id = proofEnrollId,
+                accountId = owner,
+                domain = domain,
+                kind = DomainLifecycleKind.ENROLL,
+                baseline = proofBaseline.encode(),
+                request = DomainLifecycleWire.join(domain, pair, proofEnrollKeys, proofEnrollId, fProof.crypto),
+                knownKeys = proofEnrollKeys.map { it.encode() },
+                proposedKey = null,
+                phase = DomainLifecyclePhase.LAUNCHED,
+            ),
+        ).encode()
+        val managerFutureProof = DomainLifecycleManager(
+            owner,
+            domain,
+            fProof.crypto,
+            object : DomainLifecycleRemote {
+                override fun snapshot(domain: String, requestId: String): DomainLifecycleSnapshot =
+                    DomainLifecycleSnapshot(
+                        Proto.field(1, domainName) + Proto.integer(2, 7),
+                        listOf(onlyEpoch7MemberForProofTest),
+                        listOf(onlyEpoch7MemberForProofTest),
+                    )
+                override fun member(name: String, requestId: String): ByteArray = epochs67WithFutureProof8.copyOf()
+                override fun invoke(kind: DomainLifecycleKind, request: ByteArray): ByteArray =
+                    throw AssertionError("reconcile must not invoke network mutations")
+            },
+            fProof::state,
+            { value -> fProof.verify(); fProof.disk = value.encode() },
+            { fProof.verify(); proofEnrollKeys.map { DomainLifecycleKey(it.epoch, it.material) } },
+            fProof::verify,
+            { pair.copyOf() },
+        )
+        val proofResult = managerFutureProof.reconcile()
+        assertEquals(DomainLifecyclePhase.INDETERMINATE, proofResult.attempt!!.phase)
+        assertEquals(0, proofResult.attempt!!.resultEpoch)
     }
     @Test fun upgradeFromOriginMainIndeterminateResetBaselinePreservesDigestAndCanRetry() {
         // origin/main produced members in Wire's canonical tag order (1, 2, 3, 4) where view=3 and view=2 matched.
@@ -897,6 +949,24 @@ class DomainLifecycleTest {
         assertThrows(ConflictException::class.java) {
             DomainLifecycleWire.validate(tornCurrentWithEpoch8, domain)
         }
+
+        // Same future-epoch guard must apply when a member carries only epoch-7 keys plus an epoch-8 rotation proof,
+        // while still permitting epoch-0 absent-domain partial RESET snapshots with lingering rotation proofs.
+        val futureProof8 = Proto.integer(1, 8) + Proto.field(2, byteArrayOf(5, 6, 7, 8))
+        val memberWithFutureProof8 = Proto.decode(canonicalMember)
+            .replaceRepeated(3, listOf(Proto.field(1, domainName) + Proto.field(3, key7Only) + Proto.field(4, futureProof8)))
+            .encode()
+        val enrichedWithFutureProof8 = DomainLifecycleWire.mergeMemberKeyView(incompleteMember, memberWithFutureProof8, domain)
+        val tornProofSnapshot = DomainLifecycleSnapshot(domainBytes, listOf(enrichedWithFutureProof8), listOf(incompleteMember))
+        assertFalse(
+            "RESET upgrade compatibility must reject future rotation-proof epochs exceeding the domain header",
+            DomainLifecycleWire.isEnrichedUpgradeBaseline(legacyIncompleteBaseline, tornProofSnapshot, domain),
+        )
+        assertThrows(ConflictException::class.java) {
+            DomainLifecycleWire.validate(tornProofSnapshot, domain)
+        }
+        // Epoch-0 absent-domain partial RESET snapshot with lingering keys/rotation proofs must remain valid.
+        DomainLifecycleWire.validate(DomainLifecycleSnapshot(null, listOf(memberWithFutureProof8), listOf(memberWithFutureProof8)), domain)
 
         // If server metadata changed (field 6 flipped), compatibility check must still reject retry.
         listMemberForUpgrade = Proto.decode(incompleteMember).replace(6, Proto.integer(1, 0)).encode()
