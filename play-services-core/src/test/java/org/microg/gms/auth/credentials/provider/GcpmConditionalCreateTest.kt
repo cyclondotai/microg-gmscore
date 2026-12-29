@@ -955,16 +955,20 @@ class GcpmConditionalCreateTest {
         assertEquals("Failed downstream Chrome callback must suppress notification", 0, backend1.notifyCount)
         assertEquals("Failed downstream Chrome callback must not record creation history", 0, backend1.recordHistoryCount)
 
-        // 2. Client already settled via timeout before provider calls onSuccessV2 -> rejected -> no false notification.
+        // 2. Client already settled via timeout before provider calls onSuccessV2:
+        // Strip lifecycle cancel hook so the late worker actually invokes onSuccessV2 against the
+        // already-settled ConditionalCreateClient, and verify ConditionalCreateClient throws
+        // IllegalStateException so GcpmCredentialProviderEventsService suppresses notification & history.
         val allowFinish = CountDownLatch(1)
         val workerDone = CountDownLatch(1)
+        val lateOnSuccessV2Attempted = AtomicBoolean(false)
+        val lateOnSuccessV2Rejected = AtomicBoolean(false)
         val backend2 = FakeConditionalCreateBackend(
             caller = defaultCaller,
             lookupResult = ConditionalAccountLookup.Found(
                 ConditionalPasswordCandidate(account, "gaia-1", true, System.currentTimeMillis()),
             ),
             onCreateSyncedPasskey = { _, _, _, _, _, _, _ ->
-                // Simulate late completion that did not observe checkActive before returning.
                 assertTrue(allowFinish.await(5, TimeUnit.SECONDS))
                 """{"id":"late"}"""
             },
@@ -985,11 +989,56 @@ class GcpmConditionalCreateTest {
                 context = app,
                 providerLookup = { gcpmProvider },
                 bindServiceFn = { _, intent, conn, _ ->
-                    val binder = service2.onBind(intent) ?: return@ConditionalCreateClient false
-                    conn.onServiceConnected(gcpmEventsComponent, binder)
+                    val realBinder = ICredentialProviderService.Stub.asInterface(
+                        service2.onBind(intent) ?: return@ConditionalCreateClient false,
+                    )
+                    // Forward to real service without the cancel hook and wrap callback to observe late onSuccessV2.
+                    val interceptingBinder = object : ICredentialProviderService.Stub() {
+                        override fun onCreateCredentialRequest(
+                            request: CreateCredentialRequest,
+                            callingAppInfo: CallingAppInfoParcelable,
+                            callback: ICreateCredentialCallbacks,
+                        ) {
+                            val strippedQuery = Bundle(request.candidateQueryData).apply {
+                                remove(CredentialProviderDiscovery.EXTRA_CONDITIONAL_CREATE_REQUEST_LIFECYCLE)
+                            }
+                            val strippedRequest = CreateCredentialRequest(
+                                request.type,
+                                request.credentialData,
+                                strippedQuery,
+                                request.origin,
+                                request.requestJson,
+                                request.resultReceiver,
+                            )
+                            val observingCallback = object : ICreateCredentialCallbacks.Stub() {
+                                override fun onSuccess() = callback.onSuccess()
+                                override fun onFailure(errorType: String?, errorMessage: String?) =
+                                    callback.onFailure(errorType, errorMessage)
+                                override fun onSuccessV2(
+                                    response: CreateCredentialResponse?,
+                                    pendingIntent: android.app.PendingIntent?,
+                                ) {
+                                    lateOnSuccessV2Attempted.set(true)
+                                    try {
+                                        callback.onSuccessV2(response, pendingIntent)
+                                    } catch (e: IllegalStateException) {
+                                        lateOnSuccessV2Rejected.set(true)
+                                        throw e
+                                    }
+                                }
+                            }
+                            realBinder.onCreateCredentialRequest(strippedRequest, callingAppInfo, observingCallback)
+                        }
+                        override fun onSignalCredentialStateRequest(
+                            request: com.google.android.gms.identitycredentials.SignalCredentialStateRequest?,
+                            callingAppInfo: CallingAppInfoParcelable?,
+                            callback: com.google.android.gms.identitycredentials.provider.ISignalCredentialStateCallbacks?,
+                        ) = realBinder.onSignalCredentialStateRequest(request, callingAppInfo, callback)
+                    }
+                    conn.onServiceConnected(gcpmEventsComponent, interceptingBinder)
                     true
                 },
-                // Deliberately skip onUnbind here to verify ConditionalCreateClient's settled check rejects late onSuccessV2.
+                // Deliberately skip onUnbind here so the late onSuccessV2 path runs against the settled client.
                 unbindServiceFn = { _, _ -> },
                 timeoutMs = 30L,
             ),
@@ -1025,6 +1074,8 @@ class GcpmConditionalCreateTest {
         assertEquals(CommonStatusCodes.INTERNAL_ERROR, capturedStatus?.statusCode)
         allowFinish.countDown()
         assertTrue("Timed out waiting for late worker completion", workerDone.await(5, TimeUnit.SECONDS))
+        assertTrue("Expected late worker to attempt onSuccessV2", lateOnSuccessV2Attempted.get())
+        assertTrue("Expected already-settled client to reject late onSuccessV2", lateOnSuccessV2Rejected.get())
         assertEquals("Already-settled client must reject late onSuccessV2 and suppress notification", 0, backend2.notifyCount)
         assertEquals("Already-settled client must not record creation history", 0, backend2.recordHistoryCount)
     }

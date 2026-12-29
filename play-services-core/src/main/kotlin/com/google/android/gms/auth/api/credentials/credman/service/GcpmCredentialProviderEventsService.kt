@@ -218,23 +218,22 @@ open class GcpmCredentialProviderEventsService : Service() {
                     }
                 } catch (_: CancellationException) {
                     Log.d(TAG, "Conditional create cancelled or timed out before delivery")
-                } finally {
-                    jobRef.get()?.let { activeRequests.remove(it) }
+                }
+            }
+            jobRef.set(job)
+            activeRequests[job] = cancelled
+            val cleanedUp = AtomicBoolean(false)
+            job.invokeOnCompletion {
+                if (cleanedUp.compareAndSet(false, true)) {
+                    activeRequests.remove(job)
                     if (linkedDeath) {
                         runCatching { callbackBinder.unlinkToDeath(deathRecipient, 0) }
                     }
                     onRequestCompleted()
                 }
             }
-            jobRef.set(job)
-            activeRequests[job] = cancelled
             if (cancelled.get()) {
-                activeRequests.remove(job)
-                if (linkedDeath) {
-                    runCatching { callbackBinder.unlinkToDeath(deathRecipient, 0) }
-                }
                 job.cancel()
-                onRequestCompleted()
             } else {
                 job.start()
             }
