@@ -192,7 +192,10 @@ public class CheckinManager {
      */
     static LastCheckinInfo handleResponse(Context context, CheckinResponse response, LastCheckinInfo requested,
                                           String sentDigest) throws IOException {
-        return handleResponse(context, response, requested.getAndroidId(), requested, sentDigest);
+        LastCheckinInfo saved = handleResponse(context, response, requested.getAndroidId(), requested, sentDigest);
+        // Outside the check-in lock: a phone without our device account keeps its new ID through a reset (CYC-6132).
+        if (saved != null) FactoryBaseline.sealAfterCheckin(context, requested.getAndroidId(), saved.getAndroidId());
+        return saved;
     }
 
     private static LastCheckinInfo handleResponse(Context context, CheckinResponse response, long requestedFor,

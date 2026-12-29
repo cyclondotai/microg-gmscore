@@ -2,6 +2,8 @@
  * SPDX-License-Identifier: Apache-2.0 */
 package org.microg.gms.checkin
 
+import android.accounts.Account
+import android.accounts.AccountManager
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
@@ -10,7 +12,9 @@ import android.content.SharedPreferences
 import android.content.pm.ProviderInfo
 import android.database.Cursor
 import android.net.Uri
+import android.os.Bundle
 import okio.ByteString.Companion.encodeUtf8
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -20,6 +24,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.microg.gms.cyclon.DeviceAccount
+import org.microg.gms.cyclon.FactoryBaseline
+import org.microg.gms.cyclon.installSealingCore
 import org.microg.gms.settings.SettingsProvider
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
@@ -27,6 +34,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowContentResolver
 import java.io.IOException
+import java.util.concurrent.Executor
 
 private const val SETTINGS = "com.google.android.gms.microg.settings"
 private const val STORED_ID = 1234567890123456789L
@@ -53,6 +61,7 @@ class CheckinResponseStoreTest {
 
     private lateinit var context: Context
     private val gservices = GServicesProvider()
+    private val previousExecutor = FactoryBaseline.executor
 
     @Before fun setup() {
         val app: Context = RuntimeEnvironment.getApplication()
@@ -65,6 +74,10 @@ class CheckinResponseStoreTest {
         ShadowContentResolver.registerProviderInternal(SETTINGS, settings)
         gservices.attachInfo(context, ProviderInfo().apply { authority = "com.google.android.gsf.gservices" })
         ShadowContentResolver.registerProviderInternal("com.google.android.gsf.gservices", gservices)
+    }
+
+    @After fun cleanup() {
+        FactoryBaseline.executor = previousExecutor
     }
 
     private fun response() = CheckinResponse.Builder()
@@ -84,6 +97,27 @@ class CheckinResponseStoreTest {
         assertEquals(NEW_ID, LastCheckinInfo.read(context).androidId)
         // android_id comes last and marks this identity's settings as saved (CYC-3890).
         assertEquals(listOf("key", "android_id"), gservices.updates)
+    }
+
+    /** CYC-6132: without this a phone set up by invite has nothing sealed until its next boot. */
+    @Test fun theFirstCheckinSealsAPhoneWithoutTheDeviceAccount() {
+        FactoryBaseline.executor = Executor { it.run() }
+        val sealed = installSealingCore(context, 12345)
+        fun checkin() = CheckinManager.handleResponse(context, response(), LastCheckinInfo.read(context), "")
+
+        assertNotNull(checkin())
+        assertTrue(String(sealed.single()).startsWith("""{"schema":2,"checkin":{"androidId":"$NEW_ID""""))
+        assertNotNull(checkin())
+        assertEquals("the same ID is not sealed at every check-in", 1, sealed.size)
+    }
+
+    @Test fun aCheckinDoesNotSealAPhoneWithTheDeviceAccount() {
+        FactoryBaseline.executor = Executor { it.run() }
+        val sealed = installSealingCore(context, 12345)
+        AccountManager.get(context).addAccountExplicitly(Account("cyclondevice@gmail.com", "com.google"), "synthetic",
+            Bundle().apply { putString(DeviceAccount.MARKER, "1") })
+        assertNotNull(CheckinManager.handleResponse(context, response(), LastCheckinInfo.read(context), ""))
+        assertTrue(sealed.isEmpty())
     }
 
     @Test fun aStaleResponseIsDroppedWithItsSettings() {
