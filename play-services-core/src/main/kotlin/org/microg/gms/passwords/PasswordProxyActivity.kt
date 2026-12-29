@@ -12,7 +12,6 @@ import androidx.credentials.provider.ProviderCreateCredentialRequest
 import androidx.credentials.provider.ProviderGetCredentialRequest
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -69,13 +68,8 @@ class PasswordProxyActivity : PasswordOwnerActivity() {
                     }
                 }
                 requireOwner()
-                setResult(RESULT_OK, result)
-                if (pendingFill != null) {
-                    withContext(Dispatchers.IO + NonCancellable) {
-                        runCatching { pendingFill() }
-                    }
-                }
-                finish()
+                setResult(RESULT_OK, result); finish()
+                pendingFill?.let { fill -> recordPasswordFillAsync(fill) }
             } catch (_: Exception) { fail() }
         }
     }

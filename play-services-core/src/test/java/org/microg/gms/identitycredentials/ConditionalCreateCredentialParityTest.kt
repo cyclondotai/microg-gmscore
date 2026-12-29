@@ -577,6 +577,18 @@ class ConditionalCreateCredentialParityTest {
         assertNull(bindResult.handle)
         assertEquals(1, unbindOnFalse.get())
 
+        val unbindOnSecurityException = AtomicInteger(0)
+        val securityExceptionBind = createService(
+            providerLookup = { validProvider() },
+            bindServiceFn = { _, _, _, _ -> throw SecurityException("permission denied") },
+            unbindServiceFn = { _, _ -> unbindOnSecurityException.incrementAndGet() },
+        )
+        val securityResult = invokeCreate(securityExceptionBind, buildConditionalRequest())
+        assertEquals(CommonStatusCodes.INTERNAL_ERROR, securityResult.status.statusCode)
+        assertEquals("Failed to bind to remote service", securityResult.status.statusMessage)
+        assertNull(securityResult.handle)
+        assertEquals(1, unbindOnSecurityException.get())
+
         val unbindOnDisconnect = AtomicInteger(0)
         val disconnected = createService(
             providerLookup = { validProvider() },

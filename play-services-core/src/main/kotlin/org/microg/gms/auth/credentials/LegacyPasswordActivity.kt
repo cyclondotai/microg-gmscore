@@ -21,7 +21,6 @@ import androidx.lifecycle.lifecycleScope
 import com.google.android.gms.R
 import com.google.android.gms.auth.api.credentials.Credential
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.microg.gms.cyclon.CyclonMaterialTheme
@@ -153,13 +152,8 @@ class LegacyPasswordActivity : PasswordOwnerActivity() {
                 requireOwner()
                 LegacyPasswordRequests(this@LegacyPasswordActivity).recheck(value)
                 guard.check()
-                setResult(RESULT_OK, result)
-                if (pendingFill != null) {
-                    withContext(Dispatchers.IO + NonCancellable) {
-                        runCatching { guard.checked { pendingFill() } }
-                    }
-                }
-                finish()
+                setResult(RESULT_OK, result); finish()
+                pendingFill?.let { fill -> recordPasswordFillAsync { guard.checked { fill() } } }
             } catch (_: Exception) { finish() }
             finally { busy = false }
         }

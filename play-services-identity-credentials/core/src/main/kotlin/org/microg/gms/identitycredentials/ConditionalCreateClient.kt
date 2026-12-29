@@ -293,27 +293,18 @@ class ConditionalCreateClient(
         }
 
         Log.d(CONDITIONAL_TAG, "Binding to conditional create events service: $eventsServiceComponent")
-        var bindThrew = false
         val bound = try {
             bindServiceFn(context, bindIntent, connection, BIND_FLAGS_GMS_EVENTS_SERVICE)
         } catch (e: SecurityException) {
-            bindThrew = true
             Log.w(CONDITIONAL_TAG, "SecurityException binding to $eventsServiceComponent", e)
             false
         } catch (e: Exception) {
-            bindThrew = true
             Log.w(CONDITIONAL_TAG, "Exception binding to $eventsServiceComponent", e)
             false
         }
 
-        if (bindThrew) {
-            bindState.set(BIND_UNBOUND)
-            settle(internalError("Failed to bind to remote service"), null)
-            return
-        }
-
-        // Per Android Context.bindService contract, both `true` and `false` return values
-        // register the ServiceConnection and require a matching unbindService() call.
+        // Per Android Context.bindService contract, once bindService() has been invoked (including
+        // when it returns false or throws SecurityException), release the ServiceConnection via unbindService().
         if (!bindState.compareAndSet(BIND_IN_PROGRESS, BIND_BOUND)) {
             releaseBinding()
             return

@@ -13,6 +13,10 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.multiprocess.RemoteWorkManager
 import androidx.work.workDataOf
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.microg.gms.auth.AuthManager
@@ -694,4 +698,13 @@ internal interface PasswordSyncWork {
 
 class PasswordView(val id: String, val data: PasswordData, val chromeBytes: ByteArray, val brandName: String? = null) {
     override fun toString(): String = "PasswordView[redacted]"
+}
+
+private val passwordFillRecordScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+/** Records a delivered password fill asynchronously after final authorization and Activity.finish(). */
+internal fun recordPasswordFillAsync(action: () -> Unit) {
+    passwordFillRecordScope.launch {
+        runCatching { action() }
+    }
 }
