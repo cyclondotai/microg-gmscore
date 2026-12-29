@@ -141,9 +141,14 @@ class SyncedPasskeyVault(context: Context, val account: Account, val accountId: 
         } finally { token.fill(0) }
     }
     /** Persist launch before the RPC; an uncertain create is reconciled by full snapshots, never blindly retried. */
-    fun create(specifics: SyncedPasskey, verifyOwner: () -> Unit, excluded: List<ByteArray> = emptyList()) =
+    fun create(
+        specifics: SyncedPasskey,
+        verifyOwner: () -> Unit,
+        excluded: List<ByteArray> = emptyList(),
+        checkBeforeLaunch: () -> Unit = verifyOwner,
+    ) =
         LocalKeyManager.getInstance(context).withRecoveryAuthority(account.name, accountId) {
-        verifyOwner(); checkRecoveryAuthority()
+        checkBeforeLaunch(); verifyOwner(); checkRecoveryAuthority()
         // A reset between preparing the encrypted registration and its commit invalidates it,
         // including a recreated domain that reuses the same numeric epoch with a different key.
         val liveDomains = domainKeys()
@@ -166,10 +171,10 @@ class SyncedPasskeyVault(context: Context, val account: Account, val accountId: 
                 ownerHistory = state.ownerHistory))
             var launched = false
             try {
-                verifyOwner(); check()
+                checkBeforeLaunch(); verifyOwner(); check()
                 session.saveState(PasskeyState(parent, state.records, state.fetchedMillis, resource, true, state.abandoned,
                     ownerHistory = state.ownerHistory))
-                verifyOwner(); check()
+                checkBeforeLaunch(); verifyOwner(); check()
                 launched = true
                 val result = api.create(parent, resource, token)
                 val returned = PasskeyResourceCodec.read(result, keys)
@@ -239,7 +244,20 @@ class SyncedPasskeyVault(context: Context, val account: Account, val accountId: 
     fun ownerClose(id: String, verifyOwner: () -> Unit) =
         ownerAction(verifyOwner) { manager, _, _, _ -> manager.close(id) }
     fun createSpecifics(rp: String, user: ByteArray, username: String, display: String, pkcs8: ByteArray,
-        verifyOwner: () -> Unit, rapt: String? = null, secretDecorator: ((ByteArray) -> ByteArray)? = null): SyncedPasskey {
+        verifyOwner: () -> Unit, rapt: String? = null, secretDecorator: ((ByteArray) -> ByteArray)? = null): SyncedPasskey =
+        createSpecificsWithSecret(rp, user, username, display, pkcs8, verifyOwner, rapt, secretDecorator) { _, _ -> Unit }.first
+
+    fun <T> createSpecificsWithSecret(
+        rp: String,
+        user: ByteArray,
+        username: String,
+        display: String,
+        pkcs8: ByteArray,
+        verifyOwner: () -> Unit,
+        rapt: String? = null,
+        secretDecorator: ((ByteArray) -> ByteArray)? = null,
+        onPrepared: (SyncedPasskey, PasskeySecret) -> T,
+    ): Pair<SyncedPasskey, T> {
         val domains = domainKeys()
         var devices = emptyList<PasskeyDomainKey>()
         try {
@@ -251,13 +269,23 @@ class SyncedPasskeyVault(context: Context, val account: Account, val accountId: 
             val generated = Proto.field(1, pkcs8) + Proto.field(2, ByteArray(32).also(java.security.SecureRandom()::nextBytes))
             val secret = try { secretDecorator?.invoke(generated) ?: generated.copyOf() } finally { generated.fill(0) }
             val random = java.security.SecureRandom()
-            return try { SyncedPasskey.decode(Proto.field(1, ByteArray(16).also(random::nextBytes)) +
-                Proto.field(2, ByteArray(16).also(random::nextBytes)) + Proto.field(3, SyncedPasskey.checkedRp(rp)) + Proto.field(4, user) +
-                Proto.integer(6, System.currentTimeMillis()) + Proto.field(7, username) + Proto.field(8, display) +
-                Proto.field(19, PasskeyCrypto.encryptWithDevice(secret, key, device)) + Proto.integer(14, key.version.toLong()) +
-                Proto.integer(18, device.version.toLong())) }
-            finally { secret.fill(0) }
-        } finally { domains.forEach(PasskeyDomainKey::close); devices.forEach(PasskeyDomainKey::close) }
+            return try {
+                val specifics = SyncedPasskey.decode(Proto.field(1, ByteArray(16).also(random::nextBytes)) +
+                    Proto.field(2, ByteArray(16).also(random::nextBytes)) + Proto.field(3, SyncedPasskey.checkedRp(rp)) + Proto.field(4, user) +
+                    Proto.integer(6, System.currentTimeMillis()) + Proto.field(7, username) + Proto.field(8, display) +
+                    Proto.field(19, PasskeyCrypto.encryptWithDevice(secret, key, device)) + Proto.integer(14, key.version.toLong()) +
+                    Proto.integer(18, device.version.toLong()))
+                val prepared = PasskeySecret(pkcs8.copyOf(), secret.copyOf()).use { passkeySecret ->
+                    onPrepared(specifics, passkeySecret)
+                }
+                specifics to prepared
+            } finally {
+                secret.fill(0)
+            }
+        } finally {
+            domains.forEach(PasskeyDomainKey::close)
+            devices.forEach(PasskeyDomainKey::close)
+        }
     }
     private fun AndroidPasskeyStore.Session.state(): PasskeyState { val raw = load(); return try { PasskeyState.decode(raw) } finally { raw.fill(0) } }
     private fun AndroidPasskeyStore.Session.saveState(state: PasskeyState) { val raw = state.encode(); try { save(raw) } finally { raw.fill(0) } }

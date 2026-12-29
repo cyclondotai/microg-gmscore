@@ -123,7 +123,7 @@ class LegacyPasswordActivity : PasswordOwnerActivity() {
                                 if (!MessageDigest.isEqual(original.encode(), current.data.encode())) throw ConflictException()
                                 val now = System.currentTimeMillis()
                                 runCatching {
-                                    repository.upsert(Proto.field(1, current.data.withLastUsed(now).withLastFilled(now).encode()))
+                                    repository.markFilled(current.id, current.data.username, current.data.password, now)
                                 }
                                 Intent().putExtra(Credential.EXTRA_KEY, Credential.Builder(current.data.username)
                                     .setPassword(current.data.password).setName(current.data.displayName).build())
@@ -138,6 +138,9 @@ class LegacyPasswordActivity : PasswordOwnerActivity() {
                                 val replacement = Proto.field(1, updated.encode())
                                 if (choice.original == null) repository.insertIfAbsent(replacement)
                                 else repository.editIfUnchanged(choice.original, replacement)
+                                choice.account?.let { account ->
+                                    runCatching { AccountCreationHistory.recordCreation(this@LegacyPasswordActivity, account.name, now) }
+                                }
                                 Intent()
                             }
                             LegacyPasswordRequests.DELETE -> { repository.deleteIfUnchanged(choice.original ?: throw SecurityException()); Intent() }

@@ -48,6 +48,9 @@ class PasswordProxyActivity : PasswordOwnerActivity() {
                         val data = (existing?.data?.withPassword(request.password, now) ?: PasswordData.create(
                             ticket.realm, ticket.realm, request.id, request.password, now)).withLastUsed(now)
                         repo.upsert(Proto.field(1, data.encode()))
+                        ticket.account?.let { account ->
+                            runCatching { AccountCreationHistory.recordCreation(this@PasswordProxyActivity, account.name, now) }
+                        }
                         Intent().also { PendingIntentHandler.setCreateCredentialResponse(it, CreatePasswordResponse()) }
                     } else {
                         val matcher = PasswordAffiliationMatcher(this@PasswordProxyActivity, repo)
@@ -57,7 +60,7 @@ class PasswordProxyActivity : PasswordOwnerActivity() {
                             it.allowedUserIds.isEmpty() || entry.data.username in it.allowedUserIds
                         }) throw SecurityException()
                         runCatching {
-                            repo.upsert(Proto.field(1, entry.data.withLastUsed(now).withLastFilled(now).encode()))
+                            repo.markFilled(entry.id, entry.data.username, entry.data.password, now)
                         }
                         Intent().also { PendingIntentHandler.setGetCredentialResponse(it,
                             GetCredentialResponse(PasswordCredential(entry.data.username, entry.data.password))) }

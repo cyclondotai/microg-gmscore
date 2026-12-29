@@ -2,9 +2,12 @@
  * SPDX-License-Identifier: Apache-2.0 */
 package org.microg.gms.identitycredentials
 
+import android.Manifest
 import android.app.ActivityManager
 import android.app.Application
 import android.app.PendingIntent
+import android.app.usage.UsageEvents
+import android.app.usage.UsageStatsManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -16,6 +19,7 @@ import android.os.Binder
 import android.os.Bundle
 import android.os.IBinder
 import android.os.Parcel
+import android.os.PowerManager
 import android.provider.Settings
 import android.util.Xml
 import androidx.lifecycle.Lifecycle
@@ -179,6 +183,161 @@ class ConditionalCreateCredentialParityTest {
 
         assertEquals(CommonStatusCodes.INTERNAL_ERROR, result.status.statusCode)
         assertEquals("No primary provider found", result.status.statusMessage)
+    }
+
+    @Test
+    fun conditionalCreateForegroundEnforcementUnderShippingPermissionsWithoutRealGetTasks() {
+        // Without REAL_GET_TASKS or PACKAGE_USAGE_STATS (shipping microG permission state):
+        // 1. Non-interactive screen blocks conditional create.
+        val pm = app.getSystemService(Context.POWER_SERVICE) as PowerManager
+        shadowOf(pm).setIsInteractive(false)
+        val screenOff = invokeCreate(createService(providerLookup = { validProvider() }), buildConditionalRequest())
+        assertEquals(CommonStatusCodes.API_NOT_CONNECTED, screenOff.status.statusCode)
+        assertNull(screenOff.handle)
+        shadowOf(pm).setIsInteractive(true)
+
+        // 2. When ActivityManager exposes caller process as background, block with API_NOT_CONNECTED.
+        val am = app.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        shadowOf(am).setProcesses(
+            listOf(
+                ActivityManager.RunningAppProcessInfo().apply {
+                    processName = chromePkg
+                    pkgList = arrayOf(chromePkg)
+                    importance = ActivityManager.RunningAppProcessInfo.IMPORTANCE_CACHED
+                },
+            ),
+        )
+        val bgProcess = invokeCreate(createService(providerLookup = { validProvider() }), buildConditionalRequest())
+        assertEquals(CommonStatusCodes.API_NOT_CONNECTED, bgProcess.status.statusCode)
+        assertNull(bgProcess.handle)
+
+        // 3. When caller process is foreground, proceed.
+        shadowOf(am).setProcesses(
+            listOf(
+                ActivityManager.RunningAppProcessInfo().apply {
+                    processName = chromePkg
+                    pkgList = arrayOf(chromePkg)
+                    importance = ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+                },
+            ),
+        )
+        val fgProcess = invokeCreate(createService(providerLookup = { null }), buildConditionalRequest())
+        assertEquals(CommonStatusCodes.INTERNAL_ERROR, fgProcess.status.statusCode)
+        assertEquals("No primary provider found", fgProcess.status.statusMessage)
+
+        // 4. When Android hides other UIDs (only GMS visible in runningAppProcesses), fall open so Chrome works.
+        shadowOf(am).setProcesses(
+            listOf(
+                ActivityManager.RunningAppProcessInfo().apply {
+                    processName = app.packageName
+                    pkgList = arrayOf(app.packageName)
+                    importance = ActivityManager.RunningAppProcessInfo.IMPORTANCE_SERVICE
+                },
+            ),
+        )
+        val hiddenOtherUids = invokeCreate(createService(providerLookup = { null }), buildConditionalRequest())
+        assertEquals(CommonStatusCodes.INTERNAL_ERROR, hiddenOtherUids.status.statusCode)
+        assertEquals("No primary provider found", hiddenOtherUids.status.statusMessage)
+    }
+
+    @Test
+    fun conditionalCreateUsesUsageStatsForegroundEventsWhenGranted() {
+        shadowOf(app).grantPermissions(Manifest.permission.PACKAGE_USAGE_STATS)
+        val usage = app.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+        val now = System.currentTimeMillis()
+
+        // Chrome resumed most recently -> allowed.
+        shadowOf(usage).addEvent(chromePkg, now - 1_000L, UsageEvents.Event.ACTIVITY_RESUMED)
+        val allowed = invokeCreate(createService(providerLookup = { null }), buildConditionalRequest())
+        assertEquals(CommonStatusCodes.INTERNAL_ERROR, allowed.status.statusCode)
+        assertEquals("No primary provider found", allowed.status.statusMessage)
+
+        // Another app resumed after Chrome -> blocked with API_NOT_CONNECTED.
+        shadowOf(usage).addEvent("com.other.app", now - 500L, UsageEvents.Event.ACTIVITY_RESUMED)
+        val blocked = invokeCreate(createService(providerLookup = { validProvider() }), buildConditionalRequest())
+        assertEquals(CommonStatusCodes.API_NOT_CONNECTED, blocked.status.statusCode)
+        assertNull(blocked.handle)
+    }
+
+    @Test
+    fun conditionalCreateClientPropagatesDeadlineOnlyToInternalEventsService() {
+        var thirdPartyCaptured: CreateCredentialRequest? = null
+        val fakeBinder = object : ICredentialProviderService.Stub() {
+            override fun onCreateCredentialRequest(
+                request: CreateCredentialRequest,
+                callingAppInfo: CallingAppInfoParcelable,
+                callback: ICreateCredentialCallbacks,
+            ) {
+                thirdPartyCaptured = request
+                callback.onFailure("err", "stop")
+            }
+            override fun onSignalCredentialStateRequest(
+                request: SignalCredentialStateRequest?,
+                callingAppInfo: CallingAppInfoParcelable?,
+                callback: ISignalCredentialStateCallbacks?,
+            ) = Unit
+        }
+        invokeCreate(
+            createService(
+                providerLookup = { validProvider() },
+                bindServiceFn = { _, _, conn, _ -> conn.onServiceConnected(thirdPartyEvents, fakeBinder); true },
+                timeoutMs = 5_000L,
+            ),
+            buildConditionalRequest(),
+        )
+        assertEquals(
+            -1L,
+            requireNotNull(thirdPartyCaptured).candidateQueryData.getLong(
+                CredentialProviderDiscovery.EXTRA_CONDITIONAL_CREATE_DEADLINE_ELAPSED_MS,
+                -1L,
+            ),
+        )
+
+        var internalCaptured: CreateCredentialRequest? = null
+        val internalEvents = ComponentName(app.packageName, "com.google.android.gms.auth.api.credentials.credman.service.GcpmCredentialProviderEventsService")
+        val internalProvider = CredentialProviderInfo(
+            serviceComponent = ComponentName(app.packageName, "com.google.android.gms.auth.api.credentials.credman.service.PasswordAndPasskeyService"),
+            capabilities = listOf(CredentialProviderDiscovery.TYPE_PUBLIC_KEY_CREDENTIAL),
+            eventsServiceComponent = internalEvents,
+            deviceSetupServiceComponent = null,
+            isPrimary = true,
+        )
+        val internalBinder = object : ICredentialProviderService.Stub() {
+            override fun onCreateCredentialRequest(
+                request: CreateCredentialRequest,
+                callingAppInfo: CallingAppInfoParcelable,
+                callback: ICreateCredentialCallbacks,
+            ) {
+                internalCaptured = request
+                callback.onFailure("err", "stop")
+            }
+            override fun onSignalCredentialStateRequest(
+                request: SignalCredentialStateRequest?,
+                callingAppInfo: CallingAppInfoParcelable?,
+                callback: ISignalCredentialStateCallbacks?,
+            ) = Unit
+        }
+        val service = IdentityCredentialApiServiceImpl(
+            context = app,
+            clientPackageName = chromePkg,
+            lifecycle = lifecycleOwner.lifecycle,
+            conditionalCreateClient = ConditionalCreateClient(
+                context = app,
+                providerLookup = { internalProvider },
+                bindServiceFn = { _, _, conn, _ -> conn.onServiceConnected(internalEvents, internalBinder); true },
+                unbindServiceFn = { _, _ -> },
+                timeoutMs = 5_000L,
+                elapsedRealtimeFn = { 10_000L },
+            ),
+        )
+        invokeCreate(service, buildConditionalRequest())
+        assertEquals(
+            15_000L,
+            requireNotNull(internalCaptured).candidateQueryData.getLong(
+                CredentialProviderDiscovery.EXTRA_CONDITIONAL_CREATE_DEADLINE_ELAPSED_MS,
+                -1L,
+            ),
+        )
     }
 
     @Test

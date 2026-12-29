@@ -250,7 +250,7 @@ class PasswordAutofillActivity : PasswordOwnerActivity() {
                 .singleOrNull { it.id == selected.tag && matcher.canFill(it.data, selected.realm) } ?: throw VaultLockedException()
             val now = System.currentTimeMillis()
             runCatching {
-                vault.upsert(Proto.field(1, matched.data.withLastUsed(now).withLastFilled(now).encode()))
+                vault.markFilled(matched.id, matched.data.username, matched.data.password, now)
             }
             matched
         }

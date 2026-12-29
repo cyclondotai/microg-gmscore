@@ -81,12 +81,19 @@ class PasswordRepositoryTest {
     @Before fun setUp() {
         // A process singleton that keeps the Context, and so the accounts, of the test that first used it.
         ReflectionHelpers.setStaticField(LocalKeyManager::class.java, "instance", null)
+        if (java.security.Security.getProvider("AndroidKeyStore") == null) {
+            java.security.Security.addProvider(TestAndroidKeyStoreProvider)
+        }
+        TestAndroidKeyStoreProvider.storedKeys.clear()
         previousWork = PasswordRepository.syncWork
         PasswordRepository.syncWork = work
         ShadowContentResolver.registerProviderInternal(SettingsContract.getAuthority(context), PushSettings())
     }
 
-    @After fun tearDown() { PasswordRepository.syncWork = previousWork }
+    @After fun tearDown() {
+        PasswordRepository.syncWork = previousWork
+        java.security.Security.removeProvider("AndroidKeyStore")
+    }
 
     // The vault database outlives a test in this JVM, so every test uses its own Google user ID.
     private fun googleAccount(name: String, userId: String): Account {
@@ -237,5 +244,164 @@ class PasswordRepositoryTest {
         repo.enableForFirstParty()
         assertTrue(repo.enabled)
         assertEquals(2, scheduled.size)
+    }
+
+    @Test fun markFilledUpdatesOnlyLastFilledAndSchedulesSyncAsynchronously() {
+        val account = googleAccount("mark-filled@example.com", "synthetic-mark-filled-1")
+        val enqueueStarted = CountDownLatch(1)
+        val allowEnqueueFinish = CountDownLatch(1)
+        val enqueueFinished = CountDownLatch(1)
+        PasswordRepository.syncWork = object : PasswordSyncWork {
+            override fun enqueuePeriodic(context: Context, name: String, account: Account) = Unit
+            override fun enqueueNow(context: Context, name: String, account: Account) {
+                if (enqueueStarted.count > 0) {
+                    enqueueStarted.countDown()
+                    assertTrue("test release latch timed out", allowEnqueueFinish.await(5, TimeUnit.SECONDS))
+                    enqueueFinished.countDown()
+                }
+            }
+            override fun cancel(context: Context, name: String) = Unit
+        }
+        val repo = PasswordRepository(context, account)
+        repo.store.setEnabled(true)
+        val customKey = NigoriKey(ByteArray(16) { 3 }, ByteArray(16) { 4 })
+        val exported = customKey.export()
+        val metadata = Proto.field(1, "passwords/root") + Proto.field(
+            3,
+            Proto.field(1, customKey.encrypt(Proto.field(2, exported))) + Proto.integer(2, 4),
+        )
+        val initialUsedMs = 1_700_000_000_000L
+        val filledMs = 1_700_000_060_000L
+        val original = PasswordData.create("https://example.com/", "https://example.com/", "alice", "secret-1", initialUsedMs)
+            .withLastUsed(initialUsedMs)
+        val tag = original.tag()
+        val keys = VaultKeys.unlock(metadata, customKey = exported)
+        try {
+            val entity = PasswordResourceCodec.encrypt(original, keys, Proto.field(1, "passwords/$tag") + Proto.field(2, tag) + Proto.field(5, "v1"))
+            repo.store.locked { session ->
+                session.save(VaultState(metadata = metadata, customKey = exported.copyOf(), records = mutableListOf(entity), lastSyncMillis = 1L))
+            }
+        } finally {
+            keys.destroy()
+            customKey.destroy()
+            exported.fill(0)
+        }
+
+        // markFilled must return immediately without blocking on enqueueNow.
+        val updated = repo.markFilled(tag, "alice", "secret-1", filledMs)
+        assertTrue(updated)
+        assertTrue("async sync scheduler should start", enqueueStarted.await(5, TimeUnit.SECONDS))
+        assertEquals("markFilled must not wait for RemoteWorkManager/enqueueNow", 1L, enqueueFinished.count)
+        allowEnqueueFinish.countDown()
+        assertTrue("async sync scheduler should complete", enqueueFinished.await(5, TimeUnit.SECONDS))
+
+        val stored = repo.list().single()
+        assertEquals("markFilled must update lastFilled", filledMs, stored.data.lastFilledMillis)
+        assertEquals("markFilled must not overwrite lastUsed", initialUsedMs, stored.data.lastUsedMillis)
+        assertEquals("secret-1", stored.data.password)
+    }
+
+    @Test fun markFilledDoesNotOverwriteConcurrentPasswordEditOrResurrectDeletedCredential() {
+        // 1. Synced PasswordRepository
+        val account = googleAccount("mark-filled-race@example.com", "synthetic-mark-filled-2")
+        val repo = PasswordRepository(context, account)
+        repo.store.setEnabled(true)
+        val customKey = NigoriKey(ByteArray(16) { 5 }, ByteArray(16) { 6 })
+        val exported = customKey.export()
+        val metadata = Proto.field(1, "passwords/root") + Proto.field(
+            3,
+            Proto.field(1, customKey.encrypt(Proto.field(2, exported))) + Proto.integer(2, 4),
+        )
+        val t0 = 1_700_000_000_000L
+        val original = PasswordData.create("https://shop.example/", "https://shop.example/", "bob", "old-pw", t0)
+        val tag = original.tag()
+        val keys = VaultKeys.unlock(metadata, customKey = exported)
+        try {
+            val entity = PasswordResourceCodec.encrypt(original, keys, Proto.field(1, "passwords/$tag") + Proto.field(2, tag) + Proto.field(5, "v1"))
+            repo.store.locked { session ->
+                session.save(VaultState(metadata = metadata, customKey = exported.copyOf(), records = mutableListOf(entity), lastSyncMillis = 1L))
+            }
+        } finally {
+            keys.destroy()
+            customKey.destroy()
+            exported.fill(0)
+        }
+
+        // Concurrent password change happens before fill timestamp write.
+        repo.upsert(Proto.field(1, original.withPassword("new-pw", t0 + 1_000L).encode()))
+        assertFalse("stale fill must not overwrite newer password", repo.markFilled(tag, "bob", "old-pw", t0 + 2_000L))
+        val afterEdit = repo.list().single().data
+        assertEquals("new-pw", afterEdit.password)
+        assertEquals(0L, afterEdit.lastFilledMillis)
+
+        // Concurrent deletion happens before fill timestamp write.
+        repo.delete(Proto.field(1, afterEdit.encode()))
+        assertFalse("stale fill must not resurrect deleted credential", repo.markFilled(tag, "bob", "new-pw", t0 + 3_000L))
+        assertTrue(repo.list().isEmpty())
+
+        // 2. Local DevicePasswordVault
+        val deviceVault = DevicePasswordVault(context, "mark-filled-device-test")
+        deviceVault.upsert(Proto.field(1, original.withLastUsed(t0).encode()))
+        assertTrue(deviceVault.markFilled(tag, "bob", "old-pw", t0 + 5_000L))
+        val deviceAfterFill = deviceVault.list().single().data
+        assertEquals(t0 + 5_000L, deviceAfterFill.lastFilledMillis)
+        assertEquals(t0, deviceAfterFill.lastUsedMillis)
+
+        deviceVault.upsert(Proto.field(1, deviceAfterFill.withPassword("device-new-pw", t0 + 6_000L).encode()))
+        assertFalse(deviceVault.markFilled(tag, "bob", "old-pw", t0 + 7_000L))
+        assertEquals("device-new-pw", deviceVault.list().single().data.password)
+
+        deviceVault.delete(Proto.field(1, deviceVault.list().single().data.encode()))
+        assertFalse(deviceVault.markFilled(tag, "bob", "device-new-pw", t0 + 8_000L))
+        assertTrue(deviceVault.list().isEmpty())
+    }
+}
+
+private object TestAndroidKeyStoreProvider : java.security.Provider("AndroidKeyStore", 1.0, "In-memory test AndroidKeyStore") {
+    val storedKeys = java.util.concurrent.ConcurrentHashMap<String, javax.crypto.SecretKey>()
+
+    init {
+        put("KeyStore.AndroidKeyStore", TestAndroidKeyStoreSpi::class.java.name)
+        put("KeyGenerator.AES", TestAndroidKeyGeneratorSpi::class.java.name)
+    }
+}
+
+class TestAndroidKeyStoreSpi : java.security.KeyStoreSpi() {
+    override fun engineGetKey(alias: String, password: CharArray?): java.security.Key? = TestAndroidKeyStoreProvider.storedKeys[alias]
+    override fun engineGetCertificateChain(alias: String?): Array<java.security.cert.Certificate>? = null
+    override fun engineGetCertificate(alias: String?): java.security.cert.Certificate? = null
+    override fun engineGetCreationDate(alias: String?): java.util.Date = java.util.Date(0)
+    override fun engineSetKeyEntry(alias: String, key: java.security.Key, password: CharArray?, chain: Array<out java.security.cert.Certificate>?) {
+        if (key is javax.crypto.SecretKey) TestAndroidKeyStoreProvider.storedKeys[alias] = key
+    }
+    override fun engineSetKeyEntry(alias: String?, key: ByteArray?, chain: Array<out java.security.cert.Certificate>?) = Unit
+    override fun engineSetCertificateEntry(alias: String?, cert: java.security.cert.Certificate?) = Unit
+    override fun engineDeleteEntry(alias: String) { TestAndroidKeyStoreProvider.storedKeys.remove(alias) }
+    override fun engineAliases(): java.util.Enumeration<String> = Collections.enumeration(TestAndroidKeyStoreProvider.storedKeys.keys)
+    override fun engineContainsAlias(alias: String): Boolean = TestAndroidKeyStoreProvider.storedKeys.containsKey(alias)
+    override fun engineSize(): Int = TestAndroidKeyStoreProvider.storedKeys.size
+    override fun engineIsKeyEntry(alias: String): Boolean = TestAndroidKeyStoreProvider.storedKeys.containsKey(alias)
+    override fun engineIsCertificateEntry(alias: String?): Boolean = false
+    override fun engineGetCertificateAlias(cert: java.security.cert.Certificate?): String? = null
+    override fun engineStore(stream: java.io.OutputStream?, password: CharArray?) = Unit
+    override fun engineLoad(stream: java.io.InputStream?, password: CharArray?) = Unit
+}
+
+class TestAndroidKeyGeneratorSpi : javax.crypto.KeyGeneratorSpi() {
+    private var alias: String = "default"
+    private var sizeBits: Int = 256
+
+    override fun engineInit(random: java.security.SecureRandom?) = Unit
+    override fun engineInit(params: java.security.spec.AlgorithmParameterSpec?, random: java.security.SecureRandom?) {
+        val spec = params as android.security.keystore.KeyGenParameterSpec
+        alias = spec.keystoreAlias
+        if (spec.keySize > 0) sizeBits = spec.keySize
+    }
+    override fun engineInit(keysize: Int, random: java.security.SecureRandom?) { sizeBits = keysize }
+    override fun engineGenerateKey(): javax.crypto.SecretKey {
+        val raw = ByteArray(sizeBits / 8).also { java.security.SecureRandom().nextBytes(it) }
+        val key = javax.crypto.spec.SecretKeySpec(raw, "AES")
+        TestAndroidKeyStoreProvider.storedKeys[alias] = key
+        return key
     }
 }

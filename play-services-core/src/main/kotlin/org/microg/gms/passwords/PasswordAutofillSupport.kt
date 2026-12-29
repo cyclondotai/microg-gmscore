@@ -300,4 +300,7 @@ internal fun saveAutofillCredential(
         realm, realm, username, password, nowMillis
     )).withLastUsed(nowMillis)
     repo.upsertAutomatic(Proto.field(1, data.encode()))
+    if (account != null) {
+        runCatching { AccountCreationHistory.recordCreation(context, account.name, nowMillis) }
+    }
 }

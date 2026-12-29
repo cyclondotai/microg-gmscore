@@ -2,14 +2,22 @@
  * SPDX-License-Identifier: Apache-2.0 */
 package org.microg.gms.auth.credentials.provider
 
+import android.Manifest
 import android.accounts.Account
 import android.app.Application
+import android.app.NotificationManager
 import android.content.ComponentName
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageInfo
 import android.content.pm.Signature
 import android.content.pm.SigningInfo
+import android.content.res.Resources
 import android.os.Bundle
+import android.os.Parcel
+import android.os.RemoteException
+import android.os.SystemClock
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
@@ -19,14 +27,22 @@ import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Status
 import com.google.android.gms.fido.fido2.api.common.PublicKeyCredentialCreationOptions
 import com.google.android.gms.fido.fido2.api.common.RequestOptions
+import com.google.android.gms.identitycredentials.CallingAppInfoParcelable
 import com.google.android.gms.identitycredentials.CreateCredentialHandle
 import com.google.android.gms.identitycredentials.CreateCredentialRequest
 import com.google.android.gms.identitycredentials.CreateCredentialResponse
 import com.google.android.gms.identitycredentials.internal.IIdentityCredentialCallbacks
+import com.google.android.gms.identitycredentials.provider.ICreateCredentialCallbacks
+import com.google.android.gms.identitycredentials.provider.ICredentialProviderService
+import com.upokecenter.cbor.CBORObject
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
@@ -38,13 +54,26 @@ import org.microg.gms.identitycredentials.ConditionalCreateClient
 import org.microg.gms.identitycredentials.CredentialProviderDiscovery
 import org.microg.gms.identitycredentials.CredentialProviderInfo
 import org.microg.gms.identitycredentials.IdentityCredentialApiServiceImpl
+import org.microg.gms.passwords.AccountCreationHistory
+import org.microg.gms.passwords.PasskeySecret
+import org.microg.gms.passwords.PasswordData
+import org.microg.gms.passwords.Proto
+import org.microg.gms.passwords.SyncedPasskeyManagerActivity
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import java.security.KeyPairGenerator
+import java.security.MessageDigest
+import java.security.interfaces.ECPublicKey
+import java.security.spec.ECGenParameterSpec
+import java.util.Base64
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE, sdk = [35])
@@ -63,45 +92,55 @@ class GcpmConditionalCreateTest {
     fun setUp() {
         app = RuntimeEnvironment.getApplication()
         installSignedPackage("com.android.chrome")
+        app.getSharedPreferences(AccountCreationHistory.PREFS_NAME, Context.MODE_PRIVATE).edit().clear().commit()
     }
 
     @Test
-    fun operationSucceedsAndNotifiesWhenAllGmsPreconditionsHold() = runBlocking {
+    fun operationSucceedsAndDefersNotificationUntilDeliveryCallback() = runBlocking {
         val backend = FakeConditionalCreateBackend(
             caller = defaultCaller,
-            candidate = ConditionalPasswordCandidate(account, "gaia-1", automaticPasskeyUpgradesEnabled = true, recentPasswordTimestampMillis = 999_000L),
+            lookupResult = ConditionalAccountLookup.Found(
+                ConditionalPasswordCandidate(account, "gaia-1", automaticPasskeyUpgradesEnabled = true, recentPasswordTimestampMillis = 999_000L),
+            ),
             createdJson = """{"id":"pk-123","type":"public-key","authenticatorAttachment":"platform"}""",
         )
         val outcome = ConditionalCreateOperation(backend, clockMillis = { 1_000_000L })
             .execute(buildRequest(validConditionalJson()))
 
         assertTrue(outcome is ConditionalCreateOutcome.Success)
-        val response = (outcome as ConditionalCreateOutcome.Success).response
-        assertEquals(ConditionalCreateOperation.TYPE_PUBLIC_KEY_CREDENTIAL, response.type)
+        val success = outcome as ConditionalCreateOutcome.Success
+        assertEquals(ConditionalCreateOperation.TYPE_PUBLIC_KEY_CREDENTIAL, success.response.type)
         assertEquals(
             """{"id":"pk-123","type":"public-key","authenticatorAttachment":"platform"}""",
-            response.data.getString(ConditionalCreateOperation.BUNDLE_KEY_REGISTRATION_RESPONSE_JSON),
+            success.response.data.getString(ConditionalCreateOperation.BUNDLE_KEY_REGISTRATION_RESPONSE_JSON),
         )
-        assertEquals(1, backend.notifyCount)
+        assertEquals("Notification must not fire before delivery callback", 0, backend.notifyCount)
+        assertEquals(0, backend.recordHistoryCount)
         assertEquals(1_000_000L - TimeUnit.MINUTES.toMillis(5), backend.lastCutoffMillis)
+
+        success.onDelivered()
+        assertEquals(1, backend.notifyCount)
+        assertEquals(1, backend.recordHistoryCount)
     }
 
     @Test
     fun operationRejectsMissingOrDiscouragedResidentKeyAndAcceptsPreferredOrRequired() = runBlocking {
         val backend = FakeConditionalCreateBackend(
             caller = defaultCaller,
-            candidate = ConditionalPasswordCandidate(account, "gaia-1", true, 999_000L),
+            lookupResult = ConditionalAccountLookup.Found(
+                ConditionalPasswordCandidate(account, "gaia-1", true, 999_000L),
+            ),
         )
         val op = ConditionalCreateOperation(backend, clockMillis = { 1_000_000L })
 
         val noSelection = op.execute(buildRequest(validConditionalJson(authSelectionJson = null)))
-        assertFailure(noSelection, ConditionalCreateOperation.TYPE_CREATE_UNKNOWN, "The request is not valid for creating passkey.")
+        assertFailure(noSelection, ConditionalCreateOperation.TYPE_CREATE_DOM_NOT_ALLOWED, "[50180] The request is not valid for creating passkey.")
 
         val discouraged = op.execute(buildRequest(validConditionalJson(authSelectionJson = """{"residentKey":"discouraged"}""")))
-        assertFailure(discouraged, ConditionalCreateOperation.TYPE_CREATE_UNKNOWN, "The request is not valid for creating passkey.")
+        assertFailure(discouraged, ConditionalCreateOperation.TYPE_CREATE_DOM_NOT_ALLOWED, "[50180] The request is not valid for creating passkey.")
 
         val requireFalse = op.execute(buildRequest(validConditionalJson(authSelectionJson = """{"requireResidentKey":false}""")))
-        assertFailure(requireFalse, ConditionalCreateOperation.TYPE_CREATE_UNKNOWN, "The request is not valid for creating passkey.")
+        assertFailure(requireFalse, ConditionalCreateOperation.TYPE_CREATE_DOM_NOT_ALLOWED, "[50180] The request is not valid for creating passkey.")
 
         assertTrue(op.execute(buildRequest(validConditionalJson(authSelectionJson = """{"residentKey":"preferred"}"""))) is ConditionalCreateOutcome.Success)
         assertTrue(op.execute(buildRequest(validConditionalJson(authSelectionJson = """{"residentKey":"required"}"""))) is ConditionalCreateOutcome.Success)
@@ -109,93 +148,482 @@ class GcpmConditionalCreateTest {
     }
 
     @Test
-    fun operationRejectsWhenNoRecentPasswordOrPreferenceDisabledOrVaultNotReady() = runBlocking {
-        val noPassword = FakeConditionalCreateBackend(caller = defaultCaller, candidate = null)
-        assertFailure(
-            ConditionalCreateOperation(noPassword, clockMillis = { 1_000_000L }).execute(buildRequest(validConditionalJson())),
-            ConditionalCreateOperation.TYPE_CREATE_UNKNOWN,
-            ConditionalCreateOperation.MSG_CONDITIONS_NOT_MET,
+    fun tableDrivenGms264531ProviderExceptionTypesAndPrefixedMessages() = runBlocking {
+        data class Case(
+            val label: String,
+            val request: CreateCredentialRequest,
+            val backend: FakeConditionalCreateBackend,
+            val expectedType: String,
+            val expectedMessage: String,
         )
 
-        val prefDisabled = FakeConditionalCreateBackend(
-            caller = defaultCaller,
-            candidate = ConditionalPasswordCandidate(account, "gaia-1", automaticPasskeyUpgradesEnabled = false, recentPasswordTimestampMillis = 999_000L),
-        )
-        assertFailure(
-            ConditionalCreateOperation(prefDisabled, clockMillis = { 1_000_000L }).execute(buildRequest(validConditionalJson())),
-            ConditionalCreateOperation.TYPE_CREATE_UNKNOWN,
-            ConditionalCreateOperation.MSG_CONDITIONS_NOT_MET,
+        val validCand = ConditionalPasswordCandidate(account, "gaia-1", true, 999_000L)
+        val cases = listOf(
+            Case(
+                label = "missing subtype",
+                request = CreateCredentialRequest(ConditionalCreateOperation.TYPE_PUBLIC_KEY_CREDENTIAL, Bundle(), Bundle(), null, null, null),
+                backend = FakeConditionalCreateBackend(caller = defaultCaller, lookupResult = ConditionalAccountLookup.Found(validCand)),
+                expectedType = ConditionalCreateOperation.TYPE_CREATE_UNKNOWN,
+                expectedMessage = "Request could not be constructed",
+            ),
+            Case(
+                label = "invalid conditional request (50180)",
+                request = buildRequest(validConditionalJson(authSelectionJson = """{"residentKey":"discouraged"}""")),
+                backend = FakeConditionalCreateBackend(caller = defaultCaller, lookupResult = ConditionalAccountLookup.Found(validCand)),
+                expectedType = ConditionalCreateOperation.TYPE_CREATE_DOM_NOT_ALLOWED,
+                expectedMessage = "[50180] The request is not valid for creating passkey.",
+            ),
+            Case(
+                label = "invalid calling package (28442)",
+                request = buildRequest(validConditionalJson()),
+                backend = FakeConditionalCreateBackend(
+                    caller = defaultCaller,
+                    lookupResult = ConditionalAccountLookup.Found(validCand),
+                    resolveCallerError = SecurityException("untrusted"),
+                ),
+                expectedType = ConditionalCreateOperation.TYPE_CREATE_GPM_CUSTOM,
+                expectedMessage = "[28442] Invalid calling package.",
+            ),
+            Case(
+                label = "no accounts (50184)",
+                request = buildRequest(validConditionalJson()),
+                backend = FakeConditionalCreateBackend(
+                    caller = defaultCaller,
+                    lookupResult = ConditionalAccountLookup.NotEligible(ConditionalCreateErrors.CODE_NO_ACCOUNT),
+                ),
+                expectedType = ConditionalCreateOperation.TYPE_CREATE_DOM_NOT_ALLOWED,
+                expectedMessage = "[50184] Conditions are not met to create a passkey.",
+            ),
+            Case(
+                label = "no passwords (50185)",
+                request = buildRequest(validConditionalJson()),
+                backend = FakeConditionalCreateBackend(
+                    caller = defaultCaller,
+                    lookupResult = ConditionalAccountLookup.NotEligible(ConditionalCreateErrors.CODE_NO_PASSWORDS),
+                ),
+                expectedType = ConditionalCreateOperation.TYPE_CREATE_DOM_NOT_ALLOWED,
+                expectedMessage = "[50185] Conditions are not met to create a passkey.",
+            ),
+            Case(
+                label = "no matching username (50186)",
+                request = buildRequest(validConditionalJson()),
+                backend = FakeConditionalCreateBackend(
+                    caller = defaultCaller,
+                    lookupResult = ConditionalAccountLookup.NotEligible(ConditionalCreateErrors.CODE_NO_MATCHING_USERNAME),
+                ),
+                expectedType = ConditionalCreateOperation.TYPE_CREATE_DOM_NOT_ALLOWED,
+                expectedMessage = "[50186] Conditions are not met to create a passkey.",
+            ),
+            Case(
+                label = "no recent password (50187)",
+                request = buildRequest(validConditionalJson()),
+                backend = FakeConditionalCreateBackend(
+                    caller = defaultCaller,
+                    lookupResult = ConditionalAccountLookup.NotEligible(ConditionalCreateErrors.CODE_NO_RECENT_PASSWORD),
+                ),
+                expectedType = ConditionalCreateOperation.TYPE_CREATE_DOM_NOT_ALLOWED,
+                expectedMessage = "[50187] Conditions are not met to create a passkey.",
+            ),
+            Case(
+                label = "automatic upgrades disabled (50181)",
+                request = buildRequest(validConditionalJson()),
+                backend = FakeConditionalCreateBackend(
+                    caller = defaultCaller,
+                    lookupResult = ConditionalAccountLookup.Found(
+                        ConditionalPasswordCandidate(account, "gaia-1", automaticPasskeyUpgradesEnabled = false, recentPasswordTimestampMillis = 999_000L),
+                    ),
+                ),
+                expectedType = ConditionalCreateOperation.TYPE_CREATE_DOM_NOT_ALLOWED,
+                expectedMessage = "[50181] Conditions are not met to create a passkey.",
+            ),
+            Case(
+                label = "RP ID validation failed (50152)",
+                request = buildRequest(validConditionalJson()),
+                backend = FakeConditionalCreateBackend(
+                    caller = defaultCaller,
+                    lookupResult = ConditionalAccountLookup.Found(validCand),
+                    rpValidationError = SecurityException("rp mismatch"),
+                ),
+                expectedType = ConditionalCreateOperation.TYPE_CREATE_DOM_DATA,
+                expectedMessage = "[50152] RP ID cannot be validated.",
+            ),
+            Case(
+                label = "screen lock missing (50166)",
+                request = buildRequest(validConditionalJson()),
+                backend = FakeConditionalCreateBackend(
+                    caller = defaultCaller,
+                    lookupResult = ConditionalAccountLookup.Found(validCand),
+                    deviceSecure = false,
+                ),
+                expectedType = ConditionalCreateOperation.TYPE_CREATE_DOM_CONSTRAINT,
+                expectedMessage = "[50166] Screen lock is missing.",
+            ),
+            Case(
+                label = "vault not ready (50188)",
+                request = buildRequest(validConditionalJson()),
+                backend = FakeConditionalCreateBackend(
+                    caller = defaultCaller,
+                    lookupResult = ConditionalAccountLookup.Found(validCand),
+                    vaultReady = false,
+                ),
+                expectedType = ConditionalCreateOperation.TYPE_CREATE_DOM_INVALID_STATE,
+                expectedMessage = "[50188] Conditions are not met to create a passkey.",
+            ),
+            Case(
+                label = "excluded credential exists (50157)",
+                request = buildRequest(validConditionalJson()),
+                backend = FakeConditionalCreateBackend(
+                    caller = defaultCaller,
+                    lookupResult = ConditionalAccountLookup.Found(validCand),
+                    excludedExists = true,
+                ),
+                expectedType = ConditionalCreateOperation.TYPE_CREATE_DOM_INVALID_STATE,
+                expectedMessage = "[50157] One of the excluded credentials exists on the local device.",
+            ),
         )
 
-        val vaultLocked = FakeConditionalCreateBackend(
-            caller = defaultCaller,
-            candidate = ConditionalPasswordCandidate(account, "gaia-1", true, 999_000L),
-            vaultReady = false,
-        )
-        assertFailure(
-            ConditionalCreateOperation(vaultLocked, clockMillis = { 1_000_000L }).execute(buildRequest(validConditionalJson())),
-            ConditionalCreateOperation.TYPE_CREATE_UNKNOWN,
-            ConditionalCreateOperation.MSG_CONDITIONS_NOT_MET,
-        )
+        for (case in cases) {
+            val outcome = ConditionalCreateOperation(case.backend, clockMillis = { 1_000_000L }).execute(case.request)
+            assertTrue("${case.label}: expected failure, got $outcome", outcome is ConditionalCreateOutcome.Failure)
+            val failure = outcome as ConditionalCreateOutcome.Failure
+            assertEquals("${case.label}: errorType", case.expectedType, failure.errorType)
+            assertEquals("${case.label}: errorMessage", case.expectedMessage, failure.errorMessage)
+        }
     }
 
     @Test
-    fun operationMapsCallerRpIdScreenLockAndExcludedCredentialErrorsLikeGms() = runBlocking {
-        val badCaller = FakeConditionalCreateBackend(
+    fun multiAccountRankingPrefersCreationHistoryOverRecencyMatchingGms() {
+        val accountA = Account("a-newer-fill@example.com", "com.google")
+        val accountB = Account("b-preferred-creation@example.com", "com.google")
+
+        val candA = ConditionalPasswordCandidate(accountA, "gaia-a", true, recentPasswordTimestampMillis = 999_000L)
+        val candB = ConditionalPasswordCandidate(accountB, "gaia-b", true, recentPasswordTimestampMillis = 900_000L)
+
+        // Account B has older fill (still within 5-minute cutoff) but newer creation history -> B wins!
+        AccountCreationHistory.recordCreation(app, accountA.name, 100_000L)
+        AccountCreationHistory.recordCreation(app, accountB.name, 500_000L)
+        val selected = ConditionalCreateOperation.selectPreferredCandidate(listOf(candA, candB)) { acc ->
+            AccountCreationHistory.getTimestamp(app, acc.name)
+        }
+        assertEquals(accountB, selected?.account)
+
+        // After Account A records a newer passkey creation, Account A now wins.
+        AccountCreationHistory.recordCreation(app, accountA.name, 600_000L)
+        val afterUpdate = ConditionalCreateOperation.selectPreferredCandidate(listOf(candA, candB)) { acc ->
+            AccountCreationHistory.getTimestamp(app, acc.name)
+        }
+        assertEquals(accountA, afterUpdate?.account)
+    }
+
+    @Test
+    fun strictFiveMinuteBoundaryAcceptsCutoffPlusOneAndRejectsExactCutoff() {
+        val nowMillis = 1_700_000_300_000L
+        val cutoffMillis = nowMillis - TimeUnit.MINUTES.toMillis(5)
+
+        val atCutoffFill = PasswordData.create("https://signin.ebay.com/", "https://signin.ebay.com/", "user@example.com", "pw", 1L)
+            .withLastFilled(cutoffMillis)
+        assertEquals(cutoffMillis, atCutoffFill.lastFilledMillis)
+        assertFalse("exact cutoff must not satisfy strict > cutoff", maxOf(atCutoffFill.lastUsedMillis, atCutoffFill.lastFilledMillis) > cutoffMillis)
+
+        val justInsideFill = atCutoffFill.withLastFilled(cutoffMillis + 1L)
+        assertEquals(cutoffMillis + 1L, justInsideFill.lastFilledMillis)
+        assertTrue("cutoff + 1ms must satisfy strict > cutoff", maxOf(justInsideFill.lastUsedMillis, justInsideFill.lastFilledMillis) > cutoffMillis)
+
+        val atCutoffUsed = PasswordData.create("https://signin.ebay.com/", "https://signin.ebay.com/", "user@example.com", "pw", 1L)
+            .withLastUsed(cutoffMillis)
+        assertFalse(maxOf(atCutoffUsed.lastUsedMillis, atCutoffUsed.lastFilledMillis) > cutoffMillis)
+
+        val justInsideUsed = atCutoffUsed.withLastUsed(cutoffMillis + 1L)
+        assertTrue(maxOf(justInsideUsed.lastUsedMillis, justInsideUsed.lastFilledMillis) > cutoffMillis)
+    }
+
+    @Test
+    fun delayedAuthorizationPastDeadlineAbortsBeforeCreateAndNeverNotifies() {
+        val elapsedMs = AtomicLong(10_000L)
+        val createPersisted = AtomicBoolean(false)
+        val callbackInvoked = AtomicBoolean(false)
+        val backend = FakeConditionalCreateBackend(
             caller = defaultCaller,
-            candidate = ConditionalPasswordCandidate(account, "gaia-1", true, 999_000L),
-            resolveCallerError = SecurityException("untrusted"),
+            lookupResult = ConditionalAccountLookup.Found(
+                ConditionalPasswordCandidate(account, "gaia-1", true, 999_000L),
+            ),
+            onCreateSyncedPasskey = { _, _, _, _, _, checkActive ->
+                // Simulate 6-second DroidGuard / device-key delay exceeding 5s monotonic deadline.
+                elapsedMs.addAndGet(6_000L)
+                checkActive()
+                createPersisted.set(true)
+                """{"id":"should-not-persist"}"""
+            },
         )
-        assertFailure(
-            ConditionalCreateOperation(badCaller).execute(buildRequest(validConditionalJson())),
-            ConditionalCreateOperation.TYPE_CREATE_UNKNOWN,
-            "Invalid calling package.",
+        val eventsService = Robolectric.buildService(TestGcpmEventsService::class.java).create().get()
+        eventsService.injectedBackend = backend
+        eventsService.elapsedClock = elapsedMs::get
+        val binder = ICredentialProviderService.Stub.asInterface(
+            eventsService.onBind(
+                Intent(CredentialProviderDiscovery.EVENTS_SERVICE_ACTION)
+                    .putExtra(
+                        CredentialProviderDiscovery.EVENTS_SERVICE_PROVIDER_KEY,
+                        CredentialProviderDiscovery.EVENTS_SERVICE_PROVIDER_VALUE,
+                    ),
+            ),
         )
 
-        val badRpId = FakeConditionalCreateBackend(
-            caller = defaultCaller,
-            candidate = ConditionalPasswordCandidate(account, "gaia-1", true, 999_000L),
-            rpValidationError = SecurityException("rp mismatch"),
-        )
-        assertFailure(
-            ConditionalCreateOperation(badRpId).execute(buildRequest(validConditionalJson())),
-            ConditionalCreateOperation.TYPE_CREATE_DOM_SECURITY,
-            "RP ID cannot be validated.",
-        )
-
-        val noScreenLock = FakeConditionalCreateBackend(
-            caller = defaultCaller,
-            candidate = ConditionalPasswordCandidate(account, "gaia-1", true, 999_000L),
-            deviceSecure = false,
-        )
-        assertFailure(
-            ConditionalCreateOperation(noScreenLock).execute(buildRequest(validConditionalJson())),
-            ConditionalCreateOperation.TYPE_CREATE_DOM_NOT_ALLOWED,
-            "Screen lock is missing.",
+        val req = buildRequest(validConditionalJson(), deadlineElapsedMs = 15_000L)
+        binder.onCreateCredentialRequest(
+            req,
+            CallingAppInfoParcelable("com.android.chrome", listOf(ByteArray(32) { 1 }), "https://signin.ebay.com"),
+            object : ICreateCredentialCallbacks.Stub() {
+                override fun onSuccess() { callbackInvoked.set(true) }
+                override fun onFailure(errorType: String?, errorMessage: String?) { callbackInvoked.set(true) }
+                override fun onSuccessV2(response: CreateCredentialResponse?, pendingIntent: android.app.PendingIntent?) {
+                    callbackInvoked.set(true)
+                }
+            },
         )
 
-        val excluded = FakeConditionalCreateBackend(
+        assertFalse("Delayed auth past deadline must abort before persisting passkey", createPersisted.get())
+        assertFalse("Timed-out request must not invoke late callback", callbackInvoked.get())
+        assertEquals("Timed-out request must never post notification", 0, backend.notifyCount)
+        assertEquals("Timed-out request must not update creation history", 0, backend.recordHistoryCount)
+    }
+
+    @Test
+    fun delayedPersistencePastDeadlineSuppressesCallbackAndNotification() {
+        val elapsedMs = AtomicLong(10_000L)
+        val callbackInvoked = AtomicBoolean(false)
+        val backend = FakeConditionalCreateBackend(
             caller = defaultCaller,
-            candidate = ConditionalPasswordCandidate(account, "gaia-1", true, 999_000L),
-            excludedExists = true,
+            lookupResult = ConditionalAccountLookup.Found(
+                ConditionalPasswordCandidate(account, "gaia-1", true, 999_000L),
+            ),
+            onCreateSyncedPasskey = { _, _, _, _, _, checkActive ->
+                checkActive() // still within deadline right before launch
+                // Simulate remote create RPC taking 6s and returning after deadline.
+                elapsedMs.addAndGet(6_000L)
+                """{"id":"late-commit"}"""
+            },
         )
-        assertFailure(
-            ConditionalCreateOperation(excluded).execute(buildRequest(validConditionalJson())),
-            ConditionalCreateOperation.TYPE_CREATE_DOM_INVALID_STATE,
-            "One of the excluded credentials exists on the local device.",
+        val eventsService = Robolectric.buildService(TestGcpmEventsService::class.java).create().get()
+        eventsService.injectedBackend = backend
+        eventsService.elapsedClock = elapsedMs::get
+        val binder = ICredentialProviderService.Stub.asInterface(
+            eventsService.onBind(
+                Intent(CredentialProviderDiscovery.EVENTS_SERVICE_ACTION)
+                    .putExtra(
+                        CredentialProviderDiscovery.EVENTS_SERVICE_PROVIDER_KEY,
+                        CredentialProviderDiscovery.EVENTS_SERVICE_PROVIDER_VALUE,
+                    ),
+            ),
         )
+
+        binder.onCreateCredentialRequest(
+            buildRequest(validConditionalJson(), deadlineElapsedMs = 15_000L),
+            CallingAppInfoParcelable("com.android.chrome", listOf(ByteArray(32) { 1 }), "https://signin.ebay.com"),
+            object : ICreateCredentialCallbacks.Stub() {
+                override fun onSuccess() { callbackInvoked.set(true) }
+                override fun onFailure(errorType: String?, errorMessage: String?) { callbackInvoked.set(true) }
+                override fun onSuccessV2(response: CreateCredentialResponse?, pendingIntent: android.app.PendingIntent?) {
+                    callbackInvoked.set(true)
+                }
+            },
+        )
+
+        assertFalse("Late commit past deadline must not deliver onSuccessV2", callbackInvoked.get())
+        assertEquals("Late commit past deadline must not post notification", 0, backend.notifyCount)
+        assertEquals("Late commit past deadline must not record creation history", 0, backend.recordHistoryCount)
+    }
+
+    @Test
+    fun onUnbindCancelsInFlightRequestBeforePersistenceAndSuppressesNotification() {
+        val enteredCreate = CountDownLatch(1)
+        val allowResume = CountDownLatch(1)
+        val finished = CountDownLatch(1)
+        val persisted = AtomicBoolean(false)
+        val callbackInvoked = AtomicBoolean(false)
+        val backend = FakeConditionalCreateBackend(
+            caller = defaultCaller,
+            lookupResult = ConditionalAccountLookup.Found(
+                ConditionalPasswordCandidate(account, "gaia-1", true, 999_000L),
+            ),
+            onCreateSyncedPasskey = { _, _, _, _, _, checkActive ->
+                enteredCreate.countDown()
+                assertTrue("test unbind latch timed out", allowResume.await(5, TimeUnit.SECONDS))
+                try {
+                    checkActive()
+                    persisted.set(true)
+                    """{"id":"should-not-persist"}"""
+                } finally {
+                    finished.countDown()
+                }
+            },
+        )
+        val eventsService = Robolectric.buildService(TestGcpmEventsService::class.java).create().get()
+        eventsService.injectedBackend = backend
+        eventsService.dispatcherOverride = Dispatchers.IO
+        val bindIntent = Intent(CredentialProviderDiscovery.EVENTS_SERVICE_ACTION)
+            .putExtra(
+                CredentialProviderDiscovery.EVENTS_SERVICE_PROVIDER_KEY,
+                CredentialProviderDiscovery.EVENTS_SERVICE_PROVIDER_VALUE,
+            )
+        val binder = ICredentialProviderService.Stub.asInterface(eventsService.onBind(bindIntent))
+
+        binder.onCreateCredentialRequest(
+            buildRequest(validConditionalJson(), deadlineElapsedMs = 60_000L),
+            CallingAppInfoParcelable("com.android.chrome", listOf(ByteArray(32) { 1 }), "https://signin.ebay.com"),
+            object : ICreateCredentialCallbacks.Stub() {
+                override fun onSuccess() { callbackInvoked.set(true) }
+                override fun onFailure(errorType: String?, errorMessage: String?) { callbackInvoked.set(true) }
+                override fun onSuccessV2(response: CreateCredentialResponse?, pendingIntent: android.app.PendingIntent?) {
+                    callbackInvoked.set(true)
+                }
+            },
+        )
+
+        assertTrue("worker never entered createSyncedPasskey", enteredCreate.await(5, TimeUnit.SECONDS))
+        eventsService.onUnbind(bindIntent)
+        allowResume.countDown()
+        assertTrue("worker did not exit after unbind", finished.await(5, TimeUnit.SECONDS))
+
+        assertFalse("onUnbind must cancel before persisting passkey", persisted.get())
+        assertFalse("Cancelled request must not invoke callback", callbackInvoked.get())
+        assertEquals("Cancelled request must not post notification", 0, backend.notifyCount)
+    }
+
+    @Test
+    fun notificationFiresOnlyAfterSuccessfulCallbackDeliveryAndIsSkippedOnDeliveryError() {
+        val events = mutableListOf<String>()
+        val backend = FakeConditionalCreateBackend(
+            caller = defaultCaller,
+            lookupResult = ConditionalAccountLookup.Found(
+                ConditionalPasswordCandidate(account, "gaia-1", true, 999_000L),
+            ),
+            onNotify = { events.add("notify") },
+        )
+        val eventsService = Robolectric.buildService(TestGcpmEventsService::class.java).create().get()
+        eventsService.injectedBackend = backend
+        val binder = ICredentialProviderService.Stub.asInterface(
+            eventsService.onBind(
+                Intent(CredentialProviderDiscovery.EVENTS_SERVICE_ACTION)
+                    .putExtra(
+                        CredentialProviderDiscovery.EVENTS_SERVICE_PROVIDER_KEY,
+                        CredentialProviderDiscovery.EVENTS_SERVICE_PROVIDER_VALUE,
+                    ),
+            ),
+        )
+
+        // 1. Successful delivery: onSuccessV2 happens strictly BEFORE notify.
+        binder.onCreateCredentialRequest(
+            buildRequest(validConditionalJson()),
+            CallingAppInfoParcelable("com.android.chrome", listOf(ByteArray(32) { 1 }), "https://signin.ebay.com"),
+            object : ICreateCredentialCallbacks.Stub() {
+                override fun onSuccess() = Unit
+                override fun onFailure(errorType: String?, errorMessage: String?) = Unit
+                override fun onSuccessV2(response: CreateCredentialResponse?, pendingIntent: android.app.PendingIntent?) {
+                    events.add("callback")
+                }
+            },
+        )
+        assertEquals(listOf("callback", "notify"), events)
+
+        // 2. Callback delivery throws RemoteException -> notification is NOT posted.
+        events.clear()
+        binder.onCreateCredentialRequest(
+            buildRequest(validConditionalJson()),
+            CallingAppInfoParcelable("com.android.chrome", listOf(ByteArray(32) { 1 }), "https://signin.ebay.com"),
+            object : ICreateCredentialCallbacks.Stub() {
+                override fun onSuccess() = Unit
+                override fun onFailure(errorType: String?, errorMessage: String?) = Unit
+                override fun onSuccessV2(response: CreateCredentialResponse?, pendingIntent: android.app.PendingIntent?) {
+                    throw RemoteException("client died")
+                }
+            },
+        )
+        assertTrue("Notification must not be posted when onSuccessV2 fails", events.isEmpty())
+    }
+
+    @Test
+    fun prfFailureBeforePersistencePreventsVaultCreate() {
+        val prfRequestJson = validConditionalJson(
+            extensionsJson = """{"prf":{"eval":{"first":"AQIDBAUGBwgJCgsMDQ4PEA"}},"credProps":true}""",
+        )
+        val prfReq = SyncedPasskeyRequestSupport.prf(prfRequestJson, true)!!
+        val keyPair = KeyPairGenerator.getInstance("EC").run {
+            initialize(ECGenParameterSpec("secp256r1"))
+            generateKeyPair()
+        }
+        val credentialId = ByteArray(16) { (it + 10).toByte() }
+        val clientData = """{"type":"webauthn.create","challenge":"Y2hhbGxlbmdlLTEyMzQ","origin":"https://signin.ebay.com"}""".toByteArray()
+        // Secret missing field 2 (hmacSecret) causes PRF evaluation to fail BEFORE vault persistence.
+        val secretWithoutHmac = PasskeySecret(keyPair.private.encoded, Proto.field(1, keyPair.private.encoded))
+        val persistCalled = AtomicBoolean(false)
+        secretWithoutHmac.use { secret ->
+            assertThrows(Exception::class.java) {
+                ConditionalCreateOperation.buildConditionalRegistrationResponseJson(
+                    rpId = "ebay.com",
+                    credentialId = credentialId,
+                    publicKey = keyPair.public as ECPublicKey,
+                    clientDataJson = clientData,
+                    requestJson = prfRequestJson,
+                    prfRequest = prfReq,
+                    passkeySecret = secret,
+                    blobCreate = null,
+                )
+                persistCalled.set(true)
+            }
+        }
+        assertFalse("Persistence must never run when PRF evaluation fails", persistCalled.get())
     }
 
     @Test
     fun notificationFailureNeverBreaksSuccessfulPasskeyReturn() = runBlocking {
         val backend = FakeConditionalCreateBackend(
             caller = defaultCaller,
-            candidate = ConditionalPasswordCandidate(account, "gaia-1", true, 999_000L),
+            lookupResult = ConditionalAccountLookup.Found(
+                ConditionalPasswordCandidate(account, "gaia-1", true, 999_000L),
+            ),
             notifyError = SecurityException("notifications blocked"),
         )
         val outcome = ConditionalCreateOperation(backend, clockMillis = { 1_000_000L })
             .execute(buildRequest(validConditionalJson()))
         assertTrue(outcome is ConditionalCreateOutcome.Success)
+        // onDelivered must also swallow notification exceptions cleanly.
+        (outcome as ConditionalCreateOutcome.Success).onDelivered()
+    }
+
+    @Test
+    fun successNotificationDeepLinksToSyncedPasskeyManagerActivity() {
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val baseResources = app.resources
+        @Suppress("DEPRECATION")
+        val stubResources = object : Resources(baseResources.assets, baseResources.displayMetrics, baseResources.configuration) {
+            override fun getText(id: Int): CharSequence = "str-$id"
+            override fun getString(id: Int): String = "str-$id"
+            override fun getString(id: Int, vararg formatArgs: Any?): String =
+                "str-$id:${formatArgs.joinToString(",")}"
+        }
+        val resourceContext = object : ContextWrapper(app) {
+            override fun getApplicationContext(): Context = this
+            override fun getResources(): Resources = stubResources
+        }
+        val backend = AndroidConditionalCreateBackend(resourceContext)
+        val candidate = ConditionalPasswordCandidate(account, "gaia-notify-1", true, 999_000L)
+
+        backend.notifyPasskeyCreated(candidate, "ebay.com", defaultCaller)
+
+        val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val posted = shadowOf(nm).allNotifications
+        assertEquals(1, posted.size)
+        val notification = posted.single()
+        val contentPending = requireNotNull(notification.contentIntent)
+        val savedIntent = shadowOf(contentPending).savedIntent
+        assertEquals(SyncedPasskeyManagerActivity::class.java.name, savedIntent.component?.className)
+        assertEquals(account.name, savedIntent.getStringExtra("account"))
+        assertEquals("gaia-notify-1", savedIntent.getStringExtra("google_user_id"))
+        assertEquals(1, notification.actions?.size ?: 0)
+        val actionIntent = shadowOf(notification.actions[0].actionIntent).savedIntent
+        assertEquals(SyncedPasskeyManagerActivity::class.java.name, actionIntent.component?.className)
+        assertEquals(account.name, actionIntent.getStringExtra("account"))
+        assertEquals("gaia-notify-1", actionIntent.getStringExtra("google_user_id"))
     }
 
     @Test
@@ -220,22 +648,61 @@ class GcpmConditionalCreateTest {
     }
 
     @Test
-    fun endToEndIdentityCredentialApiServiceToGcpmEventsServiceReturnsInlineResponse() {
+    fun endToEndIdentityCredentialApiServiceToGcpmEventsServiceBuildsChromiumValidResponseAndParcelRoundTrips() {
+        val requestJson = validConditionalJson(
+            extensionsJson = """{"prf":{"eval":{"first":"AQIDBAUGBwgJCgsMDQ4PEA"}},"credProps":true}""",
+        )
+        val keyPair = KeyPairGenerator.getInstance("EC").run {
+            initialize(ECGenParameterSpec("secp256r1"))
+            generateKeyPair()
+        }
+        val expectedCredentialId = ByteArray(16) { (it + 31).toByte() }
+        val expectedClientData = """{"type":"webauthn.create","challenge":"Y2hhbGxlbmdlLTEyMzQ","origin":"https://signin.ebay.com"}""".toByteArray(Charsets.UTF_8)
+        val hmacSecret = ByteArray(32) { (it + 7).toByte() }
+        val persistedCount = AtomicInteger(0)
+
         val fakeBackend = FakeConditionalCreateBackend(
             caller = defaultCaller,
-            candidate = ConditionalPasswordCandidate(account, "gaia-1", true, System.currentTimeMillis()),
-            createdJson = """{"id":"e2e-cred","type":"public-key"}""",
+            lookupResult = ConditionalAccountLookup.Found(
+                ConditionalPasswordCandidate(account, "gaia-1", true, System.currentTimeMillis()),
+            ),
+            onCreateSyncedPasskey = { _, base, _, reqJson, _, checkActive ->
+                val prfReq = SyncedPasskeyRequestSupport.prf(reqJson, true)
+                val blobCreate = SyncedPasskeyBlobReads.create(reqJson)
+                try {
+                    val pkcs8 = keyPair.private.encoded
+                    val encryptedSecret = Proto.field(1, pkcs8) + Proto.field(2, hmacSecret)
+                    val builtJson = PasskeySecret(pkcs8.copyOf(), encryptedSecret).use { secret ->
+                        checkActive()
+                        ConditionalCreateOperation.buildConditionalRegistrationResponseJson(
+                            rpId = base.rp.id,
+                            credentialId = expectedCredentialId,
+                            publicKey = keyPair.public as ECPublicKey,
+                            clientDataJson = expectedClientData,
+                            requestJson = reqJson,
+                            prfRequest = prfReq,
+                            passkeySecret = secret,
+                            blobCreate = blobCreate,
+                        )
+                    }
+                    checkActive()
+                    persistedCount.incrementAndGet()
+                    builtJson
+                } finally {
+                    blobCreate?.close()
+                }
+            },
         )
         val eventsService = Robolectric.buildService(TestGcpmEventsService::class.java).create().get()
         eventsService.injectedBackend = fakeBackend
 
         val gcpmEventsComponent = ComponentName(
-            "com.google.android.gms",
+            app.packageName,
             "com.google.android.gms.auth.api.credentials.credman.service.GcpmCredentialProviderEventsService",
         )
         val gcpmProvider = CredentialProviderInfo(
             serviceComponent = ComponentName(
-                "com.google.android.gms",
+                app.packageName,
                 "com.google.android.gms.auth.api.credentials.credman.service.PasswordAndPasskeyService",
             ),
             capabilities = listOf(
@@ -293,18 +760,81 @@ class GcpmConditionalCreateTest {
                 override fun onClearCreationOptions(status: Status?, response: com.google.android.gms.identitycredentials.ClearCreationOptionsResponse?, apiMetadata: ApiMetadata?) = Unit
                 override fun onGetCredentialInformation(status: Status?, response: com.google.android.gms.identitycredentials.CredentialInformationResponse?) = Unit
             },
-            buildRequest(validConditionalJson()),
+            buildRequest(requestJson),
             ApiMetadata.SKIP,
         )
 
         assertTrue("Timed out waiting for end-to-end conditional create callback", latch.await(5, TimeUnit.SECONDS))
         assertEquals(CommonStatusCodes.SUCCESS, resultStatus?.statusCode)
-        assertNull(resultHandle?.pendingIntent)
-        val response = requireNotNull(resultHandle?.createCredentialResponse)
-        assertEquals(
-            """{"id":"e2e-cred","type":"public-key"}""",
-            response.data.getString(ConditionalCreateOperation.BUNDLE_KEY_REGISTRATION_RESPONSE_JSON),
+        assertEquals(1, persistedCount.get())
+        assertEquals(1, fakeBackend.notifyCount)
+        assertEquals(1, fakeBackend.recordHistoryCount)
+
+        // Verify Parcel round-trip of CreateCredentialHandle as Chrome receives it over Binder.
+        val parcel = Parcel.obtain()
+        val roundTripped = try {
+            requireNotNull(resultHandle).writeToParcel(parcel, 0)
+            parcel.setDataPosition(0)
+            CreateCredentialHandle.CREATOR.createFromParcel(parcel)
+        } finally {
+            parcel.recycle()
+        }
+        assertNull(roundTripped.pendingIntent)
+        val response = requireNotNull(roundTripped.createCredentialResponse)
+        assertEquals(ConditionalCreateOperation.TYPE_PUBLIC_KEY_CREDENTIAL, response.type)
+        val json = JSONObject(requireNotNull(response.data.getString(ConditionalCreateOperation.BUNDLE_KEY_REGISTRATION_RESPONSE_JSON)))
+
+        // Chromium components/webauthn/json/value_conversions.cc required fields & consistency:
+        val expectedIdB64 = Base64.getUrlEncoder().withoutPadding().encodeToString(expectedCredentialId)
+        assertEquals(expectedIdB64, json.getString("id"))
+        assertEquals(expectedIdB64, json.getString("rawId"))
+        assertEquals("public-key", json.getString("type"))
+        assertEquals("platform", json.getString("authenticatorAttachment"))
+
+        val respObj = json.getJSONObject("response")
+        val decodedClientData = Base64.getUrlDecoder().decode(respObj.getString("clientDataJSON"))
+        assertArrayEquals(expectedClientData, decodedClientData)
+        assertEquals(-7, respObj.getInt("publicKeyAlgorithm"))
+        assertTrue(respObj.getString("publicKey").isNotBlank())
+        val transports = respObj.getJSONArray("transports")
+        val transportList = (0 until transports.length()).map { transports.getString(it) }
+        assertTrue(transportList.contains("internal"))
+        assertTrue(transportList.contains("hybrid"))
+
+        // Decode CBOR attestationObject and verify fmt="none", empty attStmt, and WebAuthn authData.
+        val attestationBytes = Base64.getUrlDecoder().decode(respObj.getString("attestationObject"))
+        val attestationCbor = CBORObject.DecodeFromBytes(attestationBytes)
+        assertEquals("none", attestationCbor["fmt"].AsString())
+        assertEquals(0, attestationCbor["attStmt"].size())
+        val authData = attestationCbor["authData"].GetByteString()
+        assertArrayEquals(
+            MessageDigest.getInstance("SHA-256").digest("ebay.com".toByteArray(Charsets.UTF_8)),
+            authData.copyOfRange(0, 32),
         )
+        // Flags byte: AT (0x40) | BS (0x10) | BE (0x08) = 0x58, UP=0, UV=0.
+        assertEquals(0x58, authData[32].toInt() and 0xff)
+        // AuthenticatorData in response.authenticatorData must match attestationObject.authData.
+        assertArrayEquals(authData, Base64.getUrlDecoder().decode(respObj.getString("authenticatorData")))
+        // Credential ID embedded at offset 55 (32 rpIdHash + 1 flags + 4 signCount + 16 AAGUID + 2 credIdLen).
+        val credIdLen = ((authData[53].toInt() and 0xff) shl 8) or (authData[54].toInt() and 0xff)
+        assertEquals(expectedCredentialId.size, credIdLen)
+        assertArrayEquals(expectedCredentialId, authData.copyOfRange(55, 55 + credIdLen))
+
+        // Verify COSE ES256 public key in authData matches generated EC public key.
+        val coseKey = CBORObject.DecodeFromBytes(authData.copyOfRange(55 + credIdLen, authData.size))
+        assertEquals(2, coseKey[CBORObject.FromObject(1)].AsInt32()) // kty=EC2
+        assertEquals(-7, coseKey[CBORObject.FromObject(3)].AsInt32()) // alg=ES256
+        assertEquals(1, coseKey[CBORObject.FromObject(-1)].AsInt32()) // crv=P-256
+        assertEquals(32, coseKey[CBORObject.FromObject(-2)].GetByteString().size)
+        assertEquals(32, coseKey[CBORObject.FromObject(-3)].GetByteString().size)
+
+        // Verify clientExtensionResults (credProps + PRF output).
+        val ext = json.getJSONObject("clientExtensionResults")
+        assertTrue(ext.getJSONObject("credProps").getBoolean("rk"))
+        val prfExt = ext.getJSONObject("prf")
+        assertTrue(prfExt.getBoolean("enabled"))
+        val prfFirst = Base64.getUrlDecoder().decode(prfExt.getJSONObject("results").getString("first"))
+        assertEquals(32, prfFirst.size)
     }
 
     private fun assertFailure(outcome: ConditionalCreateOutcome, expectedType: String, expectedMessage: String) {
@@ -316,8 +846,10 @@ class GcpmConditionalCreateTest {
 
     private fun validConditionalJson(
         authSelectionJson: String? = """{"residentKey":"required","userVerification":"preferred"}""",
+        extensionsJson: String? = null,
     ): String {
         val selectionPart = if (authSelectionJson != null) ""","authenticatorSelection":$authSelectionJson""" else ""
+        val extPart = if (extensionsJson != null) ""","extensions":$extensionsJson""" else ""
         return """
             {
               "rp": {"id": "ebay.com", "name": "eBay"},
@@ -325,11 +857,15 @@ class GcpmConditionalCreateTest {
               "challenge": "Y2hhbGxlbmdlLTEyMzQ",
               "pubKeyCredParams": [{"type": "public-key", "alg": -7}]
               $selectionPart
+              $extPart
             }
         """.trimIndent()
     }
 
-    private fun buildRequest(requestJson: String): CreateCredentialRequest = CreateCredentialRequest(
+    private fun buildRequest(
+        requestJson: String,
+        deadlineElapsedMs: Long? = null,
+    ): CreateCredentialRequest = CreateCredentialRequest(
         ConditionalCreateOperation.TYPE_PUBLIC_KEY_CREDENTIAL,
         Bundle().apply {
             putString(
@@ -341,6 +877,9 @@ class GcpmConditionalCreateTest {
         },
         Bundle().apply {
             putBoolean(CredentialProviderDiscovery.KEY_IS_CONDITIONAL_REQUEST, true)
+            if (deadlineElapsedMs != null) {
+                putLong(CredentialProviderDiscovery.EXTRA_CONDITIONAL_CREATE_DEADLINE_ELAPSED_MS, deadlineElapsedMs)
+            }
         },
         "https://signin.ebay.com",
         requestJson,
@@ -350,7 +889,7 @@ class GcpmConditionalCreateTest {
     @Test
     fun androidBackendResolvesSignedChromeOriginAndRejectsForgedBrowserCert() {
         val chromeCert = Signature(
-            java.util.Base64.getMimeDecoder().decode(
+            Base64.getMimeDecoder().decode(
                 javaClass.getResourceAsStream("/google-chrome-release-cert.base64")!!
                     .bufferedReader().use { it.readText() },
             ),
@@ -424,14 +963,17 @@ class GcpmConditionalCreateTest {
 
     class TestGcpmEventsService : GcpmCredentialProviderEventsService() {
         internal var injectedBackend: ConditionalCreateBackend? = null
-        override val workerDispatcher: CoroutineDispatcher get() = Dispatchers.Unconfined
+        internal var elapsedClock: () -> Long = SystemClock::elapsedRealtime
+        internal var dispatcherOverride: CoroutineDispatcher = Dispatchers.Unconfined
+        override val workerDispatcher: CoroutineDispatcher get() = dispatcherOverride
+        override fun elapsedRealtimeMs(): Long = elapsedClock()
         override fun createBackend(): ConditionalCreateBackend? = injectedBackend
         override fun isAuthorizedCallerUid(callingUid: Int): Boolean = true
     }
 
     private class FakeConditionalCreateBackend(
         private val caller: ConditionalCallerContext,
-        private val candidate: ConditionalPasswordCandidate?,
+        private val lookupResult: ConditionalAccountLookup,
         private val deviceSecure: Boolean = true,
         private val vaultReady: Boolean = true,
         private val excludedExists: Boolean = false,
@@ -439,8 +981,20 @@ class GcpmConditionalCreateTest {
         private val resolveCallerError: Throwable? = null,
         private val rpValidationError: Throwable? = null,
         private val notifyError: Throwable? = null,
+        private val onCreateSyncedPasskey: (
+            (
+                ConditionalPasswordCandidate,
+                PublicKeyCredentialCreationOptions,
+                RequestOptions,
+                String,
+                ConditionalCallerContext,
+                () -> Unit,
+            ) -> String
+        )? = null,
+        private val onNotify: (() -> Unit)? = null,
     ) : ConditionalCreateBackend {
         var notifyCount = 0
+        var recordHistoryCount = 0
         var lastCutoffMillis: Long = -1L
 
         override fun resolveCaller(request: CreateCredentialRequest): ConditionalCallerContext {
@@ -452,9 +1006,9 @@ class GcpmConditionalCreateTest {
             caller: ConditionalCallerContext,
             username: String,
             cutoffMillis: Long,
-        ): ConditionalPasswordCandidate? {
+        ): ConditionalAccountLookup {
             lastCutoffMillis = cutoffMillis
-            return candidate
+            return lookupResult
         }
 
         override fun isDeviceSecure(): Boolean = deviceSecure
@@ -481,7 +1035,18 @@ class GcpmConditionalCreateTest {
             requestOptions: RequestOptions,
             requestJson: String,
             caller: ConditionalCallerContext,
-        ): String = createdJson
+            checkActive: () -> Unit,
+        ): String {
+            onCreateSyncedPasskey?.let {
+                return it(candidate, base, requestOptions, requestJson, caller, checkActive)
+            }
+            checkActive()
+            return createdJson
+        }
+
+        override fun recordPasskeyCreated(candidate: ConditionalPasswordCandidate, nowMillis: Long) {
+            recordHistoryCount++
+        }
 
         override fun notifyPasskeyCreated(
             candidate: ConditionalPasswordCandidate,
@@ -490,6 +1055,7 @@ class GcpmConditionalCreateTest {
         ) {
             notifyError?.let { throw it }
             notifyCount++
+            onNotify?.invoke()
         }
     }
 }

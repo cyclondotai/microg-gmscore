@@ -180,7 +180,9 @@ internal object SyncedPasskeyProvider {
                 val extensions = if (output == null && !SyncedPasskeyRequestSupport.credProps(option.requestJson)) null else
                     AuthenticationExtensionsClientOutputs(null, null,
                         if (SyncedPasskeyRequestSupport.credProps(option.requestJson)) AuthenticationExtensionsCredPropsOutputs(true) else null, output, null)
-                owner(); activity.finishWithSuccess(CreatePublicKeyCredentialResponse(SyncedPasskeyBlobReads.creationOutput(
+                owner()
+                runCatching { AccountCreationHistory.recordCreation(activity, vault.account.name) }
+                activity.finishWithSuccess(CreatePublicKeyCredentialResponse(SyncedPasskeyBlobReads.creationOutput(
                     credential(result.first.credentialId, result.second, extensions).toJson(), blobCreate)))
             } catch (_: Exception) { activity.finishWithException() }
             finally { blobCreate?.close() }

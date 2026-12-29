@@ -24,10 +24,9 @@ import androidx.core.content.ContextCompat
 import androidx.core.os.BundleCompat
 import androidx.credentials.provider.CallingAppInfo
 import com.google.android.gms.R
-import com.google.android.gms.credential.manager.EXTRA_KEY_ACCOUNT_NAME
-import com.google.android.gms.credential.manager.PASSWORD_MANAGER_CLASS_NAME
 import com.google.android.gms.fido.fido2.api.common.AuthenticationExtensionsClientOutputs
 import com.google.android.gms.fido.fido2.api.common.AuthenticationExtensionsCredPropsOutputs
+import com.google.android.gms.fido.fido2.api.common.AuthenticationExtensionsPrfOutputs
 import com.google.android.gms.fido.fido2.api.common.AuthenticatorAttestationResponse
 import com.google.android.gms.fido.fido2.api.common.BrowserPublicKeyCredentialCreationOptions
 import com.google.android.gms.fido.fido2.api.common.EC2Algorithm
@@ -37,6 +36,7 @@ import com.google.android.gms.fido.fido2.api.common.RequestOptions
 import com.google.android.gms.fido.fido2.api.common.ResidentKeyRequirement
 import com.google.android.gms.identitycredentials.CreateCredentialRequest
 import com.google.android.gms.identitycredentials.CreateCredentialResponse
+import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
 import org.microg.gms.fido.core.checkIsValid
 import org.microg.gms.fido.core.getApkKeyHashOrigin
@@ -46,17 +46,21 @@ import org.microg.gms.fido.core.protocol.AuthenticatorData
 import org.microg.gms.fido.core.protocol.CoseKey
 import org.microg.gms.fido.core.protocol.NoneAttestationObject
 import org.microg.gms.fido.core.protocol.encodeCredBlobCreationExtension
+import org.microg.gms.passwords.AccountCreationHistory
 import org.microg.gms.passwords.NetworkBudget
 import org.microg.gms.passwords.PasskeyBlobCreateRequest
 import org.microg.gms.passwords.PasskeyExclusions
+import org.microg.gms.passwords.PasskeyPrfRequest
+import org.microg.gms.passwords.PasskeySecret
 import org.microg.gms.passwords.PasswordAffiliationMatcher
 import org.microg.gms.passwords.PasswordAssetLinks
 import org.microg.gms.passwords.PasswordCaller
-import org.microg.gms.passwords.PasswordData
 import org.microg.gms.passwords.PasswordRepository
 import org.microg.gms.passwords.SyncedPasskey
+import org.microg.gms.passwords.SyncedPasskeyManagerActivity
 import org.microg.gms.passwords.SyncedPasskeyPrf
 import org.microg.gms.passwords.SyncedPasskeyVault
+import org.microg.gms.passwords.readLookupSnapshot
 import java.security.KeyPairGenerator
 import java.security.MessageDigest
 import java.security.interfaces.ECPublicKey
@@ -66,7 +70,11 @@ import java.util.concurrent.TimeUnit
 private const val COND_OP_TAG = "GcpmCondCreate"
 
 internal sealed class ConditionalCreateOutcome {
-    data class Success(val response: CreateCredentialResponse) : ConditionalCreateOutcome()
+    data class Success(
+        val response: CreateCredentialResponse,
+        val onDelivered: () -> Unit = {},
+    ) : ConditionalCreateOutcome()
+
     data class Failure(val errorType: String, val errorMessage: String) : ConditionalCreateOutcome()
 }
 
@@ -84,13 +92,102 @@ internal data class ConditionalPasswordCandidate(
     val recentPasswordTimestampMillis: Long,
 )
 
+internal sealed class ConditionalAccountLookup {
+    data class Found(val candidate: ConditionalPasswordCandidate) : ConditionalAccountLookup()
+    data class NotEligible(val gmsErrorCode: Int) : ConditionalAccountLookup()
+}
+
+/**
+ * Centralized GMS 26.45.31 error mappings matching `apkf.java:482-494`, `apxu.java:94-199`,
+ * `aooy.java:78-160`, `aopa.java`, and `cyzt.l`.
+ */
+internal object ConditionalCreateErrors {
+    const val CODE_INTERNAL = 8
+    const val CODE_INVALID_CALLING_PACKAGE = 28442
+    const val CODE_RP_ID_VALIDATION_FAILED = 50152
+    const val CODE_EXCLUDED_CREDENTIAL_EXISTS = 50157
+    const val CODE_SCREEN_LOCK_MISSING = 50166
+    const val CODE_INVALID_REQUEST = 50180
+    const val CODE_UPGRADES_DISABLED = 50181
+    const val CODE_NO_ACCOUNT = 50184
+    const val CODE_NO_PASSWORDS = 50185
+    const val CODE_NO_MATCHING_USERNAME = 50186
+    const val CODE_NO_RECENT_PASSWORD = 50187
+    const val CODE_VAULT_NOT_READY = 50188
+
+    const val TYPE_CREATE_UNKNOWN = "android.credentials.CreateCredentialException.TYPE_UNKNOWN"
+    const val TYPE_CREATE_GPM_CUSTOM = "Google Password Manager"
+    const val TYPE_CREATE_DOM_DATA =
+        "androidx.credentials.TYPE_CREATE_PUBLIC_KEY_CREDENTIAL_DOM_EXCEPTION/androidx.credentials.TYPE_DATA_ERROR"
+    const val TYPE_CREATE_DOM_CONSTRAINT =
+        "androidx.credentials.TYPE_CREATE_PUBLIC_KEY_CREDENTIAL_DOM_EXCEPTION/androidx.credentials.TYPE_CONSTRAINT_ERROR"
+    const val TYPE_CREATE_DOM_NOT_ALLOWED =
+        "androidx.credentials.TYPE_CREATE_PUBLIC_KEY_CREDENTIAL_DOM_EXCEPTION/androidx.credentials.TYPE_NOT_ALLOWED_ERROR"
+    const val TYPE_CREATE_DOM_INVALID_STATE =
+        "androidx.credentials.TYPE_CREATE_PUBLIC_KEY_CREDENTIAL_DOM_EXCEPTION/androidx.credentials.TYPE_INVALID_STATE_ERROR"
+    const val TYPE_CREATE_DOM_UNKNOWN =
+        "androidx.credentials.TYPE_CREATE_PUBLIC_KEY_CREDENTIAL_DOM_EXCEPTION/androidx.credentials.TYPE_UNKNOWN_ERROR"
+
+    const val MSG_REQUEST_NOT_CONSTRUCTED = "Request could not be constructed"
+    const val MSG_INVALID_REQUEST = "The request is not valid for creating passkey."
+    const val MSG_INVALID_CALLING_PACKAGE = "Invalid calling package."
+    const val MSG_CONDITIONS_NOT_MET = "Conditions are not met to create a passkey."
+    const val MSG_RP_ID_VALIDATION_FAILED = "RP ID cannot be validated."
+    const val MSG_SCREEN_LOCK_MISSING = "Screen lock is missing."
+    const val MSG_EXCLUDED_CREDENTIAL_EXISTS = "One of the excluded credentials exists on the local device."
+
+    fun formatMessage(code: Int, rawMessage: String?): String {
+        val normalized = if (code == CODE_UPGRADES_DISABLED || code in CODE_NO_ACCOUNT..CODE_VAULT_NOT_READY) {
+            MSG_CONDITIONS_NOT_MET
+        } else {
+            rawMessage
+        }
+        return if (normalized == null) "[$code]" else "[$code] $normalized"
+    }
+
+    fun errorTypeFor(code: Int): String = when (code) {
+        CODE_RP_ID_VALIDATION_FAILED -> TYPE_CREATE_DOM_DATA
+        CODE_SCREEN_LOCK_MISSING -> TYPE_CREATE_DOM_CONSTRAINT
+        CODE_INVALID_REQUEST,
+        CODE_UPGRADES_DISABLED,
+        CODE_NO_ACCOUNT,
+        CODE_NO_PASSWORDS,
+        CODE_NO_MATCHING_USERNAME,
+        CODE_NO_RECENT_PASSWORD,
+        -> TYPE_CREATE_DOM_NOT_ALLOWED
+        CODE_EXCLUDED_CREDENTIAL_EXISTS,
+        CODE_VAULT_NOT_READY,
+        -> TYPE_CREATE_DOM_INVALID_STATE
+        in 50100..50499 -> TYPE_CREATE_DOM_UNKNOWN
+        else -> TYPE_CREATE_GPM_CUSTOM
+    }
+
+    fun failure(code: Int, message: String? = null): ConditionalCreateOutcome.Failure {
+        val fallback = when (code) {
+            CODE_INVALID_CALLING_PACKAGE -> MSG_INVALID_CALLING_PACKAGE
+            CODE_RP_ID_VALIDATION_FAILED -> MSG_RP_ID_VALIDATION_FAILED
+            CODE_EXCLUDED_CREDENTIAL_EXISTS -> MSG_EXCLUDED_CREDENTIAL_EXISTS
+            CODE_SCREEN_LOCK_MISSING -> MSG_SCREEN_LOCK_MISSING
+            CODE_INVALID_REQUEST -> MSG_INVALID_REQUEST
+            CODE_UPGRADES_DISABLED,
+            in CODE_NO_ACCOUNT..CODE_VAULT_NOT_READY,
+            -> MSG_CONDITIONS_NOT_MET
+            else -> "Internal error."
+        }
+        return ConditionalCreateOutcome.Failure(
+            errorType = errorTypeFor(code),
+            errorMessage = formatMessage(code, message ?: fallback),
+        )
+    }
+}
+
 internal interface ConditionalCreateBackend {
     fun resolveCaller(request: CreateCredentialRequest): ConditionalCallerContext
     fun findEligibleAccount(
         caller: ConditionalCallerContext,
         username: String,
         cutoffMillis: Long,
-    ): ConditionalPasswordCandidate?
+    ): ConditionalAccountLookup
     fun isDeviceSecure(): Boolean
     suspend fun validateRpId(
         options: PublicKeyCredentialCreationOptions,
@@ -108,7 +205,9 @@ internal interface ConditionalCreateBackend {
         requestOptions: RequestOptions,
         requestJson: String,
         caller: ConditionalCallerContext,
+        checkActive: () -> Unit = {},
     ): String
+    fun recordPasskeyCreated(candidate: ConditionalPasswordCandidate, nowMillis: Long) = Unit
     fun notifyPasskeyCreated(
         candidate: ConditionalPasswordCandidate,
         rpId: String,
@@ -126,17 +225,21 @@ internal class ConditionalCreateOperation(
     private val clockMillis: () -> Long = System::currentTimeMillis,
     private val passwordUsageValidDurationMs: Long = TimeUnit.MINUTES.toMillis(5),
 ) {
-    suspend fun execute(request: CreateCredentialRequest): ConditionalCreateOutcome {
+    suspend fun execute(
+        request: CreateCredentialRequest,
+        checkActive: () -> Unit = {},
+    ): ConditionalCreateOutcome {
+        checkActive()
         if (request.type != TYPE_PUBLIC_KEY_CREDENTIAL) {
-            return ConditionalCreateOutcome.Failure(TYPE_CREATE_UNKNOWN, "Request could not be constructed")
+            return ConditionalCreateOutcome.Failure(TYPE_CREATE_UNKNOWN, ConditionalCreateErrors.MSG_REQUEST_NOT_CONSTRUCTED)
         }
         val subtype = request.credentialData.getString(BUNDLE_KEY_SUBTYPE)
         if (subtype != BUNDLE_VALUE_SUBTYPE_CREATE_PUBLIC_KEY_CREDENTIAL_REQUEST) {
-            return ConditionalCreateOutcome.Failure(TYPE_CREATE_UNKNOWN, "Request could not be constructed")
+            return ConditionalCreateOutcome.Failure(TYPE_CREATE_UNKNOWN, ConditionalCreateErrors.MSG_REQUEST_NOT_CONSTRUCTED)
         }
         val requestJson = request.credentialData.getString(BUNDLE_KEY_REQUEST_JSON) ?: request.requestJson
         if (requestJson.isNullOrBlank()) {
-            return ConditionalCreateOutcome.Failure(TYPE_CREATE_UNKNOWN, "Request could not be constructed")
+            return ConditionalCreateOutcome.Failure(TYPE_CREATE_UNKNOWN, ConditionalCreateErrors.MSG_REQUEST_NOT_CONSTRUCTED)
         }
         val clientDataHash = request.credentialData.getByteArray(BUNDLE_KEY_CLIENT_DATA_HASH)
 
@@ -144,75 +247,113 @@ internal class ConditionalCreateOperation(
             JSONObject(requestJson).parsePublicKeyCredentialCreationOptions(requestJson)
         }.getOrElse { e ->
             Log.w(COND_OP_TAG, "Failed to parse conditional create PublicKeyCredentialCreationOptions", e)
-            return ConditionalCreateOutcome.Failure(TYPE_CREATE_UNKNOWN, "The request is not valid for creating passkey.")
+            return ConditionalCreateErrors.failure(ConditionalCreateErrors.CODE_INVALID_REQUEST)
         }
 
         if (!isEligibleForConditionalPasskey(options, requestJson)) {
-            return ConditionalCreateOutcome.Failure(TYPE_CREATE_UNKNOWN, "The request is not valid for creating passkey.")
+            return ConditionalCreateErrors.failure(ConditionalCreateErrors.CODE_INVALID_REQUEST)
         }
 
-        val caller = runCatching {
+        checkActive()
+        val caller = try {
             backend.resolveCaller(request)
-        }.getOrElse { e ->
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
             Log.w(COND_OP_TAG, "Calling app verification failed for conditional create", e)
-            return ConditionalCreateOutcome.Failure(TYPE_CREATE_UNKNOWN, "Invalid calling package.")
+            return ConditionalCreateErrors.failure(ConditionalCreateErrors.CODE_INVALID_CALLING_PACKAGE)
         }
 
+        checkActive()
         val cutoffMillis = clockMillis() - passwordUsageValidDurationMs
-        val candidate = runCatching {
+        val candidate = when (val lookup = try {
             backend.findEligibleAccount(caller, options.user.name, cutoffMillis)
-        }.getOrElse { e ->
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
             Log.w(COND_OP_TAG, "Failed to find eligible account for conditional create", e)
-            null
-        } ?: return ConditionalCreateOutcome.Failure(TYPE_CREATE_UNKNOWN, MSG_CONDITIONS_NOT_MET)
+            ConditionalAccountLookup.NotEligible(ConditionalCreateErrors.CODE_NO_RECENT_PASSWORD)
+        }) {
+            is ConditionalAccountLookup.Found -> lookup.candidate
+            is ConditionalAccountLookup.NotEligible -> return ConditionalCreateErrors.failure(lookup.gmsErrorCode)
+        }
 
         if (!candidate.automaticPasskeyUpgradesEnabled) {
-            return ConditionalCreateOutcome.Failure(TYPE_CREATE_UNKNOWN, MSG_CONDITIONS_NOT_MET)
+            return ConditionalCreateErrors.failure(ConditionalCreateErrors.CODE_UPGRADES_DISABLED)
         }
 
-        val requestOptions = runCatching {
+        checkActive()
+        val requestOptions = try {
             backend.validateRpId(options, caller, clientDataHash)
-        }.getOrElse { e ->
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
             Log.w(COND_OP_TAG, "RP ID validation failed for conditional create", e)
-            return ConditionalCreateOutcome.Failure(TYPE_CREATE_DOM_SECURITY, "RP ID cannot be validated.")
+            return ConditionalCreateErrors.failure(ConditionalCreateErrors.CODE_RP_ID_VALIDATION_FAILED)
         }
 
+        checkActive()
         if (!backend.isDeviceSecure()) {
-            return ConditionalCreateOutcome.Failure(TYPE_CREATE_DOM_NOT_ALLOWED, "Screen lock is missing.")
+            return ConditionalCreateErrors.failure(ConditionalCreateErrors.CODE_SCREEN_LOCK_MISSING)
         }
 
-        val vaultReady = runCatching { backend.isVaultReady(candidate) }.getOrDefault(false)
+        checkActive()
+        val vaultReady = try {
+            backend.isVaultReady(candidate)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(COND_OP_TAG, "Failed to check vault readiness for conditional create", e)
+            false
+        }
         if (!vaultReady) {
-            return ConditionalCreateOutcome.Failure(TYPE_CREATE_UNKNOWN, MSG_CONDITIONS_NOT_MET)
+            return ConditionalCreateErrors.failure(ConditionalCreateErrors.CODE_VAULT_NOT_READY)
         }
 
-        val excludedExists = runCatching {
+        checkActive()
+        val excludedExists = try {
             backend.hasExcludedCredential(candidate, options)
-        }.getOrElse { e ->
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
             Log.w(COND_OP_TAG, "Failed to check excluded credentials for conditional create", e)
-            return ConditionalCreateOutcome.Failure(TYPE_CREATE_UNKNOWN, e.message ?: "Failed to check existing passkeys.")
+            return ConditionalCreateErrors.failure(
+                ConditionalCreateErrors.CODE_INTERNAL,
+                e.message ?: "Failed to check existing passkeys.",
+            )
         }
         if (excludedExists) {
-            return ConditionalCreateOutcome.Failure(
-                TYPE_CREATE_DOM_INVALID_STATE,
-                "One of the excluded credentials exists on the local device.",
+            return ConditionalCreateErrors.failure(ConditionalCreateErrors.CODE_EXCLUDED_CREDENTIAL_EXISTS)
+        }
+
+        checkActive()
+        val registrationResponseJson = try {
+            backend.createSyncedPasskey(candidate, options, requestOptions, requestJson, caller, checkActive)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(COND_OP_TAG, "Silent synced passkey creation failed", e)
+            return ConditionalCreateErrors.failure(
+                ConditionalCreateErrors.CODE_INTERNAL,
+                e.message ?: "Failed to create passkey.",
             )
         }
 
-        val registrationResponseJson = runCatching {
-            backend.createSyncedPasskey(candidate, options, requestOptions, requestJson, caller)
-        }.getOrElse { e ->
-            Log.w(COND_OP_TAG, "Silent synced passkey creation failed", e)
-            return ConditionalCreateOutcome.Failure(TYPE_CREATE_UNKNOWN, e.message ?: "Failed to create passkey.")
-        }
-
+        checkActive()
         val responseBundle = Bundle().apply {
             putString(BUNDLE_KEY_REGISTRATION_RESPONSE_JSON, registrationResponseJson)
         }
         val response = CreateCredentialResponse(TYPE_PUBLIC_KEY_CREDENTIAL, responseBundle)
-        runCatching { backend.notifyPasskeyCreated(candidate, options.rp.id, caller) }
-            .onFailure { Log.w(COND_OP_TAG, "Failed to post passkey-created notification", it) }
-        return ConditionalCreateOutcome.Success(response)
+        val deliveredAtMillis = clockMillis()
+        return ConditionalCreateOutcome.Success(
+            response = response,
+            onDelivered = {
+                runCatching { backend.recordPasskeyCreated(candidate, deliveredAtMillis) }
+                    .onFailure { Log.w(COND_OP_TAG, "Failed to record account creation history", it) }
+                runCatching { backend.notifyPasskeyCreated(candidate, options.rp.id, caller) }
+                    .onFailure { Log.w(COND_OP_TAG, "Failed to post passkey-created notification", it) }
+            },
+        )
     }
 
     companion object {
@@ -228,15 +369,28 @@ internal class ConditionalCreateOperation(
         const val EXTRA_CREDENTIAL_REQUEST_PACKAGE_NAME = "androidx.credentials.provider.extra.CREDENTIAL_REQUEST_PACKAGE_NAME"
         const val EXTRA_CREDENTIAL_REQUEST_SIGNING_INFO = "androidx.credentials.provider.extra.CREDENTIAL_REQUEST_SIGNING_INFO"
         const val PREF_AUTOMATIC_PASSKEY_UPGRADES = "credentials_enable_automatic_passkey_upgrades"
-        const val MSG_CONDITIONS_NOT_MET = "Conditions are not met to create a passkey."
+        const val MSG_CONDITIONS_NOT_MET = ConditionalCreateErrors.MSG_CONDITIONS_NOT_MET
 
-        const val TYPE_CREATE_UNKNOWN = "android.credentials.CreateCredentialException.TYPE_UNKNOWN"
-        const val TYPE_CREATE_DOM_SECURITY =
-            "androidx.credentials.TYPE_CREATE_PUBLIC_KEY_CREDENTIAL_DOM_EXCEPTION/androidx.credentials.TYPE_SECURITY_ERROR"
-        const val TYPE_CREATE_DOM_NOT_ALLOWED =
-            "androidx.credentials.TYPE_CREATE_PUBLIC_KEY_CREDENTIAL_DOM_EXCEPTION/androidx.credentials.TYPE_NOT_ALLOWED_ERROR"
-        const val TYPE_CREATE_DOM_INVALID_STATE =
-            "androidx.credentials.TYPE_CREATE_PUBLIC_KEY_CREDENTIAL_DOM_EXCEPTION/androidx.credentials.TYPE_INVALID_STATE_ERROR"
+        const val TYPE_CREATE_UNKNOWN = ConditionalCreateErrors.TYPE_CREATE_UNKNOWN
+        const val TYPE_CREATE_GPM_CUSTOM = ConditionalCreateErrors.TYPE_CREATE_GPM_CUSTOM
+        const val TYPE_CREATE_DOM_DATA = ConditionalCreateErrors.TYPE_CREATE_DOM_DATA
+        const val TYPE_CREATE_DOM_CONSTRAINT = ConditionalCreateErrors.TYPE_CREATE_DOM_CONSTRAINT
+        const val TYPE_CREATE_DOM_NOT_ALLOWED = ConditionalCreateErrors.TYPE_CREATE_DOM_NOT_ALLOWED
+        const val TYPE_CREATE_DOM_INVALID_STATE = ConditionalCreateErrors.TYPE_CREATE_DOM_INVALID_STATE
+
+        /**
+         * Matches GMS `apzv.java:110` / `aqas.java:18`: among accounts with a matching password used/filled
+         * strictly after the 5-minute cutoff, rank by most-recent password/passkey creation timestamp descending,
+         * breaking ties deterministically by most-recent password activity then account name.
+         */
+        internal fun selectPreferredCandidate(
+            candidates: List<ConditionalPasswordCandidate>,
+            creationTimestampMillis: (Account) -> Long,
+        ): ConditionalPasswordCandidate? = candidates.maxWithOrNull(
+            compareBy<ConditionalPasswordCandidate> { creationTimestampMillis(it.account) }
+                .thenBy { it.recentPasswordTimestampMillis }
+                .thenByDescending { it.account.name },
+        )
 
         /** Matches GMS apcu.g: conditional passkey creation requires discoverable (resident) key selection. */
         internal fun isEligibleForConditionalPasskey(
@@ -279,6 +433,57 @@ internal class ConditionalCreateOperation(
         ).apply {
             backupEligible = true
             backedUp = true
+        }
+
+        /**
+         * Builds and serializes the complete WebAuthn registration response JSON (including PRF, credProps,
+         * and credBlob/largeBlob extensions) from the prepared credential material before remote persistence.
+         */
+        internal fun buildConditionalRegistrationResponseJson(
+            rpId: String,
+            credentialId: ByteArray,
+            publicKey: ECPublicKey,
+            clientDataJson: ByteArray,
+            requestJson: String,
+            prfRequest: PasskeyPrfRequest?,
+            passkeySecret: PasskeySecret?,
+            blobCreate: PasskeyBlobCreateRequest?,
+        ): String {
+            val cose = CoseKey(EC2Algorithm.ES256, publicKey.w.affineX, publicKey.w.affineY, 1, 32)
+            val auth = buildConditionalAuthenticatorData(
+                rpId = rpId,
+                credentialId = credentialId,
+                coseKeyBytes = cose.encode(),
+                extensions = blobCreate?.takeIf { it.credBlobRequested }?.let { encodeCredBlobCreationExtension(it.credBlobStored) },
+            )
+            val attestationResponse = AuthenticatorAttestationResponse(
+                credentialId,
+                clientDataJson,
+                NoneAttestationObject(auth).encode(),
+                arrayOf("internal", "hybrid"),
+            )
+            val prfOutput: AuthenticationExtensionsPrfOutputs? = prfRequest?.let { req ->
+                val secret = passkeySecret ?: throw IllegalStateException("Missing passkey secret for PRF evaluation")
+                secret.prf(req, credentialId).use(SyncedPasskeyPrf::output)
+            }
+            val credProps = if (SyncedPasskeyRequestSupport.credProps(requestJson)) {
+                AuthenticationExtensionsCredPropsOutputs(true)
+            } else {
+                null
+            }
+            val extensions = if (prfOutput == null && credProps == null) {
+                null
+            } else {
+                AuthenticationExtensionsClientOutputs(null, null, credProps, prfOutput, null)
+            }
+            val credential = PublicKeyCredential.Builder()
+                .setId(credentialId.encodeBase64Url())
+                .setRawId(credentialId)
+                .setResponse(attestationResponse)
+                .setAuthenticatorAttachment("platform")
+                .setAuthenticationExtensionsClientOutputs(extensions)
+                .build()
+            return SyncedPasskeyBlobReads.creationOutput(credential.toJson(), blobCreate)
         }
     }
 }
@@ -326,46 +531,60 @@ internal class AndroidConditionalCreateBackend(context: Context) : ConditionalCr
         caller: ConditionalCallerContext,
         username: String,
         cutoffMillis: Long,
-    ): ConditionalPasswordCandidate? {
+    ): ConditionalAccountLookup {
         val vaults = SyncedPasskeyVault.accounts(context)
-        if (vaults.isEmpty()) return null
+        if (vaults.isEmpty()) return ConditionalAccountLookup.NotEligible(ConditionalCreateErrors.CODE_NO_ACCOUNT)
         val budget = NetworkBudget(elapsedRealtime = SystemClock::elapsedRealtime)
         val links = PasswordAssetLinks(context)
 
-        var best: ConditionalPasswordCandidate? = null
+        var sawAnyRealmPassword = false
+        var sawMatchingUsername = false
+        val eligible = ArrayList<ConditionalPasswordCandidate>()
         for (vault in vaults) {
-            val candidate = runCatching {
+            runCatching {
                 val repo = PasswordRepository(context, vault.account)
-                if (!repo.enabled) return@runCatching null
+                if (!repo.enabled) return@runCatching
                 val lookup = repo.readLookupSnapshot()
                 val matcher = PasswordAffiliationMatcher(context, repo, lookup.snapshot, budget, links)
-                val mostRecent = lookup.entries.asSequence()
+                val realmMatches = lookup.entries.asSequence()
                     .map { it.second }
-                    .filter { data ->
-                        data.username == username &&
-                            caller.realms.any { realm -> matcher.canFill(data, realm) }
-                    }
+                    .filter { data -> caller.realms.any { realm -> matcher.canFill(data, realm) } }
+                    .toList()
+                if (realmMatches.isEmpty()) return@runCatching
+                sawAnyRealmPassword = true
+                val usernameMatches = realmMatches.filter { it.username == username }
+                if (usernameMatches.isEmpty()) return@runCatching
+                sawMatchingUsername = true
+                val mostRecent = usernameMatches.asSequence()
                     .map { data -> maxOf(data.lastUsedMillis, data.lastFilledMillis) }
                     .filter { ts -> ts > cutoffMillis }
-                    .maxOrNull() ?: return@runCatching null
+                    .maxOrNull() ?: return@runCatching
 
                 val pref = runCatching {
                     repo.cachedPreference(ConditionalCreateOperation.PREF_AUTOMATIC_PASSKEY_UPGRADES)
                 }.getOrNull()
                 val enabled = pref == null || pref.equals("true", ignoreCase = true)
-                ConditionalPasswordCandidate(
-                    account = vault.account,
-                    accountId = vault.accountId,
-                    automaticPasskeyUpgradesEnabled = enabled,
-                    recentPasswordTimestampMillis = mostRecent,
+                eligible.add(
+                    ConditionalPasswordCandidate(
+                        account = vault.account,
+                        accountId = vault.accountId,
+                        automaticPasskeyUpgradesEnabled = enabled,
+                        recentPasswordTimestampMillis = mostRecent,
+                    ),
                 )
-            }.getOrNull() ?: continue
-
-            if (best == null || candidate.recentPasswordTimestampMillis > best.recentPasswordTimestampMillis) {
-                best = candidate
             }
         }
-        return best
+        val preferred = ConditionalCreateOperation.selectPreferredCandidate(eligible) { account ->
+            AccountCreationHistory.getTimestamp(context, account.name)
+        }
+        if (preferred != null) return ConditionalAccountLookup.Found(preferred)
+        return ConditionalAccountLookup.NotEligible(
+            when {
+                !sawAnyRealmPassword -> ConditionalCreateErrors.CODE_NO_PASSWORDS
+                !sawMatchingUsername -> ConditionalCreateErrors.CODE_NO_MATCHING_USERNAME
+                else -> ConditionalCreateErrors.CODE_NO_RECENT_PASSWORD
+            },
+        )
     }
 
     override fun isDeviceSecure(): Boolean {
@@ -414,75 +633,69 @@ internal class AndroidConditionalCreateBackend(context: Context) : ConditionalCr
         requestOptions: RequestOptions,
         requestJson: String,
         caller: ConditionalCallerContext,
+        checkActive: () -> Unit,
     ): String {
         val vault = SyncedPasskeyVault(context, candidate.account, candidate.accountId)
-        val verifySilent = { vault.check() }
+        val verifyBeforeLaunch = {
+            checkActive()
+            vault.check()
+        }
         val prf = SyncedPasskeyRequestSupport.prf(requestJson, true)
         val blobCreate: PasskeyBlobCreateRequest? = SyncedPasskeyBlobReads.create(requestJson)
         try {
+            checkActive()
+            val (clientData, hash) = getClientDataAndHash(context, requestOptions, caller.packageName)
+            if (hash.size != 32) throw SecurityException("Invalid clientDataHash")
             val keyPair = KeyPairGenerator.getInstance("EC").run {
                 initialize(ECGenParameterSpec("secp256r1"))
                 generateKeyPair()
             }
             val pkcs8 = keyPair.private.encoded ?: throw IllegalStateException("Missing private key encoding")
-            val (specifics, attestationResponse) = try {
-                val specifics = vault.createSpecifics(
+            val (specifics, registrationResponseJson) = try {
+                val pub = keyPair.public as ECPublicKey
+                vault.createSpecificsWithSecret(
                     rp = base.rp.id,
                     user = base.user.id,
                     username = base.user.name,
                     display = base.user.displayName.orEmpty(),
                     pkcs8 = pkcs8,
-                    verifyOwner = verifySilent,
+                    verifyOwner = verifyBeforeLaunch,
                     secretDecorator = blobCreate?.let { blob -> { raw -> blob.apply(raw) } },
-                )
-                val (clientData, hash) = getClientDataAndHash(context, requestOptions, caller.packageName)
-                if (hash.size != 32) throw SecurityException("Invalid clientDataHash")
-                val pub = keyPair.public as ECPublicKey
-                val cose = CoseKey(EC2Algorithm.ES256, pub.w.affineX, pub.w.affineY, 1, 32)
-                val auth = ConditionalCreateOperation.buildConditionalAuthenticatorData(
-                    rpId = base.rp.id,
-                    credentialId = specifics.credentialId,
-                    coseKeyBytes = cose.encode(),
-                    extensions = blobCreate?.takeIf { it.credBlobRequested }?.let { encodeCredBlobCreationExtension(it.credBlobStored) },
-                )
-                vault.create(specifics, verifySilent, base.excludeList.orEmpty().map { it.id })
-                specifics to AuthenticatorAttestationResponse(
-                    specifics.credentialId,
-                    clientData,
-                    NoneAttestationObject(auth).encode(),
-                    arrayOf("internal", "hybrid"),
-                )
+                ) { preparedSpecifics, passkeySecret ->
+                    checkActive()
+                    ConditionalCreateOperation.buildConditionalRegistrationResponseJson(
+                        rpId = base.rp.id,
+                        credentialId = preparedSpecifics.credentialId,
+                        publicKey = pub,
+                        clientDataJson = clientData,
+                        requestJson = requestJson,
+                        prfRequest = prf,
+                        passkeySecret = passkeySecret,
+                        blobCreate = blobCreate,
+                    )
+                }
             } finally {
                 pkcs8.fill(0)
                 runCatching { keyPair.private.destroy() }
             }
 
-            val prfOutput = prf?.let { request ->
-                vault.withSecret(specifics.tag, base.rp.id, listOf(specifics.credentialId), verifySilent) { item, secret ->
-                    secret.prf(request, item.credentialId).use(SyncedPasskeyPrf::output)
-                }
-            }
-            val credProps = if (SyncedPasskeyRequestSupport.credProps(requestJson)) {
-                AuthenticationExtensionsCredPropsOutputs(true)
-            } else {
-                null
-            }
-            val extensions = if (prfOutput == null && credProps == null) {
-                null
-            } else {
-                AuthenticationExtensionsClientOutputs(null, null, credProps, prfOutput, null)
-            }
-            val credential = PublicKeyCredential.Builder()
-                .setId(specifics.credentialId.encodeBase64Url())
-                .setRawId(specifics.credentialId)
-                .setResponse(attestationResponse)
-                .setAuthenticatorAttachment("platform")
-                .setAuthenticationExtensionsClientOutputs(extensions)
-                .build()
-            return SyncedPasskeyBlobReads.creationOutput(credential.toJson(), blobCreate)
+            // Persist only after the full registration response (including PRF/extensions) is prepared.
+            // Pre-launch checks honor deadline/cancellation; post-launch commit reconciles cleanly if already sent.
+            vault.create(
+                specifics = specifics,
+                verifyOwner = { vault.check() },
+                excluded = base.excludeList.orEmpty().map { it.id },
+                checkBeforeLaunch = verifyBeforeLaunch,
+            )
+            checkActive()
+            return registrationResponseJson
         } finally {
             blobCreate?.close()
         }
+    }
+
+    override fun recordPasskeyCreated(candidate: ConditionalPasswordCandidate, nowMillis: Long) {
+        AccountCreationHistory.recordCreation(context, candidate.account.name, nowMillis)
     }
 
     override fun notifyPasskeyCreated(
@@ -503,13 +716,9 @@ internal class AndroidConditionalCreateBackend(context: Context) : ConditionalCr
                 context.packageManager.getApplicationLabel(appInfo)?.toString()?.takeIf { it.isNotBlank() }
             }.getOrNull() ?: rpId
         }
-        val signOnRealm = if (rpId.contains(':')) rpId else "https://$rpId/"
-        val intent = Intent().setClassName(context, PASSWORD_MANAGER_CLASS_NAME).apply {
-            putExtra(EXTRA_KEY_ACCOUNT_NAME, candidate.account.name)
-            putExtra("pwm.DataFieldNames.accountName", candidate.account.name)
-            putExtra("pwm.DataFieldNames.detailsScreenAsStartScreen", true)
-            putExtra("pwm.DataFieldNames.suggestionsSignOnRealm", signOnRealm)
-            putExtra("pwm.DataFieldNames.deepLinkToSignonRealm", signOnRealm)
+        val intent = Intent(context, SyncedPasskeyManagerActivity::class.java).apply {
+            putExtra("account", candidate.account.name)
+            putExtra("google_user_id", candidate.accountId)
         }
         val managePendingIntent = PendingIntentCompat.getActivity(
             context,

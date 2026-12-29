@@ -50,6 +50,8 @@ object CredentialProviderDiscovery {
     const val EXTRA_CREDENTIAL_REQUEST_ORIGIN = "androidx.credentials.provider.extra.CREDENTIAL_REQUEST_ORIGIN"
     const val EXTRA_CREDENTIAL_REQUEST_PACKAGE_NAME = "androidx.credentials.provider.extra.CREDENTIAL_REQUEST_PACKAGE_NAME"
     const val EXTRA_CREDENTIAL_REQUEST_SIGNING_INFO = "androidx.credentials.provider.extra.CREDENTIAL_REQUEST_SIGNING_INFO"
+    const val EXTRA_CONDITIONAL_CREATE_DEADLINE_ELAPSED_MS =
+        "org.microg.gms.identitycredentials.EXTRA_CONDITIONAL_CREATE_DEADLINE_ELAPSED_MS"
 
     private const val TAG_CREDENTIAL_PROVIDER = "credential-provider"
     private const val TAG_CAPABILITIES = "capabilities"

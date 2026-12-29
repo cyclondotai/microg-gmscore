@@ -17,6 +17,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.os.Parcel
+import android.os.SystemClock
 import android.util.Log
 import com.google.android.gms.common.api.ApiMetadata
 import com.google.android.gms.common.api.CommonStatusCodes
@@ -48,6 +49,7 @@ class ConditionalCreateClient(
         ctx.unbindService(conn)
     },
     private val timeoutMs: Long = CONDITIONAL_CREATE_TIMEOUT_MS,
+    private val elapsedRealtimeFn: () -> Long = SystemClock::elapsedRealtime,
 ) {
     fun execute(
         clientPackageName: String,
@@ -75,11 +77,18 @@ class ConditionalCreateClient(
             return
         }
 
+        val deadlineElapsedMs = elapsedRealtimeFn() + timeoutMs
         val enrichedCandidateQuery = Bundle(request.candidateQueryData).apply {
             putBundle(
                 CredentialProviderDiscovery.EXTRA_CALLING_APP_INFO,
                 buildCallingAppInfoBundle(context, clientPackageName, request.origin),
             )
+            if (eventsServiceComponent.packageName == context.packageName) {
+                putLong(
+                    CredentialProviderDiscovery.EXTRA_CONDITIONAL_CREATE_DEADLINE_ELAPSED_MS,
+                    deadlineElapsedMs,
+                )
+            }
         }
         val enrichedRequest = CreateCredentialRequest(
             request.type,

@@ -8,6 +8,7 @@ import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import com.google.android.gms.identitycredentials.CallingAppInfoParcelable
 import com.google.android.gms.identitycredentials.CreateCredentialRequest
@@ -15,16 +16,24 @@ import com.google.android.gms.identitycredentials.SignalCredentialStateRequest
 import com.google.android.gms.identitycredentials.provider.ICreateCredentialCallbacks
 import com.google.android.gms.identitycredentials.provider.ICredentialProviderService
 import com.google.android.gms.identitycredentials.provider.ISignalCredentialStateCallbacks
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import org.microg.gms.auth.credentials.provider.AndroidConditionalCreateBackend
 import org.microg.gms.auth.credentials.provider.ConditionalCreateBackend
+import org.microg.gms.auth.credentials.provider.ConditionalCreateErrors
 import org.microg.gms.auth.credentials.provider.ConditionalCreateOperation
 import org.microg.gms.auth.credentials.provider.ConditionalCreateOutcome
+import org.microg.gms.identitycredentials.CredentialProviderDiscovery
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 private const val TAG = "GcpmCredEventsSvc"
 private const val EVENTS_SERVICE_PROVIDER_KEY =
@@ -33,6 +42,7 @@ private const val EVENTS_SERVICE_PROVIDER_VALUE =
     "androidx.credentials.providerevents.playservices.CredentialEventsProviderPlayServices"
 private const val TYPE_SIGNAL_UNKNOWN =
     "android.credentials.SignalCredentialStateException.TYPE_UNKNOWN"
+private const val DEFAULT_CONDITIONAL_CREATE_TIMEOUT_MS = 5_000L
 
 /**
  * microG's Credential Provider Events service for Google Password Manager / synced passkeys,
@@ -40,14 +50,27 @@ private const val TYPE_SIGNAL_UNKNOWN =
  */
 open class GcpmCredentialProviderEventsService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val activeRequests = ConcurrentHashMap<Job, AtomicBoolean>()
 
     internal open val workerDispatcher: CoroutineDispatcher get() = Dispatchers.IO
+
+    internal open fun elapsedRealtimeMs(): Long = SystemClock.elapsedRealtime()
+
+    internal open fun currentTimeMillis(): Long = System.currentTimeMillis()
 
     internal open fun createBackend(): ConditionalCreateBackend? =
         if (Build.VERSION.SDK_INT >= 34) AndroidConditionalCreateBackend(this) else null
 
     internal open fun isAuthorizedCallerUid(callingUid: Int): Boolean =
         callingUid == Process.myUid()
+
+    private fun cancelActiveRequests() {
+        val snapshot = activeRequests.entries.toList()
+        for ((job, cancelled) in snapshot) {
+            cancelled.set(true)
+            job.cancel()
+        }
+    }
 
     private val binder = object : ICredentialProviderService.Stub() {
         override fun onCreateCredentialRequest(
@@ -64,47 +87,105 @@ open class GcpmCredentialProviderEventsService : Service() {
                 runCatching {
                     callback.onFailure(
                         ConditionalCreateOperation.TYPE_CREATE_UNKNOWN,
-                        "Request could not be constructed",
+                        ConditionalCreateErrors.MSG_REQUEST_NOT_CONSTRUCTED,
                     )
                 }
                 return
             }
             val backend = createBackend()
             if (backend == null) {
+                val failure = ConditionalCreateErrors.failure(ConditionalCreateErrors.CODE_NO_ACCOUNT)
                 runCatching {
-                    callback.onFailure(
-                        ConditionalCreateOperation.TYPE_CREATE_UNKNOWN,
-                        ConditionalCreateOperation.MSG_CONDITIONS_NOT_MET,
-                    )
+                    callback.onFailure(failure.errorType, failure.errorMessage)
                 }
                 return
             }
-            serviceScope.launch(workerDispatcher) {
-                val outcome = runCatching {
-                    ConditionalCreateOperation(backend).execute(request)
-                }.getOrElse { e ->
-                    Log.w(TAG, "Unhandled failure in ConditionalCreateOperation", e)
-                    ConditionalCreateOutcome.Failure(
-                        ConditionalCreateOperation.TYPE_CREATE_UNKNOWN,
-                        e.message ?: "Internal error.",
-                    )
+            val nowElapsed = elapsedRealtimeMs()
+            val requestedDeadline = request.candidateQueryData.getLong(
+                CredentialProviderDiscovery.EXTRA_CONDITIONAL_CREATE_DEADLINE_ELAPSED_MS,
+                -1L,
+            )
+            val deadlineElapsedMs = if (requestedDeadline > 0L) {
+                requestedDeadline
+            } else {
+                nowElapsed + DEFAULT_CONDITIONAL_CREATE_TIMEOUT_MS
+            }
+            val cancelled = AtomicBoolean(false)
+            val jobRef = AtomicReference<Job?>(null)
+            val deathRecipient = IBinder.DeathRecipient {
+                cancelled.set(true)
+                jobRef.get()?.cancel()
+            }
+            val callbackBinder = callback.asBinder()
+            val linkedDeath = runCatching {
+                callbackBinder.linkToDeath(deathRecipient, 0)
+                true
+            }.getOrDefault(false)
+
+            fun checkActive() {
+                val activeJob = jobRef.get()
+                if (cancelled.get() || elapsedRealtimeMs() >= deadlineElapsedMs || (activeJob != null && !activeJob.isActive)) {
+                    throw CancellationException("Conditional create timed out or cancelled")
                 }
-                when (outcome) {
-                    is ConditionalCreateOutcome.Success -> {
-                        val pendingIntent = PendingIntent.getService(
-                            applicationContext,
-                            0,
-                            Intent(),
-                            PendingIntent.FLAG_IMMUTABLE,
+            }
+
+            val job = serviceScope.launch(workerDispatcher, start = CoroutineStart.LAZY) {
+                try {
+                    val outcome = try {
+                        ConditionalCreateOperation(backend, clockMillis = ::currentTimeMillis)
+                            .execute(request, ::checkActive)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Unhandled failure in ConditionalCreateOperation", e)
+                        ConditionalCreateErrors.failure(
+                            ConditionalCreateErrors.CODE_INTERNAL,
+                            e.message ?: "Internal error.",
                         )
-                        runCatching { callback.onSuccessV2(outcome.response, pendingIntent) }
-                            .onFailure { Log.w(TAG, "Failed to send onSuccessV2 callback", it) }
                     }
-                    is ConditionalCreateOutcome.Failure -> {
-                        runCatching { callback.onFailure(outcome.errorType, outcome.errorMessage) }
-                            .onFailure { Log.w(TAG, "Failed to send onFailure callback", it) }
+                    when (outcome) {
+                        is ConditionalCreateOutcome.Success -> {
+                            checkActive()
+                            val pendingIntent = PendingIntent.getService(
+                                applicationContext,
+                                0,
+                                Intent(),
+                                PendingIntent.FLAG_IMMUTABLE,
+                            )
+                            val delivered = runCatching {
+                                callback.onSuccessV2(outcome.response, pendingIntent)
+                                true
+                            }.onFailure {
+                                Log.w(TAG, "Failed to send onSuccessV2 callback", it)
+                            }.getOrDefault(false)
+                            if (delivered) {
+                                checkActive()
+                                outcome.onDelivered()
+                            }
+                        }
+                        is ConditionalCreateOutcome.Failure -> {
+                            if (!cancelled.get() && elapsedRealtimeMs() < deadlineElapsedMs) {
+                                runCatching { callback.onFailure(outcome.errorType, outcome.errorMessage) }
+                                    .onFailure { Log.w(TAG, "Failed to send onFailure callback", it) }
+                            }
+                        }
+                    }
+                } catch (_: CancellationException) {
+                    Log.d(TAG, "Conditional create cancelled or timed out before delivery")
+                } finally {
+                    jobRef.get()?.let { activeRequests.remove(it) }
+                    if (linkedDeath) {
+                        runCatching { callbackBinder.unlinkToDeath(deathRecipient, 0) }
                     }
                 }
+            }
+            jobRef.set(job)
+            activeRequests[job] = cancelled
+            if (cancelled.get()) {
+                activeRequests.remove(job)
+                job.cancel()
+            } else {
+                job.start()
             }
         }
 
@@ -131,7 +212,13 @@ open class GcpmCredentialProviderEventsService : Service() {
         return binder
     }
 
+    override fun onUnbind(intent: Intent?): Boolean {
+        cancelActiveRequests()
+        return super.onUnbind(intent)
+    }
+
     override fun onDestroy() {
+        cancelActiveRequests()
         serviceScope.cancel()
         super.onDestroy()
     }

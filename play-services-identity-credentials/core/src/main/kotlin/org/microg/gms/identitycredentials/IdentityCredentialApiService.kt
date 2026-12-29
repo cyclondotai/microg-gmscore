@@ -5,16 +5,22 @@
 
 package org.microg.gms.identitycredentials
 
+import android.Manifest
 import android.app.ActivityManager
+import android.app.AppOpsManager
 import android.app.PendingIntent
+import android.app.usage.UsageEvents
+import android.app.usage.UsageStatsManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Binder
 import android.os.Bundle
+import android.os.PowerManager
 import android.os.Process
 import android.util.Log
+import java.util.concurrent.TimeUnit
 import androidx.core.app.PendingIntentCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -271,12 +277,93 @@ fun isConditionalCreateRequest(request: CreateCredentialRequest): Boolean {
 }
 
 fun isCallingAppInForeground(context: Context, callingPackage: String): Boolean {
-    if (context.checkSelfPermission("android.permission.REAL_GET_TASKS") != PackageManager.PERMISSION_GRANTED) {
-        return true
+    val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+    if (powerManager != null && !powerManager.isInteractive) {
+        return false
     }
-    val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
-    @Suppress("DEPRECATION")
-    val runningTasks = runCatching { activityManager.getRunningTasks(1) }.getOrNull().orEmpty()
-    val topBasePackage = runningTasks.firstOrNull()?.baseActivity?.packageName
-    return topBasePackage == callingPackage
+
+    if (context.checkSelfPermission("android.permission.REAL_GET_TASKS") == PackageManager.PERMISSION_GRANTED) {
+        val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+        val identity = Binder.clearCallingIdentity()
+        val runningTasks = try {
+            @Suppress("DEPRECATION")
+            runCatching { activityManager.getRunningTasks(1) }.getOrNull().orEmpty()
+        } finally {
+            Binder.restoreCallingIdentity(identity)
+        }
+        val topBasePackage = runningTasks.firstOrNull()?.baseActivity?.packageName
+        return topBasePackage == callingPackage
+    }
+
+    isForegroundViaUsageStats(context, callingPackage)?.let { return it }
+
+    val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+    if (activityManager != null) {
+        val identity = Binder.clearCallingIdentity()
+        val processes = try {
+            runCatching { activityManager.runningAppProcesses }.getOrNull().orEmpty()
+        } finally {
+            Binder.restoreCallingIdentity(identity)
+        }
+        val matching = processes.filter { info ->
+            info.processName == callingPackage || info.pkgList?.contains(callingPackage) == true
+        }
+        if (matching.isNotEmpty()) {
+            return matching.any { it.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND }
+        }
+    }
+
+    // Shipping microG builds without REAL_GET_TASKS or GET_USAGE_STATS cannot query other UIDs' tasks or processes.
+    // Fail open only after checking screen interactivity and any visible process state so foreground callers are not broken.
+    return true
+}
+
+private fun isForegroundViaUsageStats(context: Context, callingPackage: String): Boolean? {
+    val identity = Binder.clearCallingIdentity()
+    return try {
+        val ops = context.getSystemService(AppOpsManager::class.java)
+        val mode = ops?.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName)
+        val usageAllowed = mode == AppOpsManager.MODE_ALLOWED ||
+            ((mode == null || mode == AppOpsManager.MODE_DEFAULT) &&
+                context.checkSelfPermission(Manifest.permission.PACKAGE_USAGE_STATS) == PackageManager.PERMISSION_GRANTED)
+        if (!usageAllowed) return null
+
+        val usage = context.getSystemService(UsageStatsManager::class.java) ?: return null
+        val now = System.currentTimeMillis()
+        val start = now - TimeUnit.MINUTES.toMillis(30)
+        val events = usage.queryEvents(start, now) ?: return null
+        val event = UsageEvents.Event()
+        var lastResumedPkg: String? = null
+        var lastResumedTs = -1L
+        var callerResumedTs = -1L
+        var callerStoppedTs = -1L
+        while (events.getNextEvent(event)) {
+            when (event.eventType) {
+                UsageEvents.Event.ACTIVITY_RESUMED -> {
+                    if (event.timeStamp >= lastResumedTs) {
+                        lastResumedTs = event.timeStamp
+                        lastResumedPkg = event.packageName
+                    }
+                    if (event.packageName == callingPackage) {
+                        callerResumedTs = maxOf(callerResumedTs, event.timeStamp)
+                    }
+                }
+                UsageEvents.Event.ACTIVITY_STOPPED -> {
+                    if (event.packageName == callingPackage) {
+                        callerStoppedTs = maxOf(callerStoppedTs, event.timeStamp)
+                    }
+                }
+            }
+        }
+        when {
+            lastResumedPkg == null -> null
+            lastResumedPkg != callingPackage -> false
+            callerStoppedTs > callerResumedTs -> false
+            else -> true
+        }
+    } catch (_: SecurityException) {
+        null
+    } finally {
+        Binder.restoreCallingIdentity(identity)
+    }
 }
