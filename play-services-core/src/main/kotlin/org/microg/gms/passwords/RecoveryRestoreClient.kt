@@ -186,7 +186,7 @@ internal class RecoveryRestoreClient(context: Context, private val account: Acco
                     val public = EnrollmentWire.publicKey(pair)
                     val name = EnrollmentWire.memberName(public)
                     val member = service().GetSecurityDomainMember().executeBlocking(GetSecurityDomainMemberRequest(name = name,
-                        view = 2, filterOptions = FilterOptions(includeDeleted = false), requestId = id))
+                        view = 2, requestHeader = RequestHeader(forceMasterRead = true), requestId = id))
                     verify()
                     val attempt = load().attempt ?: throw ConflictException()
                     val expectedType = if (RecoveryRestoreVault(attempt.vault, attempt.domain).handleType == 3) 5 else 2

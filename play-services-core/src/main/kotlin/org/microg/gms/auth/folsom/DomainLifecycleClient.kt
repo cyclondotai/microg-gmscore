@@ -52,30 +52,51 @@ internal class DomainLifecycleClient(context: Context, private val account: Acco
         catch (failure: GrpcException) { if (failure.grpcStatus == GrpcStatus.NOT_FOUND) null else throw failure }
         verify(); return response
     }
-    private fun members(selection: Int, id: String, absent: Boolean): List<ByteArray> {
+    private fun members(view: Int, id: String, absent: Boolean): List<ByteArray> {
         return try {
             FolsomMemberPages(accountId, { verify(); accountId }) { token ->
                 verify()
                 service().ListSecurityDomainMembers().executeBlocking(ListSecurityDomainMembersRequest(parent = USERS,
-                    filter = listOf(DomainLifecycleWire.name(domain)), memberSelection = selection, pageToken = token,
-                    filterOptions = FilterOptions(includeDeleted = false), requestId = id)).also { verify() }
+                    includeSecurityDomains = listOf(DomainLifecycleWire.name(domain)), view = view, pageToken = token,
+                    requestHeader = RequestHeader(forceMasterRead = true), requestId = id)).also { verify() }
             }.load().members.map { it.encode() }
         } catch (failure: GrpcException) {
             if (absent && failure.grpcStatus == GrpcStatus.NOT_FOUND) emptyList() else throw failure
         }
     }
+    private fun memberByName(name: String, id: String): ByteArray? {
+        verify()
+        return try {
+            service().GetSecurityDomainMember().executeBlocking(GetSecurityDomainMemberRequest(
+                name = name, view = 2, requestHeader = RequestHeader(forceMasterRead = true), requestId = id
+            )).also { verify(); if (it.name != name) throw ProtocolException() }.encode()
+        } catch (failure: GrpcException) {
+            if (failure.grpcStatus == GrpcStatus.NOT_FOUND) null else throw failure
+        }
+    }
     private val remote = object : DomainLifecycleRemote {
         override fun snapshot(domain: String, requestId: String): DomainLifecycleSnapshot {
             if (domain != this@DomainLifecycleClient.domain) throw ProtocolException()
-            val before = this@DomainLifecycleClient.domain(requestId)
-            val all = members(3, requestId, before == null)
-            val recipients = members(2, requestId, before == null) // anwc.E(domain,4), hzxs.a(4)==2.
-            val after = this@DomainLifecycleClient.domain(requestId)
-            if ((before == null) != (after == null) || before != null && after != null &&
-                DomainLifecycleWire.epoch(DomainLifecycleSnapshot(before, emptyList(), emptyList()), domain) !=
-                DomainLifecycleWire.epoch(DomainLifecycleSnapshot(after, emptyList(), emptyList()), domain)) throw ConflictException()
-            verify(); return DomainLifecycleSnapshot(after, all, recipients)
+            return DomainLifecycleWire.collectSnapshotWithRetry(domain) {
+                val before = this@DomainLifecycleClient.domain(requestId)
+                val all = members(3, requestId, before == null)
+                val recipients = members(2, requestId, before == null) // GMS aubw.M(domain, 4) -> view=2.
+                val beforeEpoch = DomainLifecycleWire.epoch(DomainLifecycleSnapshot(before, emptyList(), emptyList()), domain)
+                // Enrich view=3 members solely from server state (never transient journal targets) so
+                // snapshot.digest() stays deterministic across retries and journal transitions.
+                val enriched = DomainLifecycleWire.enrichMembers(all, recipients, domain, beforeEpoch) { name ->
+                    memberByName(name, requestId)
+                }
+                val after = this@DomainLifecycleClient.domain(requestId)
+                if ((before == null) != (after == null) || before != null && after != null &&
+                    beforeEpoch != DomainLifecycleWire.epoch(DomainLifecycleSnapshot(after, emptyList(), emptyList()), domain)) {
+                    throw ConflictException()
+                }
+                verify()
+                DomainLifecycleSnapshot(after, enriched, recipients)
+            }.also { verify() }
         }
+        override fun member(name: String, requestId: String): ByteArray? = memberByName(name, requestId)
         override fun invoke(kind: DomainLifecycleKind, request: ByteArray): ByteArray {
             verify()
             val client = service()

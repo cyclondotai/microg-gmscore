@@ -11,8 +11,9 @@ option java_outer_classname = "SecurityDomainProto";
 option java_package = "org.microg.gms.auth.folsom";
 option java_multiple_files = true;
 
-message FilterOptions {
-  optional bool includeDeleted = 1;
+// GMS ixuw / Chromium standalone_trusted_vault_server_constants.cc: request_header.force_master_read.
+message RequestHeader {
+  optional bool forceMasterRead = 1;
 }
 
 message GetSecurityDomainRequest {
@@ -41,18 +42,19 @@ message DegradedState {
 message GetSecurityDomainMemberRequest {
   optional string name = 1;
   optional int32 view = 2;
-  optional FilterOptions filterOptions = 3;
+  optional RequestHeader requestHeader = 3;
   optional string requestId = 4;
 }
 
 message ListSecurityDomainMembersRequest {
   optional string parent = 1;
-  repeated int32 view = 2 [packed = true];
-  repeated string filter = 3;
-  // hzwp field4 is the member-selection enum, not a numeric page-size limit.
-  optional int32 memberSelection = 4;
+  // GMS ixuh field 2 / Chromium include_member_types: repeated SecurityDomainMember.MemberType filter.
+  repeated int32 includeMemberTypes = 2 [packed = true];
+  repeated string includeSecurityDomains = 3;
+  // GMS ixuh field 4 / Chromium ?view=: 2 = full/key view (aubw M(_,4)), 3 = SECURITY_DOMAIN_MEMBER_METADATA (aubw M(_,5)).
+  optional int32 view = 4;
   optional string pageToken = 6;
-  optional FilterOptions filterOptions = 7;
+  optional RequestHeader requestHeader = 7;
   optional string requestId = 8;
 }
 

@@ -82,7 +82,7 @@ internal class FolsomConsentClient(context: Context, private val account: Accoun
     private fun member(public: ByteArray, id: String): SecurityDomainMemberResponse? {
         val name = EnrollmentWire.memberName(public)
         val value = try { service().GetSecurityDomainMember().executeBlocking(GetSecurityDomainMemberRequest(name = name, view = 2,
-            filterOptions = FilterOptions(includeDeleted = false), requestId = id)) }
+            requestHeader = RequestHeader(forceMasterRead = true), requestId = id)) }
         catch (failure: GrpcException) { if (failure.grpcStatus == GrpcStatus.NOT_FOUND) null else throw failure }
         verify()
         value?.let { if (it.name != name || it.publicKey?.toByteArray()?.contentEquals(public) != true || it.memberType != 2) throw ConflictException() }

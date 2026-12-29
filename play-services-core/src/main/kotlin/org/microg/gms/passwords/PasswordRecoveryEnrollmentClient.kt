@@ -86,8 +86,8 @@ internal class PasswordRecoveryEnrollmentClient(context: Context, private val ac
                     val result = FolsomMemberPages(expectedUserId, { verify(); expectedUserId }) { token ->
                         verify()
                         service().ListSecurityDomainMembers().executeBlocking(ListSecurityDomainMembersRequest(
-                            parent = USERS, filter = listOf(EnrollmentWire.DOMAIN), memberSelection = 3,
-                            pageToken = token, filterOptions = FilterOptions(includeDeleted = false), requestId = requestId))
+                            parent = USERS, includeSecurityDomains = listOf(EnrollmentWire.DOMAIN), view = 3,
+                            pageToken = token, requestHeader = RequestHeader(forceMasterRead = true), requestId = requestId))
                             .also { verify() }
                     }.load().members
                     // The full list proves finite scope; the direct Get proves this actual member's current content.
@@ -96,7 +96,7 @@ internal class PasswordRecoveryEnrollmentClient(context: Context, private val ac
                     val exact = result.singleOrNull { it.name == name }?.let {
                         verify()
                         service().GetSecurityDomainMember().executeBlocking(GetSecurityDomainMemberRequest(name = name,
-                            view = 2, filterOptions = FilterOptions(includeDeleted = false), requestId = requestId))
+                            view = 2, requestHeader = RequestHeader(forceMasterRead = true), requestId = requestId))
                             .also { member -> if (member.name != name) throw ProtocolException() }
                     }
                     freshBaseline()

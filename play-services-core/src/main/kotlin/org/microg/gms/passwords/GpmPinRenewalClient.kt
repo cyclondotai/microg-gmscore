@@ -98,8 +98,8 @@ internal class GpmPinRenewalClient(context: Context, private val account: Accoun
                     name = DomainLifecycleWire.name(GpmPinRenewalWire.DOMAIN), view = 2, requestId = id)).encode().also { verify() }
                 override fun members(id: String): List<ByteArray> = FolsomMemberPages(accountId, { verify(); accountId }) { page ->
                     service().ListSecurityDomainMembers().executeBlocking(ListSecurityDomainMembersRequest(parent = USERS,
-                        filter = listOf(DomainLifecycleWire.name(GpmPinRenewalWire.DOMAIN)), memberSelection = 3, pageToken = page,
-                        filterOptions = FilterOptions(includeDeleted = false), requestId = id)).also { verify() }
+                        includeSecurityDomains = listOf(DomainLifecycleWire.name(GpmPinRenewalWire.DOMAIN)), view = 3, pageToken = page,
+                        requestHeader = RequestHeader(forceMasterRead = true), requestId = id)).also { verify() }
                 }.load().members.map { it.encode() }.also { verify() }
                 override fun vaults(id: String) = vault.list(id)
                 override fun update(request: ByteArray) = vault.update(request)
