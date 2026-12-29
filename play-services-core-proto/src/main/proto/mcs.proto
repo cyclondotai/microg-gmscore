@@ -251,6 +251,13 @@ message DataMessageStanza {
   optional bytes raw_data = 21;
 
   optional int32 delay = 22;
+
+  optional bool immediate_ack = 24;
+
+  // Priority: 5 = NORMAL, 10 = HIGH, 17 = REDUCED.
+  optional int32 priority = 29;
+
+  optional int32 product_id = 30;
 }
 
 /**

@@ -3,6 +3,7 @@ package org.microg.gms.gcm
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.NetworkInfo
 import android.util.Log
 import org.microg.gms.gcm.TriggerReceiver.FORCE_TRY_RECONNECT
@@ -29,7 +30,7 @@ data class GcmPrefs(
     val isEnabled: Boolean get() = gcmEnabled
 
     val lastPersistedIds: List<String>
-        get() = if (lastPersistedId.isNullOrEmpty()) emptyList() else lastPersistedId.split("\\|")
+        get() = if (lastPersistedId.isNullOrEmpty()) emptyList() else lastPersistedId.split("|").filter { it.isNotEmpty() }
 
     companion object {
         const val PREF_CONFIRM_NEW_APPS = Gcm.CONFIRM_NEW_APPS
@@ -98,6 +99,19 @@ data class GcmPrefs(
                 put(Gcm.LAST_PERSISTENT_ID, "")
             }
         }
+
+        @JvmStatic
+        fun removeLastPersistedIds(context: Context, ids: Collection<String>) {
+            if (ids.isEmpty()) return
+            val current = get(context).lastPersistedIds
+            if (current.isEmpty()) return
+            val toRemove = ids.toHashSet()
+            val remaining = current.filterNot { it in toRemove }
+            if (remaining.size == current.size) return
+            setSettings(context, Gcm.getContentUri(context)) {
+                put(Gcm.LAST_PERSISTENT_ID, remaining.joinToString("|"))
+            }
+        }
     }
 
     /**
@@ -123,12 +137,24 @@ data class GcmPrefs(
         }
     }
 
+    fun getNetworkPrefForCapabilities(caps: NetworkCapabilities?): String {
+        if (caps == null) return PREF_NETWORK_OTHER
+        return when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> PREF_NETWORK_WIFI
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> {
+                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING)) PREF_NETWORK_ROAMING
+                else PREF_NETWORK_MOBILE
+            }
+            else -> PREF_NETWORK_OTHER
+        }
+    }
+
     @Suppress("DEPRECATION")
     fun getHeartbeatMsFor(info: NetworkInfo?): Int {
         return getHeartbeatMsFor(getNetworkPrefForInfo(info))
     }
 
-    fun getHeartbeatMsFor(pref: String): Int {
+    fun getHeartbeatMsFor(pref: String?): Int {
         return if (PREF_NETWORK_ROAMING == pref) {
             if (networkRoaming != 0) networkRoaming * 60000 else learntMobileInterval
         } else if (PREF_NETWORK_MOBILE == pref) {
@@ -193,8 +219,15 @@ data class GcmPrefs(
         return isEnabled && info != null && getHeartbeatMsFor(info) >= 0
     }
 
+    fun isEnabledFor(caps: NetworkCapabilities?): Boolean {
+        return isEnabled && caps != null && getHeartbeatMsFor(getNetworkPrefForCapabilities(caps)) >= 0
+    }
+
     fun extendLastPersistedId(context: Context, id: String) {
-        val newId = if (lastPersistedId.isNullOrEmpty()) id else "$lastPersistedId|$id"
+        if (id.isEmpty()) return
+        val ids = lastPersistedIds
+        if (id in ids) return
+        val newId = (ids + id).joinToString("|")
         setSettings(context, Gcm.getContentUri(context)) {
             put(Gcm.LAST_PERSISTENT_ID, newId)
         }
