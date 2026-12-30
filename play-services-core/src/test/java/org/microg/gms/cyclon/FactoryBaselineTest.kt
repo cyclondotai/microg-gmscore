@@ -69,6 +69,7 @@ private class FakeHost : FactoryBaselineHost {
     )
     var accepted = true
     var digest: String? = null
+    var identity: String? = null
     var pin = CorePin.OK
     var coreReply: String? = "ok"
     var addResult = true
@@ -88,7 +89,7 @@ private class FakeHost : FactoryBaselineHost {
     var clearFailure: Throwable? = null
     var gcmOn = false
     var checkinOn = false
-    /** Runs once after the next identity or marker read has taken its value, like another thread between two reads. */
+    /** Runs once after the next identity, account or marker read has taken its value, like another thread between two reads. */
     var duringNextRead: (() -> Unit)? = null
 
     private fun <T> read(value: T): T {
@@ -99,7 +100,7 @@ private class FakeHost : FactoryBaselineHost {
     override fun now() = NOW
     override fun checkin() = read(info)
     override fun checkinEnabled() = true
-    override fun googleAccounts() = accounts.toList()
+    override fun googleAccounts() = read(accounts.toList())
     override fun isDevice(account: Account) = account.name in devices
     override fun password(account: Account): String? {
         readAccounts += account.name
@@ -111,7 +112,8 @@ private class FakeHost : FactoryBaselineHost {
     }
     override fun enrollmentAccepted(name: String, androidId: Long) = accepted
     override fun sealedDigest() = digest
-    override fun storeSealedDigest(digest: String) { this.digest = digest }
+    override fun sealedIdentity() = identity
+    override fun storeSealed(digest: String, identity: String) { this.digest = digest; this.identity = identity }
     override fun corePin() = pin
     override fun sealToCore(payload: ByteArray): String? {
         sealed += payload.copyOf()
@@ -123,6 +125,8 @@ private class FakeHost : FactoryBaselineHost {
         if (addResult) {
             accounts += account
             devices += account.name
+            passwords[account.name] = masterToken
+            data[account.name] = userData.toMutableMap()
             added = Triple(account, masterToken, userData)
         }
         return addResult
@@ -167,9 +171,60 @@ private fun wiped() = FakeHost().apply {
     data.clear()
 }
 
+/** A Core that keeps the payload of every seal and answers [reply]. */
+internal fun installSealingCore(context: Context, coreUid: Int, reply: () -> String = { "ok" }): List<ByteArray> {
+    val received = mutableListOf<ByteArray>()
+    val core = object : android.content.ContentProvider() {
+        override fun onCreate() = true
+        override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
+            assertEquals("seal_microg", method)
+            assertEquals(1, extras!!.getInt("schema"))
+            received += extras.getByteArray("microg")!!.copyOf()
+            return Bundle().apply { putString("result", reply()) }
+        }
+        override fun query(u: android.net.Uri, p: Array<out String>?, s: String?, a: Array<out String>?, o: String?) = null
+        override fun getType(u: android.net.Uri): String? = null
+        override fun insert(u: android.net.Uri, v: android.content.ContentValues?): android.net.Uri? = null
+        override fun delete(u: android.net.Uri, s: String?, a: Array<out String>?) = 0
+        override fun update(u: android.net.Uri, v: android.content.ContentValues?, s: String?, a: Array<out String>?) = 0
+    }
+    core.attachInfo(context, ProviderInfo().apply { authority = FactoryBaseline.CORE_AUTHORITY })
+    ShadowContentResolver.registerProviderInternal(FactoryBaseline.CORE_AUTHORITY, core)
+    val coreApp = ApplicationInfo().apply {
+        packageName = "ai.cyclon.core"
+        uid = coreUid
+        flags = ApplicationInfo.FLAG_SYSTEM
+    }
+    shadowOf(context.packageManager).installPackage(PackageInfo().apply {
+        packageName = "ai.cyclon.core"
+        applicationInfo = coreApp
+        providers = arrayOf(ProviderInfo().apply {
+            packageName = "ai.cyclon.core"
+            name = "ai.cyclon.core.setup.FactoryBaselineProvider"
+            authority = FactoryBaseline.CORE_AUTHORITY
+            applicationInfo = coreApp
+        })
+    })
+    return received
+}
+
+/** A phone set up by invite: checked in, with at most its owner's own Google account. */
+private fun withoutDeviceAccount() = FakeHost().apply {
+    accounts.remove(account(DEVICE))
+    devices.clear()
+}
+
+/** What such a phone seals, byte for byte. Core's FactoryBaselineSchemaTest accepts the same text. */
+private const val CHECKIN_ONLY = """{"schema":2,"checkin":{"androidId":"1234567890123456789",""" +
+    """"securityToken":"-987654321012345678","digest":"1-synthetic","lastCheckin":1799999999000,""" + // gitleaks:allow synthetic
+    """"versionInfo":"version","deviceDataVersionInfo":"device-version","enabled":true}}"""
+
+private fun checkinOnly(mutate: (JSONObject) -> Unit = {}): ByteArray =
+    JSONObject(CHECKIN_ONLY).also(mutate).toString().toByteArray()
+
 private fun payload(mutate: (JSONObject) -> Unit = {}): ByteArray {
     val host = FakeHost()
-    val json = JSONObject(String(FactoryBaseline.buildPayload(host)!!))
+    val json = JSONObject(String(FactoryBaseline.encode(FactoryBaseline.buildBaseline(host)!!)))
     mutate(json)
     return json.toString().toByteArray()
 }
@@ -204,14 +259,188 @@ class FactoryBaselineTest {
         assertNotNull(FactoryBaseline.parse(bytes))
     }
 
-    @Test fun sealSkipsAPhoneWithOnlyAnOwnerAccount() {
-        val host = FakeHost().apply {
-            accounts.remove(account(DEVICE))
-            devices.clear()
+    @Test fun aPhoneWithoutTheDeviceAccountSealsItsCheckinAloneAndNothingOfItsOwner() {
+        for (host in listOf(withoutDeviceAccount(), withoutDeviceAccount().apply { accounts.clear() })) {
+            FactoryBaseline.seal(host)
+            assertEquals(CHECKIN_ONLY, String(host.sealed.single()))
+            assertTrue(host.readAccounts.isEmpty())
+            assertNotNull(host.digest)
+            FactoryBaseline.seal(host)
+            assertEquals(1, host.sealed.size)
         }
+    }
+
+    @Test fun aCheckinOnlySealNeedsAnIdentityAndNoUnfinishedRestore() {
+        for (incomplete in listOf(
+            withoutDeviceAccount().apply { info = info.copy(androidId = 0) },
+            withoutDeviceAccount().apply { info = info.copy(securityToken = 0) },
+            withoutDeviceAccount().apply { marker = "unfinished" },
+        )) {
+            FactoryBaseline.seal(incomplete)
+            assertTrue(incomplete.sealed.isEmpty())
+        }
+    }
+
+    /** Both shapes from one phone: the account is added after its first check-in, registered, and later removed. */
+    @Test fun aPhoneThatGetsTheDeviceAccountSealsItOnlyOnceRegistered() {
+        val host = withoutDeviceAccount()
+        FactoryBaseline.seal(host)
+        host.accounts += account(DEVICE)
+        host.devices += DEVICE
+        host.accepted = false
+        FactoryBaseline.seal(host)
+        assertEquals("an unregistered device account is sealed as neither shape", 1, host.sealed.size)
+
+        host.accepted = true
+        FactoryBaseline.seal(host)
+        assertEquals(2, host.sealed.size)
+        assertEquals(DEVICE, FactoryBaseline.parse(host.sealed.last())!!.account!!.name)
+
+        // Core refuses to put a check-in alone over a sealed account, so it stays unrecorded and nothing is lost.
+        val accountDigest = host.digest
+        host.accounts.remove(account(DEVICE))
+        host.devices.clear()
+        host.coreReply = "error"
+        FactoryBaseline.seal(host)
+        assertNull(FactoryBaseline.parse(host.sealed.last())!!.account)
+        assertEquals(accountDigest, host.digest)
+    }
+
+    @Test fun aSealDuringAnAccountRestoreNeverSealsItsCheckinAlone() {
+        val host = wiped()
+        host.duringNextRead = { assertEquals(FactoryBaseline.APPLIED, FactoryBaseline.restore(host, payload())) }
         FactoryBaseline.seal(host)
         assertTrue(host.sealed.isEmpty())
-        assertTrue(host.readAccounts.isEmpty())
+        FactoryBaseline.seal(host)
+        assertEquals(DEVICE, FactoryBaseline.parse(host.sealed.single())!!.account!!.name)
+    }
+
+    @Test fun aCheckinSealsOnlyAPhoneWithoutTheDeviceAccount() {
+        assertTrue(FactoryBaseline.sealsAfterCheckin(withoutDeviceAccount()))
+        for (accepted in listOf(true, false)) {
+            assertFalse(FactoryBaseline.sealsAfterCheckin(FakeHost().apply { this.accepted = accepted }))
+        }
+    }
+
+    /** Each check-in changes the payload, so what counts is whether Core has this ID and token. */
+    @Test fun aCheckinOffersAChangedIdentityUntilCoreHasTakenIt() {
+        val host = withoutDeviceAccount()
+        fun checkin(change: LastCheckinInfo.() -> LastCheckinInfo): Boolean {
+            host.info = host.info.copy(lastCheckin = host.info.lastCheckin + 1).change()
+            return FactoryBaseline.sealsAfterCheckin(host).also { if (it) FactoryBaseline.seal(host) }
+        }
+        host.coreReply = "error"
+        assertTrue(checkin { this })
+        host.coreReply = "ok"
+        assertTrue("the first seal failed", checkin { this })
+        assertFalse(checkin { this })
+
+        for (changed in listOf<LastCheckinInfo.() -> LastCheckinInfo>(
+            { copy(androidId = androidId - 1) }, { copy(securityToken = securityToken + 1) },
+        )) {
+            host.coreReply = "error"
+            assertTrue(checkin(changed))
+            assertTrue("Core still has the one before", checkin { this })
+            host.coreReply = "ok"
+            assertTrue(checkin { this })
+            assertFalse(checkin { this })
+        }
+        assertFalse(host.identity!!.contains(host.info.androidId.toString()))
+    }
+
+    @Test fun aCheckinOnlyRestoreWritesTheIdentityAndTouchesNoAccount() {
+        val unregistered = wiped().apply {
+            accounts += account(DEVICE)
+            devices += DEVICE
+        }
+        for (host in listOf(wiped(), wiped().apply { accounts += account(OWNER) }, unregistered)) {
+            val before = host.accounts.toList()
+            assertEquals(FactoryBaseline.APPLIED, FactoryBaseline.restore(host, checkinOnly()))
+            assertEquals(listOf("checkin", "gcm", "enableCheckin", "clearMarker"), host.calls)
+            assertEquals(before, host.accounts)
+            assertNull(host.restoredKey)
+            val written = host.written!!
+            assertEquals(ANDROID_ID, written.androidId)
+            assertEquals(SECURITY_TOKEN, written.securityToken)
+            // CYC-3890: the initial digest and an aged time make the next check-in run now and refill GServices.
+            assertEquals(SettingsContract.CheckIn.INITIAL_DIGEST, written.digest)
+            assertEquals(NOW - CheckinService.REGULAR_CHECKIN_INTERVAL - 60_000, written.lastCheckin)
+            assertEquals("provisioned", FactoryBaseline.state(host))
+        }
+    }
+
+    @Test fun aCheckinOnlyRestoreRefusesAPhoneThatAlreadyCheckedIn() {
+        val host = wiped().apply { info = info.copy(androidId = 42) }
+        assertEquals(FactoryBaseline.TARGET_PROVISIONED, FactoryBaseline.restore(host, checkinOnly()))
+        assertTrue(host.calls.isEmpty())
+    }
+
+    @Test fun anInterruptedCheckinOnlyRestoreIsFinishedByTheNextAttempt() {
+        val beforeCommit = wiped().apply { writeFailure = ProcessDeath() }
+        assertThrows(ProcessDeath::class.java) { FactoryBaseline.restore(beforeCommit, checkinOnly()) }
+        assertEquals("empty", FactoryBaseline.state(beforeCommit))
+        beforeCommit.writeFailure = null
+        assertEquals(FactoryBaseline.APPLIED, FactoryBaseline.restore(beforeCommit, checkinOnly()))
+
+        val steps = listOf<(FakeHost, Throwable?) -> Unit>(
+            { host, failure -> host.gcmFailure = failure },
+            { host, failure -> host.enableFailure = failure },
+            { host, failure -> host.clearFailure = failure },
+        )
+        for (arm in steps) for (failure in listOf(IllegalArgumentException("not saved"), ProcessDeath())) {
+            val host = wiped()
+            arm(host, failure)
+            if (failure is ProcessDeath) assertThrows(ProcessDeath::class.java) { FactoryBaseline.restore(host, checkinOnly()) }
+            else assertEquals(FactoryBaseline.BUSY, FactoryBaseline.restore(host, checkinOnly()))
+            assertEquals(ANDROID_ID, host.info.androidId)
+            assertEquals("partial", FactoryBaseline.state(host))
+
+            arm(host, null)
+            host.calls.clear()
+            assertEquals(FactoryBaseline.APPLIED, FactoryBaseline.restore(host, checkinOnly()))
+            assertEquals(listOf("gcm", "enableCheckin", "clearMarker"), host.calls)
+            assertEquals("provisioned", FactoryBaseline.state(host))
+        }
+    }
+
+    /** The marker names its shape: the same Android ID in the other shape finishes the restore but is not that baseline. */
+    @Test fun theOtherShapeFinishesAnInterruptedRestoreWithoutCountingAsIt() {
+        for ((first, second) in listOf(checkinOnly() to payload(), payload() to checkinOnly())) {
+            val host = wiped().apply { gcmFailure = ProcessDeath() }
+            assertThrows(ProcessDeath::class.java) { FactoryBaseline.restore(host, first) }
+            val accounts = host.accounts.toList()
+            host.gcmFailure = null
+            assertEquals(FactoryBaseline.TARGET_PROVISIONED, FactoryBaseline.restore(host, second))
+            assertEquals(accounts, host.accounts)
+            assertEquals(ANDROID_ID, host.info.androidId)
+            assertEquals("provisioned", FactoryBaseline.state(host))
+        }
+    }
+
+    @Test fun parseNeverTakesOneShapeForTheOther() {
+        assertNull(FactoryBaseline.parse(checkinOnly())!!.account)
+        assertNotNull(FactoryBaseline.parse(payload())!!.account)
+        val invalid = listOf(
+            payload { it.remove("enrollment"); it.remove("deviceAccount") },
+            payload { it.put("schema", 2) },
+            checkinOnly { it.put("schema", 1) },
+            checkinOnly { it.put("schema", 3) },
+            checkinOnly { it.put("schema", "2") },
+            checkinOnly { it.put("deviceAccount", JSONObject()) },
+            checkinOnly { it.put("extra", 1) },
+            checkinOnly { it.remove("checkin") },
+            checkinOnly { it.getJSONObject("checkin").put("androidId", "0") },
+            checkinOnly { it.getJSONObject("checkin").put("securityToken", "0") },
+            checkinOnly { it.getJSONObject("checkin").put("extra", "x") },
+            checkinOnly { it.getJSONObject("checkin").remove("digest") },
+            // Core's FactoryBaselineSchema refuses these too.
+            checkinOnly { it.getJSONObject("checkin").put("lastCheckin", -1L) },
+            checkinOnly { it.getJSONObject("checkin").put("digest", "x".repeat(1_025)) },
+            checkinOnly { it.getJSONObject("checkin").put("versionInfo", "a\u0000b") },
+            checkinOnly { it.getJSONObject("checkin").put("deviceDataVersionInfo", "x".repeat(1_025)) },
+            payload { it.getJSONObject("deviceAccount").getJSONObject("userData").put("services", "x".repeat(8_193)) },
+        )
+        for ((index, bytes) in invalid.withIndex()) assertNull("case $index", FactoryBaseline.parse(bytes))
     }
 
     @Test fun sealSkipsWhenTwoAccountsClaimToBeTheDevice() {
@@ -298,7 +527,7 @@ class FactoryBaselineTest {
         assertEquals(limit, restoredTime(NOW - 1000))
         assertEquals(limit, restoredTime(NOW + 1000))
         assertEquals(limit - 5, restoredTime(limit - 5))
-        assertEquals(0, restoredTime(-5))
+        assertEquals(0, restoredTime(0))
     }
 
     @Test fun restoreResumesFromPartialWithoutAddingTheAccountAgain() {
@@ -500,6 +729,7 @@ class FactoryBaselineTest {
             { it.getJSONObject("checkin").put("androidId", ANDROID_ID) },
             { it.getJSONObject("checkin").put("securityToken", "0") },
             { it.getJSONObject("checkin").put("lastCheckin", "soon") },
+            { it.getJSONObject("checkin").put("lastCheckin", -5) },
             { it.getJSONObject("checkin").put("enabled", "yes") },
             { it.getJSONObject("checkin").put("extra", "x") },
             { it.getJSONObject("enrollment").put("status", "attempted") },
@@ -948,38 +1178,7 @@ class FactoryBaselineProviderTest {
     }
 
     @Test fun acceptSealsToThePinnedCoreAndRestoredReceiptDoesNot() {
-        val received = mutableListOf<ByteArray>()
-        val core = object : android.content.ContentProvider() {
-            override fun onCreate() = true
-            override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
-                assertEquals("seal_microg", method)
-                assertEquals(1, extras!!.getInt("schema"))
-                received += extras.getByteArray("microg")!!.copyOf()
-                return Bundle().apply { putString("result", "ok") }
-            }
-            override fun query(u: android.net.Uri, p: Array<out String>?, s: String?, a: Array<out String>?, o: String?) = null
-            override fun getType(u: android.net.Uri): String? = null
-            override fun insert(u: android.net.Uri, v: android.content.ContentValues?): android.net.Uri? = null
-            override fun delete(u: android.net.Uri, s: String?, a: Array<out String>?) = 0
-            override fun update(u: android.net.Uri, v: android.content.ContentValues?, s: String?, a: Array<out String>?) = 0
-        }
-        core.attachInfo(context, ProviderInfo().apply { authority = FactoryBaseline.CORE_AUTHORITY })
-        ShadowContentResolver.registerProviderInternal(FactoryBaseline.CORE_AUTHORITY, core)
-        val coreApp = ApplicationInfo().apply {
-            packageName = "ai.cyclon.core"
-            uid = coreUid
-            flags = ApplicationInfo.FLAG_SYSTEM
-        }
-        shadowOf(context.packageManager).installPackage(PackageInfo().apply {
-            packageName = "ai.cyclon.core"
-            applicationInfo = coreApp
-            providers = arrayOf(ProviderInfo().apply {
-                packageName = "ai.cyclon.core"
-                name = "ai.cyclon.core.setup.FactoryBaselineProvider"
-                authority = FactoryBaseline.CORE_AUTHORITY
-                applicationInfo = coreApp
-            })
-        })
+        val received = installSealingCore(context, coreUid)
         assertEquals(CorePin.OK, AndroidFactoryBaselineHost(context).corePin())
 
         AccountManager.get(context).addAccountExplicitly(
@@ -992,6 +1191,41 @@ class FactoryBaselineProviderTest {
         assertTrue(EnrollmentSession(context, DEVICE, ANDROID_ID).accept())
         assertEquals(1, received.size)
         assertEquals(DEVICE, JSONObject(String(received.single())).getJSONObject("deviceAccount").getString("name"))
+    }
+
+    @Test fun aCheckinOnlyRestoreEndsTheHoldAndAnswersTheIdBeforeItsFirstCheckin() {
+        val gservices = GServicesProvider().also {
+            it.attachInfo(context, ProviderInfo().apply { authority = "com.google.android.gsf.gservices" })
+        }
+        ShadowContentResolver.registerProviderInternal("com.google.android.gsf.gservices", gservices)
+        val manager = AccountManager.get(context)
+        manager.addAccountExplicitly(account(OWNER), OWNER_TOKEN, null)
+        ShadowSystemProperties.override("cyclon.factory_baseline.microg_pending", "1")
+        assertTrue(FactoryBaseline.holdsCheckin(context))
+
+        val held = LockChild.hold(FactoryBaseline.lockFile(context))
+        try {
+            assertEquals("busy", provider.call("restore", null, restoreExtras(checkinOnly())).getString("outcome"))
+        } finally {
+            held.finish()
+        }
+        assertTrue(FactoryBaseline.holdsCheckin(context))
+        assertEquals("applied", provider.call("restore", null, restoreExtras(checkinOnly())).getString("outcome"))
+
+        assertFalse(FactoryBaseline.holdsCheckin(context))
+        assertEquals("provisioned", provider.call("status", null, null).getString("state"))
+        assertNull(LastCheckinInfo.restoreMarker(context))
+        assertEquals(listOf(account(OWNER)), manager.getAccountsByType("com.google").toList())
+        assertTrue(org.microg.gms.checkin.CheckinPreferences.isEnabled(context))
+        assertTrue(org.microg.gms.gcm.GcmPrefs.get(context).isEnabled)
+        // CYC-3890: a full GServices sync is asked for, and Play reads the restored ID until it is there.
+        assertEquals(SettingsContract.CheckIn.INITIAL_DIGEST, LastCheckinInfo.read(context).digest)
+        ShadowBinder.setCallingUid(Process.myUid())
+        assertEquals(ANDROID_ID.toString(), GServices.getString(context.contentResolver, "android_id", "1"))
+
+        val stale = LastCheckinInfo(NOW, 555L, 666L, "1-stale", "v", "d")
+        assertFalse(FactoryBaseline.storeCheckinResponse(context, 0L, stale))
+        assertEquals(ANDROID_ID, LastCheckinInfo.read(context).androidId)
     }
 
     @Test fun holdReadsThePropertyAndTheStoredIdentity() {

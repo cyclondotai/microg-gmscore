@@ -21,6 +21,7 @@ import org.microg.gms.gcm.GcmPrefs
 import org.microg.gms.settings.SettingsContract
 import java.io.File
 import java.io.IOException
+import java.io.RandomAccessFile
 import java.io.StringWriter
 import java.nio.ByteBuffer
 import java.security.MessageDigest
@@ -32,6 +33,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * What survives a factory reset for microG (CYC-2935): the phone's check-in identity, its accepted registration receipt
  * and Cyclon's own device account. Core stores it in `/metadata/cyclon/microg.json` and pushes it back once after a reset.
  *
+ * A phone without the device account, such as one set up by invite, seals its check-in identity alone (CYC-6132), so it
+ * keeps the Google ID that was registered for it. That is schema 2, `{schema, checkin}`; schema 1 always has the account.
+ * A schema of its own means a schema 1 file that lost its account is refused and never read as a check-in-only one.
+ *
  * Only an account [DeviceAccount.isDevice] accepts is ever read here. An owner's Google account, its token and its data
  * are never exported. Nothing in this file logs a token, an ID or the payload.
  */
@@ -40,11 +45,15 @@ object FactoryBaseline {
     private const val GOOGLE = "com.google"
     private const val PREFERENCES = "cyclon_factory_baseline"
     private const val SEALED_DIGEST = "sealedDigest"
+    private const val SEALED_IDENTITY = "sealedIdentity"
     private const val MICROG_PENDING = "cyclon.factory_baseline.microg_pending"
     private const val HOLD_WINDOW_MS = 600_000L
     private const val MAX_BYTES = 32_768
     private const val MAX_NAME = 200
     private const val MAX_TOKEN = 4_096
+    // Core's limits (FactoryBaselineSchema), so nothing is offered that it would refuse.
+    private const val MAX_CHECKIN_TEXT = 1_024
+    private const val MAX_USER_DATA = 8_192
     private const val GOOGLE_USER_ID = "GoogleUserId"
     private const val SERVICES = "services"
 
@@ -57,7 +66,10 @@ object FactoryBaseline {
     internal const val INVALID_BASELINE = "invalid_baseline"
     internal const val BUSY = "busy"
 
-    private val TOP_KEYS = setOf("schema", "checkin", "enrollment", "deviceAccount")
+    private const val ACCOUNT_SCHEMA = 1
+    private const val CHECKIN_ONLY_SCHEMA = 2
+    private val ACCOUNT_KEYS = setOf("schema", "checkin", "enrollment", "deviceAccount")
+    private val CHECKIN_ONLY_KEYS = setOf("schema", "checkin")
     private val CHECKIN_KEYS =
         setOf("androidId", "securityToken", "digest", "lastCheckin", "versionInfo", "deviceDataVersionInfo", "enabled")
     private val ENROLLMENT_KEYS = setOf("key", "status")
@@ -78,12 +90,52 @@ object FactoryBaseline {
         executor.execute {
             queued.set(false)
             try {
-                seal(AndroidFactoryBaselineHost(app))
+                oneProcess(app) { seal(AndroidFactoryBaselineHost(app)) }
             } catch (e: Exception) {
                 Log.w(TAG, "Seal skipped: ${e.javaClass.simpleName}")
             }
         }
     }
+
+    /**
+     * After a check-in: seals a phone without the device account as soon as it has a Google ID, since nothing else would
+     * before its next boot, and again at each check-in until Core has taken this very ID and token. A phone with the account
+     * is sealed by its accepted registration, as always.
+     */
+    @JvmStatic
+    fun sealAfterCheckin(context: Context) {
+        val app = context.applicationContext ?: context
+        // Not through [queued]: a full seal must never be folded into this conditional one.
+        executor.execute {
+            try {
+                oneProcess(app) {
+                    val host = AndroidFactoryBaselineHost(app)
+                    if (sealsAfterCheckin(host)) seal(host)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Seal skipped: ${e.javaClass.simpleName}")
+            }
+        }
+    }
+
+    /**
+     * One microG process seals at a time, from reading the identity to Core's answer: `:ui` checks in too, and a seal it
+     * read before a newer token was sealed must not follow that one. [executor] keeps this process to one. Not the
+     * check-in lock, which nothing may hold while it waits for another app.
+     */
+    private fun oneProcess(context: Context, action: () -> Unit) {
+        RandomAccessFile(sealLockFile(context), "rw").use { file -> file.channel.lock().use { action() } }
+    }
+
+    internal fun sealLockFile(context: Context) = File(context.noBackupFilesDir, "cyclon_seal.lock")
+
+    internal fun sealsAfterCheckin(host: FactoryBaselineHost): Boolean =
+        host.sealedIdentity() != identityOf(host.checkin()) && host.googleAccounts().none(host::isDevice)
+
+    /** Names an ID and its token without holding them. The rest of a check-in changes every time. */
+    private fun identityOf(info: LastCheckinInfo): String = identityOf(info.androidId, info.securityToken)
+    private fun identityOf(androidId: Long, securityToken: Long): String =
+        sha256("$androidId\n$securityToken".toByteArray(Charsets.UTF_8))
 
     /**
      * Whether a first check-in must wait for the restore: without this, a check-in on cellular would create a new
@@ -173,8 +225,11 @@ object FactoryBaseline {
     }
 
     internal fun seal(host: FactoryBaselineHost) {
-        val payload = buildPayload(host) ?: return
+        val baseline = buildBaseline(host) ?: return
+        val payload = encode(baseline)
         try {
+            // Never seal what a restore would refuse.
+            if (parse(payload) == null) return
             // Core is still restoring from the baseline it holds; a half-finished restore does not replace it.
             if (host.restoreMarker() != null) return
             val digest = sha256(payload)
@@ -193,24 +248,24 @@ object FactoryBaseline {
                 Log.w(TAG, "Core did not take the seal: ${e.javaClass.simpleName}")
                 return
             }
-            if (result == "ok") host.storeSealedDigest(digest)
+            if (result == "ok") host.storeSealed(digest, identityOf(baseline.androidId, baseline.securityToken))
         } finally {
             payload.fill(0)
         }
     }
 
-    /** The payload for the single device account, or null when this phone has nothing complete to seal. */
-    internal fun buildPayload(host: FactoryBaselineHost): ByteArray? {
-        val account = host.googleAccounts().filter(host::isDevice).singleOrNull() ?: return null
+    /**
+     * What to seal: the single device account, or the check-in alone on a phone without one. Null when this phone has
+     * nothing complete to seal: a device account that is not registered yet is not a phone without one.
+     */
+    internal fun buildBaseline(host: FactoryBaselineHost): Baseline? {
+        // The identity first: a restore adds the account before it, so an identity read here never misses its account.
         val info = host.checkin()
         if (info.androidId <= 0 || info.securityToken == 0L) return null
-        if (!host.enrollmentAccepted(account.name, info.androidId)) return null
-        val masterToken = host.password(account)?.takeIf { it.isNotEmpty() } ?: return null
-        val userData = linkedMapOf(DeviceAccount.MARKER to "1")
-        for (key in listOf(GOOGLE_USER_ID, SERVICES)) {
-            host.userData(account, key)?.takeIf { it.isNotEmpty() }?.let { userData[key] = it }
-        }
-        val baseline = Baseline(
+        val devices = host.googleAccounts().filter(host::isDevice)
+        val account = if (devices.isEmpty()) null
+            else devices.singleOrNull()?.let { sealedAccount(host, it, info.androidId) } ?: return null
+        return Baseline(
             androidId = info.androidId,
             securityToken = info.securityToken,
             digest = info.digest,
@@ -218,18 +273,23 @@ object FactoryBaseline {
             versionInfo = info.versionInfo,
             deviceDataVersionInfo = info.deviceDataVersionInfo,
             enabled = host.checkinEnabled(),
-            enrollmentKey = EnrollmentSession.keyFor(account.name, info.androidId),
-            name = account.name,
-            masterToken = masterToken,
-            userData = userData,
+            account = account,
         )
-        // Never seal what a restore would refuse.
-        return encode(baseline).takeIf { parse(it) != null }
+    }
+
+    private fun sealedAccount(host: FactoryBaselineHost, account: Account, androidId: Long): BaselineAccount? {
+        if (!host.enrollmentAccepted(account.name, androidId)) return null
+        val masterToken = host.password(account)?.takeIf { it.isNotEmpty() } ?: return null
+        val userData = linkedMapOf(DeviceAccount.MARKER to "1")
+        for (key in listOf(GOOGLE_USER_ID, SERVICES)) {
+            host.userData(account, key)?.takeIf { it.isNotEmpty() }?.let { userData[key] = it }
+        }
+        return BaselineAccount(EnrollmentSession.keyFor(account.name, androidId), account.name, masterToken, userData)
     }
 
     /**
-     * Applies a sealed baseline to a wiped microG: the account and receipt, then the identity with a marker in one commit,
-     * then push and check-in. The marker stays until both are durably on, so a restore that stops early reads as `partial`
+     * Applies a sealed baseline to a wiped microG: the account and receipt if it has them, then the identity with a marker
+     * in one commit, then push and check-in. The marker stays until both are durably on, so a restore that stops early reads as `partial`
      * and the next attempt finishes it. Never waits for the lock: Core bounds this call and retries `busy`.
      */
     internal fun restore(host: FactoryBaselineHost, payload: ByteArray): String {
@@ -251,7 +311,7 @@ object FactoryBaseline {
             // An earlier restore stopped after saving its identity. Finish it whatever this payload holds: the identity
             // on disk is never replaced, and only the same baseline counts as applied.
             finishRestore(host)
-            return if (marker == baseline.enrollmentKey && stored == baseline.androidId) APPLIED else TARGET_PROVISIONED
+            return if (marker == baseline.restoreMarker && stored == baseline.androidId) APPLIED else TARGET_PROVISIONED
         }
         if (marker != null) host.clearRestoreMarker()
         val outcome = applyIdentity(host, baseline)
@@ -266,21 +326,9 @@ object FactoryBaseline {
     }
 
     private fun applyIdentity(host: FactoryBaselineHost, baseline: Baseline): String {
-        val accounts = host.googleAccounts()
-        val devices = accounts.filter(host::isDevice)
-        if (devices.any { it.name != baseline.name }) return TARGET_PROVISIONED
-        if (devices.isEmpty()) {
-            // An unmarked account of this name belongs to the owner and is never adopted.
-            if (accounts.any { it.name == baseline.name }) return TARGET_PROVISIONED
-            val added = try {
-                host.addAccount(Account(baseline.name, GOOGLE), baseline.masterToken, baseline.userData)
-            } catch (_: SecurityException) {
-                false
-            }
-            if (!added) return BUSY
-        }
-        host.hideFromApps()
-        if (!host.restoreEnrollment(baseline.enrollmentKey)) return BUSY
+        // A check-in-only baseline neither reads nor changes accounts: whoever's they are, the ID is the phone's own.
+        val refused = baseline.account?.let { applyAccount(host, it) }
+        if (refused != null) return refused
         // An aged time makes TriggerReceiver check in now; the initial digest makes that check-in refill GServices.
         val aged = maxOf(0L, minOf(baseline.lastCheckin, host.now() - CheckinService.REGULAR_CHECKIN_INTERVAL - 60_000L))
         host.writeCheckin(
@@ -292,9 +340,28 @@ object FactoryBaseline {
                 baseline.versionInfo,
                 baseline.deviceDataVersionInfo,
             ),
-            baseline.enrollmentKey,
+            baseline.restoreMarker,
         )
         return APPLIED
+    }
+
+    /** Null when the account and its receipt are in place, else the outcome that ends this attempt. */
+    private fun applyAccount(host: FactoryBaselineHost, account: BaselineAccount): String? {
+        val accounts = host.googleAccounts()
+        val devices = accounts.filter(host::isDevice)
+        if (devices.any { it.name != account.name }) return TARGET_PROVISIONED
+        if (devices.isEmpty()) {
+            // An unmarked account of this name belongs to the owner and is never adopted.
+            if (accounts.any { it.name == account.name }) return TARGET_PROVISIONED
+            val added = try {
+                host.addAccount(Account(account.name, GOOGLE), account.masterToken, account.userData)
+            } catch (_: SecurityException) {
+                false
+            }
+            if (!added) return BUSY
+        }
+        host.hideFromApps()
+        return if (host.restoreEnrollment(account.enrollmentKey)) null else BUSY
     }
 
     internal fun pinCore(provider: ProviderInfo?): CorePin = when {
@@ -308,7 +375,7 @@ object FactoryBaseline {
         val out = StringWriter()
         JsonWriter(out).use { json ->
             json.beginObject()
-            json.name("schema").value(1)
+            json.name("schema").value(if (baseline.account == null) CHECKIN_ONLY_SCHEMA else ACCOUNT_SCHEMA)
             json.name("checkin").beginObject()
             json.name("androidId").value(baseline.androidId.toString())
             json.name("securityToken").value(baseline.securityToken.toString())
@@ -318,20 +385,24 @@ object FactoryBaseline {
             json.name("deviceDataVersionInfo").value(baseline.deviceDataVersionInfo)
             json.name("enabled").value(baseline.enabled)
             json.endObject()
-            json.name("enrollment").beginObject()
-            json.name("key").value(baseline.enrollmentKey)
-            json.name("status").value("accepted")
-            json.endObject()
-            json.name("deviceAccount").beginObject()
-            json.name("name").value(baseline.name)
-            json.name("masterToken").value(baseline.masterToken)
-            json.name("userData").beginObject()
-            for (key in USER_DATA_KEYS) baseline.userData[key]?.let { json.name(key).value(it) }
-            json.endObject()
-            json.endObject()
+            baseline.account?.let { encodeAccount(json, it) }
             json.endObject()
         }
         return out.toString().toByteArray(Charsets.UTF_8)
+    }
+
+    private fun encodeAccount(json: JsonWriter, account: BaselineAccount) {
+        json.name("enrollment").beginObject()
+        json.name("key").value(account.enrollmentKey)
+        json.name("status").value("accepted")
+        json.endObject()
+        json.name("deviceAccount").beginObject()
+        json.name("name").value(account.name)
+        json.name("masterToken").value(account.masterToken)
+        json.name("userData").beginObject()
+        for (key in USER_DATA_KEYS) account.userData[key]?.let { json.name(key).value(it) }
+        json.endObject()
+        json.endObject()
     }
 
     /** The validated baseline, or null for anything outside the sealed schema. */
@@ -346,22 +417,33 @@ object FactoryBaseline {
 
     private fun decode(bytes: ByteArray): Baseline? {
         val root = JSONObject(Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString())
-        if (root.fieldNames() != TOP_KEYS || root.opt("schema") != 1) return null
+        val withAccount = when (root.opt("schema")) {
+            ACCOUNT_SCHEMA -> true
+            CHECKIN_ONLY_SCHEMA -> false
+            else -> return null
+        }
+        if (root.fieldNames() != if (withAccount) ACCOUNT_KEYS else CHECKIN_ONLY_KEYS) return null
         val checkin = root.opt("checkin") as? JSONObject ?: return null
-        val enrollment = root.opt("enrollment") as? JSONObject ?: return null
-        val device = root.opt("deviceAccount") as? JSONObject ?: return null
-        if (checkin.fieldNames() != CHECKIN_KEYS || enrollment.fieldNames() != ENROLLMENT_KEYS ||
-            device.fieldNames() != DEVICE_KEYS) return null
+        if (checkin.fieldNames() != CHECKIN_KEYS) return null
 
         val androidId = decimal(checkin.opt("androidId"))?.takeIf { it > 0 } ?: return null
         val securityToken = decimal(checkin.opt("securityToken"))?.takeIf { it != 0L } ?: return null
-        val digest = checkin.opt("digest") as? String ?: return null
+        val digest = checkinText(checkin.opt("digest")) ?: return null
         val lastCheckin = (checkin.opt("lastCheckin") as? Number)?.takeIf { it is Int || it is Long }?.toLong()
-            ?: return null
-        val versionInfo = checkin.opt("versionInfo") as? String ?: return null
-        val deviceDataVersionInfo = checkin.opt("deviceDataVersionInfo") as? String ?: return null
+            ?.takeIf { it >= 0 } ?: return null
+        val versionInfo = checkinText(checkin.opt("versionInfo")) ?: return null
+        val deviceDataVersionInfo = checkinText(checkin.opt("deviceDataVersionInfo")) ?: return null
         val enabled = checkin.opt("enabled") as? Boolean ?: return null
+        val account = if (withAccount) decodeAccount(root, androidId) ?: return null else null
+        return Baseline(
+            androidId, securityToken, digest, lastCheckin, versionInfo, deviceDataVersionInfo, enabled, account,
+        )
+    }
 
+    private fun decodeAccount(root: JSONObject, androidId: Long): BaselineAccount? {
+        val enrollment = root.opt("enrollment") as? JSONObject ?: return null
+        val device = root.opt("deviceAccount") as? JSONObject ?: return null
+        if (enrollment.fieldNames() != ENROLLMENT_KEYS || device.fieldNames() != DEVICE_KEYS) return null
         val name = (device.opt("name") as? String)
             ?.takeIf { it.length in 1..MAX_NAME && it.all { c -> c in '!'..'~' } } ?: return null
         val masterToken = (device.opt("masterToken") as? String)
@@ -370,17 +452,18 @@ object FactoryBaseline {
         if (!USER_DATA_KEYS.containsAll(sealedUserData.fieldNames())) return null
         val userData = LinkedHashMap<String, String>()
         for (key in USER_DATA_KEYS) {
-            if (sealedUserData.has(key)) userData[key] = sealedUserData.opt(key) as? String ?: return null
+            if (sealedUserData.has(key)) userData[key] = text(sealedUserData.opt(key), MAX_USER_DATA) ?: return null
         }
         if (userData[DeviceAccount.MARKER] != "1") return null
 
         val key = (enrollment.opt("key") as? String)?.takeIf(ENROLLMENT_KEY::matches) ?: return null
         if (enrollment.opt("status") != "accepted" || key != EnrollmentSession.keyFor(name, androidId)) return null
-        return Baseline(
-            androidId, securityToken, digest, lastCheckin, versionInfo, deviceDataVersionInfo, enabled, key, name,
-            masterToken, userData,
-        )
+        return BaselineAccount(key, name, masterToken, userData)
     }
+
+    private fun checkinText(value: Any?): String? = text(value, MAX_CHECKIN_TEXT)
+    private fun text(value: Any?, max: Int): String? =
+        (value as? String)?.takeIf { it.length <= max && it.indexOf('\u0000') < 0 }
 
     private fun decimal(value: Any?): Long? = (value as? String)?.takeIf(DECIMAL::matches)?.toLongOrNull()
 
@@ -389,14 +472,16 @@ object FactoryBaseline {
     private fun sha256(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
-    /** Private preferences that hold only the digest of the last payload Core accepted. */
+    /** Private preferences that hold only digests: of the last payload Core accepted, and of the ID and token in it. */
     internal fun preferences(context: Context) =
         @Suppress("DEPRECATION") context.getSharedPreferences(PREFERENCES, Context.MODE_MULTI_PROCESS)
 
     internal fun sealedDigestOf(context: Context): String? = preferences(context).getString(SEALED_DIGEST, null)
 
-    internal fun storeSealedDigest(context: Context, digest: String) {
-        preferences(context).edit().putString(SEALED_DIGEST, digest).commit()
+    internal fun sealedIdentityOf(context: Context): String? = preferences(context).getString(SEALED_IDENTITY, null)
+
+    internal fun storeSealed(context: Context, digest: String, identity: String) {
+        preferences(context).edit().putString(SEALED_DIGEST, digest).putString(SEALED_IDENTITY, identity).commit()
     }
 }
 
@@ -411,6 +496,15 @@ internal class Baseline(
     val versionInfo: String,
     val deviceDataVersionInfo: String,
     val enabled: Boolean,
+    /** Null on a phone without the device account. */
+    val account: BaselineAccount?,
+) {
+    /** Names this baseline in an unfinished restore. No account has an empty name, so the two kinds never share one. */
+    val restoreMarker: String get() = account?.enrollmentKey ?: EnrollmentSession.keyFor("", androidId)
+}
+
+/** The device account and its accepted receipt. Also without a generated toString. */
+internal class BaselineAccount(
     val enrollmentKey: String,
     val name: String,
     val masterToken: String,
@@ -428,7 +522,9 @@ internal interface FactoryBaselineHost {
     fun userData(account: Account, key: String): String?
     fun enrollmentAccepted(name: String, androidId: Long): Boolean
     fun sealedDigest(): String?
-    fun storeSealedDigest(digest: String)
+    /** The ID and token Core last accepted, as a digest. */
+    fun sealedIdentity(): String?
+    fun storeSealed(digest: String, identity: String)
     fun corePin(): CorePin
     fun sealToCore(payload: ByteArray): String?
     fun addAccount(account: Account, masterToken: String, userData: Map<String, String>): Boolean
@@ -457,7 +553,8 @@ internal class AndroidFactoryBaselineHost(private val context: Context) : Factor
     override fun userData(account: Account, key: String): String? = accounts.getUserData(account, key)
     override fun enrollmentAccepted(name: String, androidId: Long) = EnrollmentSession(context, name, androidId).accepted
     override fun sealedDigest() = FactoryBaseline.sealedDigestOf(context)
-    override fun storeSealedDigest(digest: String) = FactoryBaseline.storeSealedDigest(context, digest)
+    override fun sealedIdentity() = FactoryBaseline.sealedIdentityOf(context)
+    override fun storeSealed(digest: String, identity: String) = FactoryBaseline.storeSealed(context, digest, identity)
     override fun corePin() =
         FactoryBaseline.pinCore(context.packageManager.resolveContentProvider(FactoryBaseline.CORE_AUTHORITY, 0))
 

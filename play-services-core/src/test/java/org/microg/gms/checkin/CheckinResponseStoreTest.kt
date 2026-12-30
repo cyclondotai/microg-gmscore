@@ -2,6 +2,8 @@
  * SPDX-License-Identifier: Apache-2.0 */
 package org.microg.gms.checkin
 
+import android.accounts.Account
+import android.accounts.AccountManager
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
@@ -10,7 +12,9 @@ import android.content.SharedPreferences
 import android.content.pm.ProviderInfo
 import android.database.Cursor
 import android.net.Uri
+import android.os.Bundle
 import okio.ByteString.Companion.encodeUtf8
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -20,6 +24,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.microg.gms.cyclon.DeviceAccount
+import org.microg.gms.cyclon.FactoryBaseline
+import org.microg.gms.cyclon.installSealingCore
 import org.microg.gms.settings.SettingsProvider
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
@@ -27,6 +34,8 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowContentResolver
 import java.io.IOException
+import java.io.RandomAccessFile
+import java.util.concurrent.Executor
 
 private const val SETTINGS = "com.google.android.gms.microg.settings"
 private const val STORED_ID = 1234567890123456789L
@@ -40,8 +49,10 @@ private const val NEW_TOKEN = 666777888L // gitleaks:allow synthetic test value
 class CheckinResponseStoreTest {
     private class GServicesProvider : ContentProvider() {
         val updates = mutableListOf<String>()
+        var fails = false
         override fun onCreate() = true
         override fun update(uri: Uri, values: ContentValues?, selection: String?, args: Array<out String>?): Int {
+            if (fails) throw IllegalStateException("disk full")
             updates += values!!.getAsString("name")
             return 1
         }
@@ -53,6 +64,7 @@ class CheckinResponseStoreTest {
 
     private lateinit var context: Context
     private val gservices = GServicesProvider()
+    private val previousExecutor = FactoryBaseline.executor
 
     @Before fun setup() {
         val app: Context = RuntimeEnvironment.getApplication()
@@ -65,6 +77,10 @@ class CheckinResponseStoreTest {
         ShadowContentResolver.registerProviderInternal(SETTINGS, settings)
         gservices.attachInfo(context, ProviderInfo().apply { authority = "com.google.android.gsf.gservices" })
         ShadowContentResolver.registerProviderInternal("com.google.android.gsf.gservices", gservices)
+    }
+
+    @After fun cleanup() {
+        FactoryBaseline.executor = previousExecutor
     }
 
     private fun response() = CheckinResponse.Builder()
@@ -84,6 +100,66 @@ class CheckinResponseStoreTest {
         assertEquals(NEW_ID, LastCheckinInfo.read(context).androidId)
         // android_id comes last and marks this identity's settings as saved (CYC-3890).
         assertEquals(listOf("key", "android_id"), gservices.updates)
+    }
+
+    /** CYC-6132: without this a phone set up by invite has nothing sealed until its next boot. */
+    @Test fun theFirstCheckinSealsAPhoneWithoutTheDeviceAccount() {
+        FactoryBaseline.executor = Executor { it.run() }
+        val sealed = installSealingCore(context, 12345)
+        fun checkin() = CheckinManager.handleResponse(context, response(), LastCheckinInfo.read(context), "")
+
+        assertNotNull(checkin())
+        assertTrue(String(sealed.single()).startsWith("""{"schema":2,"checkin":{"androidId":"$NEW_ID""""))
+        assertNotNull(checkin())
+        assertEquals("the same ID is not sealed at every check-in", 1, sealed.size)
+    }
+
+    /** The ID is saved before the settings that came with it: a full disk there must not leave it out of the baseline. */
+    @Test fun anIdWhoseSettingsCouldNotBeSavedIsSealedAllTheSame() {
+        FactoryBaseline.executor = Executor { it.run() }
+        val sealed = installSealingCore(context, 12345)
+        gservices.fails = true
+        assertThrows(IOException::class.java) {
+            CheckinManager.handleResponse(context, response(), LastCheckinInfo.read(context), "")
+        }
+        assertEquals(NEW_ID, LastCheckinInfo.read(context).androidId)
+        assertTrue(String(sealed.single()).startsWith("""{"schema":2,"checkin":{"androidId":"$NEW_ID""""))
+    }
+
+    @Test fun aSealWaitsForTheOneOfAnotherProcess() {
+        FactoryBaseline.executor = Executor { it.run() }
+        val sealed = installSealingCore(context, 12345)
+        fun checkin() = CheckinManager.handleResponse(context, response(), LastCheckinInfo.read(context), "")
+        // Within one process Java refuses the second lock instead of waiting, so the seal is left to the next check-in.
+        RandomAccessFile(FactoryBaseline.sealLockFile(context), "rw").use { file ->
+            file.channel.lock().use { assertNotNull(checkin()) }
+        }
+        assertTrue(sealed.isEmpty())
+        assertNotNull(checkin())
+        assertEquals(1, sealed.size)
+    }
+
+    @Test fun aSealThatCoreDidNotTakeIsOfferedAtTheNextCheckin() {
+        FactoryBaseline.executor = Executor { it.run() }
+        var reply = "error"
+        val sealed = installSealingCore(context, 12345) { reply }
+        fun checkin() = CheckinManager.handleResponse(context, response(), LastCheckinInfo.read(context), "")
+
+        assertNotNull(checkin())
+        reply = "ok"
+        assertNotNull(checkin())
+        assertEquals(2, sealed.size)
+        assertNotNull(checkin())
+        assertEquals(2, sealed.size)
+    }
+
+    @Test fun aCheckinDoesNotSealAPhoneWithTheDeviceAccount() {
+        FactoryBaseline.executor = Executor { it.run() }
+        val sealed = installSealingCore(context, 12345)
+        AccountManager.get(context).addAccountExplicitly(Account("cyclondevice@gmail.com", "com.google"), "synthetic",
+            Bundle().apply { putString(DeviceAccount.MARKER, "1") })
+        assertNotNull(CheckinManager.handleResponse(context, response(), LastCheckinInfo.read(context), ""))
+        assertTrue(sealed.isEmpty())
     }
 
     @Test fun aStaleResponseIsDroppedWithItsSettings() {
