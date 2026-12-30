@@ -130,8 +130,9 @@ internal class ConstellationOperations(
     }
 
     /**
-     * A full verification first reads the numbers the server already verified for this instance (one call, no SMS);
-     * when there are none it runs Play services' Sync/Proceed flow ([fullVerifier]). One that still verifies nothing
+     * A SIM-specific RCS request needs a matching SIM association, which the device-wide read lacks.
+     * Other full requests first read the numbers already verified for this instance (one call, no SMS).
+     * When there are none the service runs Play services' Sync/Proceed flow ([fullVerifier]). One that still verifies nothing
      * (no SIM, a rejected Sync, an unsupported or failed challenge) is answered with
      * [ConstellationStatusCodes.API_DISABLED], not Play services' [ConstellationStatusCodes.NO_NUMBER_VERIFIED]:
      * Google Messages' UPI step (`VerifyMsisdnState`) retries 7, 8, 20 and 5002 forever, and falls back to its
@@ -139,6 +140,8 @@ internal class ConstellationOperations(
      */
     private suspend fun verify(route: VerifyRoute, request: ReadRequest, fullRequest: () -> FullVerificationRequest): Pair<Status, List<VerifiedNumber>> {
         if (route == VerifyRoute.LOCAL_READ) return Status.SUCCESS to store.load()
+        val full = if (route == VerifyRoute.FULL) fullRequest() else null
+        if (full?.requestedRcsImsis != null) return fullVerification(full)
         val numbers = try {
             reader.read(request).also { store.save(it) }
         } catch (e: CancellationException) {
@@ -148,7 +151,7 @@ internal class ConstellationOperations(
             if (route == VerifyRoute.READ_ONLY) return Status(ConstellationStatusCodes.READ_FAILED, e.message) to emptyList()
             emptyList()
         }
-        if (route == VerifyRoute.FULL && numbers.isEmpty()) return fullVerification(fullRequest())
+        if (full != null && numbers.isEmpty()) return fullVerification(full)
         return Status.SUCCESS to numbers
     }
 
@@ -163,7 +166,8 @@ internal class ConstellationOperations(
             return fullVerificationUnavailable()
         }
         if (verified.isEmpty()) return fullVerificationUnavailable()
-        store.save(verified)
+        // A single line's result cannot replace the device-wide snapshot used by local reads.
+        if (request.requestedRcsImsis == null) store.save(verified)
         return Status.SUCCESS to verified
     }
 

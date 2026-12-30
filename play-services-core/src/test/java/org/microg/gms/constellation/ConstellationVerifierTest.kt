@@ -53,6 +53,76 @@ class ConstellationVerifierTest {
         }
     }
 
+    private val secondLine = amProfiles.copy(
+        extras = mapOf(EXTRA_REQUIRED_CONSUMER_CONSENT to "RCS"),
+        imsiRequests = listOf("310260000000002" to ""),
+    )
+
+    @Test
+    fun rcsSyncOnlyProposesAndReturnsTheRequestedLine() = runBlocking {
+        h.sims += testSim(2, 1, "310260000000002")
+        val number = h.verifier.verify(secondLine).single()
+        assertEquals(1, number.slotIndex)
+        val proposal = h.transport.syncs.single().verifications.single()
+        assertEquals(2, proposal.association!!.sim!!.slot!!.subscription_id)
+        assertEquals("token-2", proposal.capabilities!!.app_sms_token!!.token)
+    }
+
+    @Test
+    fun missingOrBlankRequestedRcsLineNeverStartsVerification() = runBlocking {
+        assertTrue(h.verifier.verify(secondLine).isEmpty())
+        assertTrue(h.verifier.verify(secondLine.copy(imsiRequests = listOf("" to ""))).isEmpty())
+        assertTrue(h.transport.syncs.isEmpty())
+        assertEquals(0, h.inbox.opened)
+    }
+
+    @Test
+    fun rcsSyncIgnoresUnrelatedPendingUnassociatedAndDuplicateResults() = runBlocking {
+        h.sims += testSim(2, 1, "310260000000002")
+        val other = proposedVerification(h.sims.first(), secondLine, null)
+        val pending = other.pendingWith(challenge(ChallengeType.CHALLENGE_TYPE_MT_SMS) { it.copy(mt = MtChallenge(match_text = "G-1")) })
+        val wanted = proposedVerification(h.sims.last(), secondLine, null).verifiedAs("+15555550101")
+        val unrelated = other.verifiedAs("+15555550100")
+        val mismatched = unrelated.copy(association = unrelated.association!!.copy(
+            sim = unrelated.association!!.sim!!.copy(slot = wanted.association!!.sim!!.slot)
+        ))
+        h.transport.onSync = {
+            SyncResponse(results = listOf(pending, unrelated, unrelated.copy(association = null), mismatched, wanted, wanted)
+                .map { VerificationResult(verification = it) }, header_ = ACKED)
+        }
+        assertEquals("+15555550101", h.verifier.verify(secondLine).single().phoneNumber)
+        assertTrue(h.transport.proceeds.isEmpty())
+        assertTrue(h.inbox.waits.isEmpty())
+    }
+
+    @Test
+    fun rcsChallengeAcceptsTheRequestedImsiEvenWhenProceedOmitsSlotMetadata() = runBlocking {
+        h.sims += testSim(2, 1, "310260000000002")
+        pendingSync(challenge(ChallengeType.CHALLENGE_TYPE_MT_SMS) { it.copy(mt = MtChallenge(match_text = "G-1")) })
+        h.inbox.messages += IncomingSms(2, "G-1 token-2", "+12345")
+        h.transport.onProceed = {
+            val result = it.verification!!.verifiedAs("+15555550101")
+            val association = result.association!!
+            ProceedResponse(verification = result.copy(association = association.copy(sim = association.sim!!.copy(slot = null))))
+        }
+        val number = h.verifier.verify(secondLine).single()
+        assertEquals(1, number.slotIndex)
+        assertEquals("+15555550101", number.phoneNumber)
+        assertEquals(1, h.transport.proceeds.size)
+    }
+
+    @Test
+    fun rcsProceedCannotSwitchToTheOtherLine() = runBlocking {
+        h.sims += testSim(2, 1, "310260000000002")
+        pendingSync(challenge(ChallengeType.CHALLENGE_TYPE_MT_SMS) { it.copy(mt = MtChallenge(match_text = "G-1")) })
+        h.inbox.messages += IncomingSms(2, "G-1 token-2", "+12345")
+        h.transport.onProceed = {
+            ProceedResponse(verification = proposedVerification(h.sims.first(), secondLine, null).verifiedAs("+15555550100"))
+        }
+        assertTrue(h.verifier.verify(secondLine).isEmpty())
+        assertEquals(1, h.transport.proceeds.size)
+    }
+
     @Test
     fun alreadyVerifiedSimNeedsNoChallenge() = runBlocking {
         val numbers = h.verifier.verify(amProfiles)

@@ -63,6 +63,12 @@ internal data class FullVerificationRequest(
     /** The request's extras as strings; sent as Verification.params like Play services does. */
     val extras: Map<String, String> = emptyMap(),
 ) {
+    // null means unscoped. A selector with no usable IMSI must never expand to all active SIMs.
+    val requestedRcsImsis: Set<String>? =
+        if (imsiRequests.isNotEmpty() && extras[EXTRA_REQUIRED_CONSUMER_CONSENT].equals("RCS", ignoreCase = true)) {
+            imsiRequests.mapNotNull { (imsi, _) -> imsi.takeIf { it.isNotBlank() } }.toSet()
+        } else null
+
     companion object {
         fun from(request: VerifyPhoneNumberRequest?, callingPackage: String) = FullVerificationRequest(
             policyId = request?.policyId,
@@ -70,7 +76,7 @@ internal data class FullVerificationRequest(
             certificateHash = request?.idTokenRequest?.certificateHash,
             tokenNonce = request?.idTokenRequest?.tokenNonce,
             requestValue = request?.unknownLong2 ?: 0L,
-            imsiRequests = request?.imsiRequests.orEmpty().filterNotNull().map { it.imsi.orEmpty() to it.unknownString2.orEmpty() },
+            imsiRequests = request?.imsiRequests.orEmpty().map { it?.imsi.orEmpty() to it?.unknownString2.orEmpty() },
             extras = bundleStrings(request?.extras),
         )
 
@@ -190,6 +196,15 @@ internal fun Verification.toVerifiedNumber(sim: SimSnapshot?, nowMillis: Long): 
     )
 }
 
+/** Scoped results must identify the selected line, even when the server reorders or adds results. */
+private fun Verification.matchesLine(line: SimSnapshot): Boolean {
+    val sim = association?.sim ?: return false
+    if (line.imsi !in sim.sim_ids?.imsi.orEmpty()) return false
+    val slot = sim.slot ?: return true
+    return (slot.subscription_id == null || slot.subscription_id == line.subscriptionId) &&
+        (slot.slot_index == null || slot.slot_index == line.slotIndex)
+}
+
 /** The SIM a Sync result belongs to: by subscription, then IMSI, then position. */
 internal fun simFor(verification: Verification?, sims: List<SimSnapshot>, index: Int): SimSnapshot? {
     val association = verification?.association?.sim
@@ -243,7 +258,8 @@ internal class ConstellationVerifier(
     }
 
     private suspend fun verifyLocked(request: FullVerificationRequest, verified: MutableList<VerifiedNumber>) {
-        val sims = sims()
+        val requested = request.requestedRcsImsis
+        val sims = sims().filter { requested == null || it.imsi in requested }
         if (sims.isEmpty()) {
             Log.i(TAG, "No active SIM to verify")
             return
@@ -256,10 +272,16 @@ internal class ConstellationVerifier(
             val response = sync(session, proposals)
             response.results.forEachIndexed { index, result ->
                 val verification = result.verification ?: return@forEachIndexed
-                val sim = simFor(verification, sims, index)
+                val sim = if (requested == null) {
+                    simFor(verification, sims, index)
+                } else {
+                    val line = sims.singleOrNull { verification.matchesLine(it) } ?: return@forEachIndexed
+                    if (verified.any { it.slotIndex == line.slotIndex }) return@forEachIndexed
+                    line
+                }
                 result.status?.code?.takeIf { it != 0 }?.let { Log.w(TAG, "Sync result $index: status $it") }
                 val final = if (verification.state == VerificationState.VERIFICATION_STATE_PENDING && sim != null) {
-                    runChallenges(session, sim, verification)
+                    runChallenges(session, sim, verification, scoped = requested != null)
                 } else verification
                 val number = final.toVerifiedNumber(sim, now())
                 if (number != null) {
@@ -274,7 +296,7 @@ internal class ConstellationVerifier(
         }
     }
 
-    private suspend fun runChallenges(session: VerificationSession, sim: SimSnapshot, pending: Verification): Verification {
+    private suspend fun runChallenges(session: VerificationSession, sim: SimSnapshot, pending: Verification, scoped: Boolean): Verification {
         var current = pending
         var attempts = 0
         // A challenge's deadline and per-challenge budgets are kept for this SIM so sends and retries never repeat.
@@ -294,7 +316,10 @@ internal class ConstellationVerifier(
             }
             Log.i(TAG, "Running challenge ${challenge.type} for slot ${sim.slotIndex}")
             val context = ChallengeContext(sim, current, challenge, deadline, challengeState) { response ->
-                proceed(session, current, response).also { current = it }
+                proceed(session, current, response).also {
+                    if (scoped && !it.matchesLine(sim)) throw PdvRpcException(0, "Proceed returned a different SIM")
+                    current = it
+                }
             }
             val result = try {
                 handler.run(context)
