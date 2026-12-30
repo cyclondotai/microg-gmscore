@@ -44,6 +44,20 @@ object Ts43ResponseParser {
      * often leave in URLs.
      */
     fun parseXml(body: String): Map<List<String>, Map<String, String>>? {
+        val result = LinkedHashMap<List<String>, MutableMap<String, String>>()
+        for ((path, fields) in blocks(body) ?: return null) {
+            result.getOrPut(path) { LinkedHashMap() }.putAll(fields)
+        }
+        return result
+    }
+
+    // Sibling APPLICATIONs share a path. Their token, result and AppID must come from the same block.
+    internal fun application(body: String, appId: String): Map<String, String>? =
+        blocks(body)?.singleOrNull { (path, fields) ->
+            path == listOf("APPLICATION") && fields["AppID"] == appId
+        }?.second
+
+    private fun blocks(body: String): List<Pair<List<String>, Map<String, String>>>? {
         val document = try {
             val factory = DocumentBuilderFactory.newInstance().apply {
                 isNamespaceAware = false
@@ -56,25 +70,24 @@ object Ts43ResponseParser {
         } catch (e: Exception) {
             return null
         }
-        val result = LinkedHashMap<List<String>, MutableMap<String, String>>()
-        fun walk(element: Element, path: List<String>) {
+        val result = mutableListOf<Pair<List<String>, Map<String, String>>>()
+        fun walk(element: Element, path: List<String>, fields: MutableMap<String, String>?) {
             val children = element.childNodes
             for (i in 0 until children.length) {
                 val child = children.item(i) as? Element ?: continue
                 when (child.tagName.lowercase()) {
                     "characteristic" -> {
                         val childPath = path + child.getAttribute("type")
-                        result.getOrPut(childPath) { LinkedHashMap() }
-                        walk(child, childPath)
+                        val childFields = linkedMapOf<String, String>()
+                        result.add(childPath to childFields)
+                        walk(child, childPath, childFields)
                     }
-                    "parm" -> if (path.isNotEmpty()) {
-                        result.getOrPut(path) { LinkedHashMap() }[child.getAttribute("name")] = child.getAttribute("value")
-                    }
-                    else -> walk(child, path)
+                    "parm" -> fields?.put(child.getAttribute("name"), child.getAttribute("value"))
+                    else -> walk(child, path, fields)
                 }
             }
         }
-        walk(document.documentElement, emptyList())
+        walk(document.documentElement, emptyList(), null)
         return result
     }
 
