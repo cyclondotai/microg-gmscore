@@ -34,6 +34,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowContentResolver
 import java.io.IOException
+import java.io.RandomAccessFile
 import java.util.concurrent.Executor
 
 private const val SETTINGS = "com.google.android.gms.microg.settings"
@@ -48,8 +49,10 @@ private const val NEW_TOKEN = 666777888L // gitleaks:allow synthetic test value
 class CheckinResponseStoreTest {
     private class GServicesProvider : ContentProvider() {
         val updates = mutableListOf<String>()
+        var fails = false
         override fun onCreate() = true
         override fun update(uri: Uri, values: ContentValues?, selection: String?, args: Array<out String>?): Int {
+            if (fails) throw IllegalStateException("disk full")
             updates += values!!.getAsString("name")
             return 1
         }
@@ -109,6 +112,31 @@ class CheckinResponseStoreTest {
         assertTrue(String(sealed.single()).startsWith("""{"schema":2,"checkin":{"androidId":"$NEW_ID""""))
         assertNotNull(checkin())
         assertEquals("the same ID is not sealed at every check-in", 1, sealed.size)
+    }
+
+    /** The ID is saved before the settings that came with it: a full disk there must not leave it out of the baseline. */
+    @Test fun anIdWhoseSettingsCouldNotBeSavedIsSealedAllTheSame() {
+        FactoryBaseline.executor = Executor { it.run() }
+        val sealed = installSealingCore(context, 12345)
+        gservices.fails = true
+        assertThrows(IOException::class.java) {
+            CheckinManager.handleResponse(context, response(), LastCheckinInfo.read(context), "")
+        }
+        assertEquals(NEW_ID, LastCheckinInfo.read(context).androidId)
+        assertTrue(String(sealed.single()).startsWith("""{"schema":2,"checkin":{"androidId":"$NEW_ID""""))
+    }
+
+    @Test fun aSealWaitsForTheOneOfAnotherProcess() {
+        FactoryBaseline.executor = Executor { it.run() }
+        val sealed = installSealingCore(context, 12345)
+        fun checkin() = CheckinManager.handleResponse(context, response(), LastCheckinInfo.read(context), "")
+        // Within one process Java refuses the second lock instead of waiting, so the seal is left to the next check-in.
+        RandomAccessFile(FactoryBaseline.sealLockFile(context), "rw").use { file ->
+            file.channel.lock().use { assertNotNull(checkin()) }
+        }
+        assertTrue(sealed.isEmpty())
+        assertNotNull(checkin())
+        assertEquals(1, sealed.size)
     }
 
     @Test fun aSealThatCoreDidNotTakeIsOfferedAtTheNextCheckin() {

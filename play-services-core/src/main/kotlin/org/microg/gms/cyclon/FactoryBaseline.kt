@@ -21,6 +21,7 @@ import org.microg.gms.gcm.GcmPrefs
 import org.microg.gms.settings.SettingsContract
 import java.io.File
 import java.io.IOException
+import java.io.RandomAccessFile
 import java.io.StringWriter
 import java.nio.ByteBuffer
 import java.security.MessageDigest
@@ -89,7 +90,7 @@ object FactoryBaseline {
         executor.execute {
             queued.set(false)
             try {
-                seal(AndroidFactoryBaselineHost(app))
+                oneProcess(app) { seal(AndroidFactoryBaselineHost(app)) }
             } catch (e: Exception) {
                 Log.w(TAG, "Seal skipped: ${e.javaClass.simpleName}")
             }
@@ -107,13 +108,26 @@ object FactoryBaseline {
         // Not through [queued]: a full seal must never be folded into this conditional one.
         executor.execute {
             try {
-                val host = AndroidFactoryBaselineHost(app)
-                if (sealsAfterCheckin(host)) seal(host)
+                oneProcess(app) {
+                    val host = AndroidFactoryBaselineHost(app)
+                    if (sealsAfterCheckin(host)) seal(host)
+                }
             } catch (e: Exception) {
                 Log.w(TAG, "Seal skipped: ${e.javaClass.simpleName}")
             }
         }
     }
+
+    /**
+     * One microG process seals at a time, from reading the identity to Core's answer: `:ui` checks in too, and a seal it
+     * read before a newer token was sealed must not follow that one. [executor] keeps this process to one. Not the
+     * check-in lock, which nothing may hold while it waits for another app.
+     */
+    private fun oneProcess(context: Context, action: () -> Unit) {
+        RandomAccessFile(sealLockFile(context), "rw").use { file -> file.channel.lock().use { action() } }
+    }
+
+    internal fun sealLockFile(context: Context) = File(context.noBackupFilesDir, "cyclon_seal.lock")
 
     internal fun sealsAfterCheckin(host: FactoryBaselineHost): Boolean =
         host.sealedIdentity() != identityOf(host.checkin()) && host.googleAccounts().none(host::isDevice)
