@@ -423,7 +423,7 @@ class UnsupportedApiStore(
         const val MAX_IPC_REPLY_BYTES = 128 * 1024
         const val DEFAULT_RECENT_LIMIT = 16
         const val MAX_RECENT_LIMIT = 32
-        const val MAX_RECENT_WINDOW_MS = 10 * 60 * 1000L
+        const val MAX_RECENT_WINDOW_MS = 24 * 60 * 60 * 1000L
         const val DEFAULT_DRAIN_LIMIT = 64
         const val MAX_DRAIN_LIMIT = 128
         const val RE_REPORT_WINDOW_MS = 6 * 60 * 60 * 1000L

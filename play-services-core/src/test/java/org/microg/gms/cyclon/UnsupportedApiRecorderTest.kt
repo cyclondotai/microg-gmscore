@@ -158,6 +158,21 @@ class UnsupportedApiRecorderTest {
     }
 
     @Test
+    fun recentReachesBackADayAndNoFurther() {
+        val hour = 60 * 60 * 1000L
+        var now = 100 * hour
+        val store = UnsupportedApiStore(clock = { now })
+        store.record(chromePkg, UnsupportedApiStore.KIND_UNSUPPORTED_OPERATION, "WALLET", features = listOf(UnsupportedApiStore.OPERATION_PAY))
+
+        now += 3 * hour
+        assertEquals(0, store.recentFor(chromePkg, windowMs = hour).size)
+        assertEquals(1, store.recentFor(chromePkg, windowMs = 4 * hour).size)
+
+        now += 22 * hour
+        assertEquals(0, store.recentFor(chromePkg, windowMs = 48 * hour).size)
+    }
+
+    @Test
     fun recentBeforeDrainDoesNotHideSiblingRecords() {
         val now = System.currentTimeMillis()
         val siblingEntry = UnsupportedApiEntry(
