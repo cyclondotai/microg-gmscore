@@ -27,8 +27,6 @@ import android.widget.FrameLayout
 import org.microg.gms.firebase.auth.core.R
 import org.microg.gms.profile.Build
 import org.microg.gms.profile.ProfileManager
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 import kotlin.coroutines.suspendCoroutine
 
 private const val TAG = "GmsFirebaseAuthCaptcha"
@@ -121,10 +119,10 @@ class ReCaptchaOverlayService : Service() {
     }
 
     fun finishResult(resultCode: Int, token: String? = null) {
-        if (!finished) {
-            finished = true
-            receiver?.send(resultCode, token?.let { Bundle().apply { putString(EXTRA_TOKEN, it) } })
-        }
+        // Delivering the result unbinds the service, which calls finishResult again.
+        if (finished) return
+        finished = true
+        receiver?.send(resultCode, token?.let { Bundle().apply { putString(EXTRA_TOKEN, it) } })
         container?.let { windowManager?.removeView(it) }
     }
 
@@ -143,26 +141,16 @@ class ReCaptchaOverlayService : Service() {
         class ReCaptchaCallback(private val overlay: ReCaptchaOverlayService) {
             @JavascriptInterface
             fun onReCaptchaToken(token: String) {
-                Log.d(TAG, "onReCaptchaToken: $token")
-                overlay.finishResult(Activity.RESULT_OK, token)
+                overlay.container?.post { overlay.finishResult(Activity.RESULT_OK, token) }
             }
         }
 
         fun isSupported(context: Context): Boolean = android.os.Build.VERSION.SDK_INT < 23 || Settings.canDrawOverlays(context)
 
-        suspend fun awaitToken(context: Context, apiKey: String, hostname: String? = null) = suspendCoroutine { continuation ->
+        suspend fun awaitToken(context: Context, apiKey: String, hostname: String? = null) = suspendCoroutine<String?> { continuation ->
             val intent = Intent(context, ReCaptchaOverlayService::class.java)
-            val resultReceiver = object : ResultReceiver(null) {
-                override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
-                    context.unbindService(recaptchaServiceConnection)
-                    try {
-                        if (resultCode == Activity.RESULT_OK) {
-                            continuation.resume(resultData?.getString(EXTRA_TOKEN)!!)
-                        }
-                    } catch (e: Exception) {
-                        continuation.resumeWithException(e)
-                    }
-                }
+            val resultReceiver = ReCaptchaResultReceiver(continuation) {
+                context.unbindService(recaptchaServiceConnection)
             }
             intent.putExtra(EXTRA_API_KEY, apiKey)
             intent.putExtra(EXTRA_RESULT_RECEIVER, resultReceiver)

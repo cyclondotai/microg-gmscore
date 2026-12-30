@@ -37,4 +37,6 @@
     <string name="cyclon_health_report_privacy">Includes service states, coarse codes, timestamps and version numbers. Excludes account names, tokens, messages, app lists and locations. Nothing is sent until you choose to share.</string>
     <string name="cyclon_health_share">Share report</string>
     <string name="cyclon_health_share_unavailable">No app is available to share this report. You can select and copy its text.</string>
+    <string name="cyclon_overlay_permission">Appear on top of other apps (optional)</string>
+    <string name="cyclon_overlay_permission_off">Off. Phone number verification may open in a separate window. Game sign-in banners are hidden. Tap to manage.</string>
 </resources>
