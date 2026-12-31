@@ -221,11 +221,17 @@ class UnsupportedApiStore(
             return true
         }
         slots[candidate.key] = Slot(candidate, dirty = reported(kind), lastDrainedAt = 0L)
+        dropOldest()
+        return true
+    }
+
+    /** Keeps [maxEntries]. A time in the future is from before the clock was set back, so it goes first, not what came just now. */
+    private fun dropOldest() {
+        val now = clock()
         while (slots.size > maxEntries) {
-            val oldestKey = slots.entries.minByOrNull { it.value.entry.lastSeenAt }?.key ?: break
+            val oldestKey = slots.entries.minByOrNull { (_, slot) -> slot.entry.lastSeenAt.takeIf { it <= now } ?: 0L }?.key ?: break
             slots.remove(oldestKey)
         }
-        return true
     }
 
     /** Returns entries seen for [packageName] within [windowMs], newest first, bounded by [maxBytes], without clearing dirty bits. */
@@ -336,16 +342,14 @@ class UnsupportedApiStore(
                     count = maxOf(existing.entry.count, normalized.count),
                     firstSeenAt = if (existing.entry.firstSeenAt > 0L && normalized.firstSeenAt > 0L)
                         minOf(existing.entry.firstSeenAt, normalized.firstSeenAt) else maxOf(existing.entry.firstSeenAt, normalized.firstSeenAt),
-                    lastSeenAt = maxOf(existing.entry.lastSeenAt, normalized.lastSeenAt),
+                    // A saved time in the future is from before the clock was set back.
+                    lastSeenAt = if (normalized.lastSeenAt > clock()) existing.entry.lastSeenAt else maxOf(existing.entry.lastSeenAt, normalized.lastSeenAt),
                 )
                 existing.lastDrainedAt = mergedLastDrainedAt
                 existing.dirty = mergedDirty
             }
         }
-        while (slots.size > maxEntries) {
-            val oldestKey = slots.entries.minByOrNull { it.value.entry.lastSeenAt }?.key ?: break
-            slots.remove(oldestKey)
-        }
+        dropOldest()
     }
 
     /** Merges persisted entries from a sibling process file. */
@@ -377,10 +381,7 @@ class UnsupportedApiStore(
                 }
             }
         }
-        while (slots.size > maxEntries) {
-            val oldestKey = slots.entries.minByOrNull { it.value.entry.lastSeenAt }?.key ?: break
-            slots.remove(oldestKey)
-        }
+        dropOldest()
     }
 
     @Synchronized
