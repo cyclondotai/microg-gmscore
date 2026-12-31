@@ -7,6 +7,7 @@ package org.microg.gms.cyclon
 
 import android.app.Application
 import android.content.Context
+import android.net.Uri
 import android.os.Binder
 import android.os.Build
 import android.os.Bundle
@@ -34,8 +35,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 data class FeatureSpec(val name: String, val version: Long)
 
 /**
- * One distinct unsupported service, error status, missing API feature, unresolved Chimera action or
- * ModuleInstall probe observed in microG (CYC-3474).
+ * One distinct unsupported service, error status, missing API feature, unresolved Chimera action,
+ * ModuleInstall probe (CYC-3474) or refused operation of a connected service (CYC-6614) observed in microG.
  *
  * Holds only package name, service/action identifier, numeric status/GMS version, feature names/versions,
  * counts and timestamps — never request extras, accounts, scopes, tokens or user data.
@@ -207,24 +208,30 @@ class UnsupportedApiStore(
         )
         val existing = slots.remove(candidate.key)
         if (existing != null) {
-            val reDirty = !existing.dirty && (existing.lastDrainedAt <= 0L || now - existing.lastDrainedAt !in 0 until reReportWindowMs)
+            val reDirty = reported(kind) && !existing.dirty && (existing.lastDrainedAt <= 0L || now - existing.lastDrainedAt !in 0 until reReportWindowMs)
             existing.entry = existing.entry.copy(
                 gmsVersion = cleanGmsVersion ?: existing.entry.gmsVersion,
                 appVersionName = cleanAppVersionName ?: existing.entry.appVersionName,
                 microgVersionName = cleanMicrogVersionName ?: existing.entry.microgVersionName,
                 count = existing.entry.count + 1L,
-                lastSeenAt = maxOf(existing.entry.lastSeenAt, now),
+                lastSeenAt = now, // Also when the clock was set back: a time in the future would hide it from recentFor.
             )
             if (reDirty) existing.dirty = true
             slots[candidate.key] = existing
             return true
         }
-        slots[candidate.key] = Slot(candidate, dirty = true, lastDrainedAt = 0L)
+        slots[candidate.key] = Slot(candidate, dirty = reported(kind), lastDrainedAt = 0L)
+        dropOldest()
+        return true
+    }
+
+    /** Keeps [maxEntries]. A time in the future is from before the clock was set back, so it goes first, not what came just now. */
+    private fun dropOldest() {
+        val now = clock()
         while (slots.size > maxEntries) {
-            val oldestKey = slots.entries.minByOrNull { it.value.entry.lastSeenAt }?.key ?: break
+            val oldestKey = slots.entries.minByOrNull { (_, slot) -> slot.entry.lastSeenAt.takeIf { it <= now } ?: 0L }?.key ?: break
             slots.remove(oldestKey)
         }
-        return true
     }
 
     /** Returns entries seen for [packageName] within [windowMs], newest first, bounded by [maxBytes], without clearing dirty bits. */
@@ -320,10 +327,10 @@ class UnsupportedApiStore(
             )
             val existing = slots[normalized.key]
             if (existing == null) {
-                slots[normalized.key] = Slot(normalized, dirty = saved.dirty, lastDrainedAt = saved.lastDrainedAt)
+                slots[normalized.key] = Slot(normalized, dirty = saved.dirty && reported(normalized.kind), lastDrainedAt = saved.lastDrainedAt)
             } else {
                 val mergedLastDrainedAt = maxOf(existing.lastDrainedAt, saved.lastDrainedAt)
-                val mergedDirty = when {
+                val mergedDirty = reported(normalized.kind) && when {
                     existing.lastDrainedAt > 0L -> existing.dirty
                     saved.dirty -> true
                     existing.entry.lastSeenAt > normalized.lastSeenAt ->
@@ -335,16 +342,14 @@ class UnsupportedApiStore(
                     count = maxOf(existing.entry.count, normalized.count),
                     firstSeenAt = if (existing.entry.firstSeenAt > 0L && normalized.firstSeenAt > 0L)
                         minOf(existing.entry.firstSeenAt, normalized.firstSeenAt) else maxOf(existing.entry.firstSeenAt, normalized.firstSeenAt),
-                    lastSeenAt = maxOf(existing.entry.lastSeenAt, normalized.lastSeenAt),
+                    // A saved time in the future is from before the clock was set back.
+                    lastSeenAt = if (normalized.lastSeenAt > clock()) existing.entry.lastSeenAt else maxOf(existing.entry.lastSeenAt, normalized.lastSeenAt),
                 )
                 existing.lastDrainedAt = mergedLastDrainedAt
                 existing.dirty = mergedDirty
             }
         }
-        while (slots.size > maxEntries) {
-            val oldestKey = slots.entries.minByOrNull { it.value.entry.lastSeenAt }?.key ?: break
-            slots.remove(oldestKey)
-        }
+        dropOldest()
     }
 
     /** Merges persisted entries from a sibling process file. */
@@ -361,7 +366,8 @@ class UnsupportedApiStore(
             )
             val existing = slots[normalized.key]
             if (existing == null) {
-                slots[normalized.key] = Slot(normalized, dirty = markDirtyIfNewer, lastDrainedAt = if (markDirtyIfNewer) 0L else now)
+                val dirty = markDirtyIfNewer && reported(normalized.kind)
+                slots[normalized.key] = Slot(normalized, dirty = dirty, lastDrainedAt = if (dirty) 0L else now)
             } else if (normalized.lastSeenAt > existing.entry.lastSeenAt || normalized.count > existing.entry.count) {
                 existing.entry = existing.entry.copy(
                     gmsVersion = normalized.gmsVersion ?: existing.entry.gmsVersion,
@@ -370,15 +376,12 @@ class UnsupportedApiStore(
                         minOf(existing.entry.firstSeenAt, normalized.firstSeenAt) else maxOf(existing.entry.firstSeenAt, normalized.firstSeenAt),
                     lastSeenAt = maxOf(existing.entry.lastSeenAt, normalized.lastSeenAt),
                 )
-                if (markDirtyIfNewer && (existing.lastDrainedAt <= 0L || now - existing.lastDrainedAt !in 0 until reReportWindowMs)) {
+                if (markDirtyIfNewer && reported(normalized.kind) && (existing.lastDrainedAt <= 0L || now - existing.lastDrainedAt !in 0 until reReportWindowMs)) {
                     existing.dirty = true
                 }
             }
         }
-        while (slots.size > maxEntries) {
-            val oldestKey = slots.entries.minByOrNull { it.value.entry.lastSeenAt }?.key ?: break
-            slots.remove(oldestKey)
-        }
+        dropOldest()
     }
 
     @Synchronized
@@ -400,6 +403,18 @@ class UnsupportedApiStore(
         const val KIND_UNRESOLVED_ACTION = "unresolved_action"
         const val KIND_MODULE_INSTALL = "module_install"
 
+        /** A connected service refused one call; the operation's name is the entry's only feature. */
+        const val KIND_UNSUPPORTED_OPERATION = "unsupported_operation"
+
+        /** An app asked whether a capability is there and was told no. Normal: only `recent` returns it, never a drain. */
+        const val KIND_AVAILABILITY_CHECK = "availability_check"
+
+        /** The owner's own attempt to pay with Google Pay. */
+        const val OPERATION_PAY = "loadPaymentData"
+
+        /** Whether Core files a diagnostic for this [kind]. */
+        fun reported(kind: String): Boolean = kind != KIND_AVAILABILITY_CHECK
+
         const val MAX_ENTRIES = 256
         const val MAX_FEATURES = 16
         const val MAX_PACKAGE_LENGTH = 200
@@ -409,7 +424,7 @@ class UnsupportedApiStore(
         const val MAX_IPC_REPLY_BYTES = 128 * 1024
         const val DEFAULT_RECENT_LIMIT = 16
         const val MAX_RECENT_LIMIT = 32
-        const val MAX_RECENT_WINDOW_MS = 10 * 60 * 1000L
+        const val MAX_RECENT_WINDOW_MS = 24 * 60 * 60 * 1000L
         const val DEFAULT_DRAIN_LIMIT = 64
         const val MAX_DRAIN_LIMIT = 128
         const val RE_REPORT_WINDOW_MS = 6 * 60 * 60 * 1000L
@@ -518,6 +533,7 @@ class UnsupportedApiStore(
 object UnsupportedApiRecorder {
     private const val TAG = "CyclonUnsupportedApi"
     const val DIR_NAME = "cyclon-unsupported-api"
+    const val OPERATION_URI = "content://com.google.android.gms.cyclon.unsupported_api/operation"
     const val MAX_FILE_BYTES = 512 * 1024
 
     @Volatile
@@ -688,6 +704,61 @@ object UnsupportedApiRecorder {
             )
             if (changed) schedulePersist()
         }
+    }
+
+    /** An app asked [service] whether something is available and was told no (CYC-6614). */
+    @JvmStatic
+    fun recordAvailabilityCheck(context: Context, service: GmsService, operation: String, callingUid: Int) {
+        recordOperation(context, UnsupportedApiStore.KIND_AVAILABILITY_CHECK, service, operation, null, callingUid)
+    }
+
+    /**
+     * [service] is connected but refused [operation] (CYC-6614). With [tellCore], Core hears of it now, through a change
+     * on [OPERATION_URI] that names nothing; it reads the entry itself.
+     */
+    @JvmStatic
+    fun recordUnsupportedOperation(
+        context: Context,
+        service: GmsService,
+        operation: String,
+        statusCode: Int,
+        callingUid: Int,
+        tellCore: Boolean,
+    ) {
+        val recorded = recordOperation(context, UnsupportedApiStore.KIND_UNSUPPORTED_OPERATION, service, operation, statusCode, callingUid)
+        if (recorded && tellCore) {
+            runCatching { context.contentResolver.notifyChange(Uri.parse(OPERATION_URI), null) }
+                .onFailure { Log.w(TAG, "Core not told: ${it.javaClass.simpleName}") }
+        }
+    }
+
+    private fun recordOperation(
+        context: Context,
+        kind: String,
+        service: GmsService,
+        operation: String,
+        statusCode: Int?,
+        callingUid: Int,
+    ): Boolean {
+        return runCatching {
+            if (appContext == null) appContext = context.applicationContext ?: context
+            val pkg = resolveCallerPackage(null, callingUid) ?: return false
+            val (appVerCode, appVerName) = resolvePackageVersion(appContext, pkg)
+            val changed = store.record(
+                packageName = pkg,
+                kind = kind,
+                service = service.name,
+                serviceId = service.SERVICE_ID,
+                statusCode = statusCode,
+                features = listOf(operation),
+                appVersionCode = appVerCode,
+                appVersionName = appVerName,
+                microgVersionCode = microgVersionCode,
+                microgVersionName = microgVersionName,
+            )
+            if (changed) schedulePersist()
+            changed
+        }.onFailure { Log.w(TAG, "Operation not recorded: ${it.javaClass.simpleName}") }.getOrDefault(false)
     }
 
     fun recentFor(
