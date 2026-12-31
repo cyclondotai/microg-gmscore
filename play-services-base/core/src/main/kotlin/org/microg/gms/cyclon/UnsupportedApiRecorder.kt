@@ -214,7 +214,7 @@ class UnsupportedApiStore(
                 appVersionName = cleanAppVersionName ?: existing.entry.appVersionName,
                 microgVersionName = cleanMicrogVersionName ?: existing.entry.microgVersionName,
                 count = existing.entry.count + 1L,
-                lastSeenAt = maxOf(existing.entry.lastSeenAt, now),
+                lastSeenAt = now, // Also when the clock was set back: a time in the future would hide it from recentFor.
             )
             if (reDirty) existing.dirty = true
             slots[candidate.key] = existing
@@ -321,10 +321,10 @@ class UnsupportedApiStore(
             )
             val existing = slots[normalized.key]
             if (existing == null) {
-                slots[normalized.key] = Slot(normalized, dirty = saved.dirty, lastDrainedAt = saved.lastDrainedAt)
+                slots[normalized.key] = Slot(normalized, dirty = saved.dirty && reported(normalized.kind), lastDrainedAt = saved.lastDrainedAt)
             } else {
                 val mergedLastDrainedAt = maxOf(existing.lastDrainedAt, saved.lastDrainedAt)
-                val mergedDirty = when {
+                val mergedDirty = reported(normalized.kind) && when {
                     existing.lastDrainedAt > 0L -> existing.dirty
                     saved.dirty -> true
                     existing.entry.lastSeenAt > normalized.lastSeenAt ->
@@ -724,8 +724,8 @@ object UnsupportedApiRecorder {
         callingUid: Int,
         tellCore: Boolean,
     ) {
-        recordOperation(context, UnsupportedApiStore.KIND_UNSUPPORTED_OPERATION, service, operation, statusCode, callingUid)
-        if (tellCore) {
+        val recorded = recordOperation(context, UnsupportedApiStore.KIND_UNSUPPORTED_OPERATION, service, operation, statusCode, callingUid)
+        if (recorded && tellCore) {
             runCatching { context.contentResolver.notifyChange(Uri.parse(OPERATION_URI), null) }
                 .onFailure { Log.w(TAG, "Core not told: ${it.javaClass.simpleName}") }
         }
@@ -738,10 +738,10 @@ object UnsupportedApiRecorder {
         operation: String,
         statusCode: Int?,
         callingUid: Int,
-    ) {
-        runCatching {
+    ): Boolean {
+        return runCatching {
             if (appContext == null) appContext = context.applicationContext ?: context
-            val pkg = resolveCallerPackage(null, callingUid) ?: return
+            val pkg = resolveCallerPackage(null, callingUid) ?: return false
             val (appVerCode, appVerName) = resolvePackageVersion(appContext, pkg)
             val changed = store.record(
                 packageName = pkg,
@@ -756,7 +756,8 @@ object UnsupportedApiRecorder {
                 microgVersionName = microgVersionName,
             )
             if (changed) schedulePersist()
-        }.onFailure { Log.w(TAG, "Operation not recorded: ${it.javaClass.simpleName}") }
+            changed
+        }.onFailure { Log.w(TAG, "Operation not recorded: ${it.javaClass.simpleName}") }.getOrDefault(false)
     }
 
     fun recentFor(

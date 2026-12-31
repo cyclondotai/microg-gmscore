@@ -173,6 +173,36 @@ class UnsupportedApiRecorderTest {
     }
 
     @Test
+    fun anAvailabilityCheckNeverBecomesADiagnosticAfterARestart() {
+        var now = 10_000L
+        fun check(store: UnsupportedApiStore) = store.record(chromePkg, UnsupportedApiStore.KIND_AVAILABILITY_CHECK, "WALLET", features = listOf("isReadyToPay"))
+        val before = UnsupportedApiStore(clock = { now }).also { check(it) }
+        val saved = before.recentFor(chromePkg, windowMs = 1_000L).map { PersistedUnsupportedApiSlot(it, dirty = false) }
+
+        // The app asks again before the saved record is read back.
+        now = 20_000L
+        val after = UnsupportedApiStore(clock = { now }).also { check(it); it.restoreOwn(saved) }
+        assertEquals(1, after.recentFor(chromePkg, windowMs = 1_000L).size)
+        assertTrue(after.peekDirty().first.isEmpty())
+
+        // A saved record that doesn't say whether it was delivered.
+        val alone = UnsupportedApiStore(clock = { now }).also { it.restoreOwn(saved.map { slot -> slot.copy(dirty = true) }) }
+        assertTrue(alone.peekDirty().first.isEmpty())
+    }
+
+    @Test
+    fun aRefusalAfterTheClockWasSetBackIsRecent() {
+        val hour = 60 * 60 * 1000L
+        var now = 100 * hour
+        val store = UnsupportedApiStore(clock = { now })
+        fun pay() = store.record(chromePkg, UnsupportedApiStore.KIND_UNSUPPORTED_OPERATION, "WALLET", features = listOf(UnsupportedApiStore.OPERATION_PAY))
+        pay()
+        now -= hour
+        pay()
+        assertEquals(2L, store.recentFor(chromePkg, windowMs = 1_000L).single().count)
+    }
+
+    @Test
     fun recentBeforeDrainDoesNotHideSiblingRecords() {
         val now = System.currentTimeMillis()
         val siblingEntry = UnsupportedApiEntry(

@@ -54,19 +54,28 @@ class OwServiceImplTest {
         override fun onChange(selfChange: Boolean) { told++ }
     }
 
-    /** The app's side: remembers which callback came and with what status. */
+    /** The app's side, read as Google's callback stub reads it: every argument, and nothing may be left over. */
     private open class App : Binder() {
         val answers = ArrayList<Triple<Int, Int, Boolean?>>()
         override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
             if (code == INTERFACE_TRANSACTION) return super.onTransact(code, data, reply, flags)
+            if (code !in 9..10) assertTrue("one-way, as in the library", flags and FLAG_ONEWAY != 0)
             data.enforceInterface(CALLBACKS)
-            if (code == 4) { // (int, Bundle)
-                answers.add(Triple(code, data.readInt(), null))
-                return true
+            var offered: Boolean? = null
+            val status = if (code == 4) data.readInt() else {
+                assertEquals("a status comes first", 1, data.readInt())
+                Status.CREATOR.createFromParcel(data).statusCode
             }
-            assertEquals("a status comes first", 1, data.readInt())
-            val status = Status.CREATOR.createFromParcel(data)
-            answers.add(Triple(code, status.statusCode, if (code == 9) data.readInt() != 0 else null))
+            when (code) {
+                9 -> offered = data.readInt() != 0
+                14, 19 -> assertEquals("no payment data or intent", 0, data.readInt())
+            }
+            if (code != 10) { // The old client token answer, which this change leaves alone.
+                assertEquals("the library reads the bundle without a null check", 1, data.readInt())
+                Bundle.CREATOR.createFromParcel(data)
+                assertEquals("nothing is left over", 0, data.dataAvail())
+            }
+            answers.add(Triple(code, status, offered))
             return true
         }
     }
